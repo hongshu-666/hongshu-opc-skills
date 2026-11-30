@@ -33,9 +33,9 @@ def load(path: Path | str):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def write_new(path: Path, content: bytes) -> dict:
+def write_file(path: Path, content: bytes, *, replace: bool = False) -> dict:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("xb") as stream:
+    with path.open("wb" if replace else "xb") as stream:
         stream.write(content)
         stream.flush()
         os.fsync(stream.fileno())
@@ -107,8 +107,8 @@ def validate(row: dict, platform: str) -> None:
     url_check(row["url"], platform, str(row["id"]))
 
 
-def view(directory: Path) -> tuple[dict, dict, dict, list, list]:
-    meta, rows, profile, batches, invalid = load(directory / "run.json"), {}, {}, [], []
+def view(directory: Path) -> tuple[dict, dict, list, list]:
+    meta, rows, batches, invalid = load(directory / "run.json"), {}, [], []
     for path in sorted((directory / "batches").glob("*.json")):
         try:
             saved = load(path)
@@ -120,12 +120,11 @@ def view(directory: Path) -> tuple[dict, dict, dict, list, list]:
                 row = merge(pending.get(str(item["id"]), {}), item)
                 validate(row, meta["platform"])
                 pending[str(item["id"])] = row
-            updated_profile = {**profile, **payload.get("profile", {})}
-            rows, profile = pending, updated_profile
+            rows = pending
             batches.append((path, saved))
         except (ValueError, KeyError, TypeError, OSError) as exc:
             invalid.append({"path": str(path), "error": str(exc)})
-    return meta, rows, profile, batches, invalid
+    return meta, rows, batches, invalid
 
 
 def stamp(value):
@@ -231,7 +230,7 @@ def md_cell(value) -> str:
     return str(value if value is not None and value != "" else "未知").replace("|", "\\|").replace("\n", " ")
 
 
-def render_list(meta: dict, profile: dict, result: dict, config: dict, fmt: str = "md", with_date: bool = False, clean_titles: bool = False) -> tuple[bytes, list[dict]]:
+def render_list(result: dict, config: dict, fmt: str = "md", with_date: bool = False, clean_titles: bool = False) -> tuple[bytes, list[dict]]:
     rows = result["selected_records"]
     default_fields = ["序号", "选题"]
     if with_date:
@@ -263,13 +262,9 @@ def render_list(meta: dict, profile: dict, result: dict, config: dict, fmt: str 
         writer.writerows(prepared_rows)
         return buf.getvalue().encode("utf-8"), title_warnings
 
-    lines = []
-    if profile:
-        lines.extend(["## 账号基础信息", "", *(f"- {k}：{v}" for k, v in profile.items()), ""])
-    lines.extend(["## 作品清单", "", "|" + "|".join(map(md_cell, fields)) + "|", "|" + "|".join("---" for _ in fields) + "|"])
+    lines = ["## 作品清单", "", "|" + "|".join(map(md_cell, fields)) + "|", "|" + "|".join("---" for _ in fields) + "|"]
     lines.extend("|" + "|".join(md_cell(item[f]) for f in fields) + "|" for item in prepared_rows)
-    lines.append("")
-    return ("\n".join(lines) + "\n").encode("utf-8"), title_warnings
+    return ("\n".join(lines) + "\n\n").encode("utf-8"), title_warnings
 
 
 def _list_index_path() -> Path:
@@ -316,10 +311,6 @@ def _extract_list_entries(list_path: Path, platform: str) -> list[tuple[str, str
                     seen.add(m.group(1))
                     entries.append((m.group(1), url))
         return entries
-    import sys
-    script_dir = str(Path(__file__).resolve().parent)
-    if script_dir not in sys.path:
-        sys.path.insert(0, script_dir)
     import source_list
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     first, last, _labels, link_col = source_list.table(lines)
@@ -369,6 +360,7 @@ def main() -> dict:
     parser.add_argument("--with-date", action="store_true")
     parser.add_argument("--clean-titles", action="store_true")
     parser.add_argument("--records", action="store_true")
+    parser.add_argument("--replace", action="store_true", help="替换已获确认的同名清单")
     args = parser.parse_args()
     if args.dir:
         directory = Path(args.dir).expanduser().resolve()
@@ -386,7 +378,7 @@ def main() -> dict:
             if path.read_bytes() != content:
                 raise ValueError("report exists with different content; choose a new name")
             return {"path": str(path), "bytes": len(content), "sha256": sha(content), "already_saved": True}
-        return write_new(path, content)
+        return write_file(path, content)
 
     if args.command == "init":
         if not args.platform:
@@ -405,14 +397,14 @@ def main() -> dict:
             if any(load(path).get(k) != meta[k] for k in ("platform", "homepage", "count", "since", "until")):
                 raise ValueError("existing run differs; use a fresh authorized directory")
             return {"path": str(path), "already_initialized": True}
-        return write_new(path, raw(meta))
+        return write_file(path, raw(meta))
 
-    meta, rows, profile, batches, invalid = view(directory)
+    meta, rows, batches, invalid = view(directory)
     if args.command == "save":
         payload = load(args.input)
         source, records = payload.get("source", {}), payload.get("records", [])
-        if not isinstance(records, list) or (not records and not payload.get("profile")) or not all(source.get(k) for k in ("url", "column", "evidence")) or "observed_at" not in source:
-            raise ValueError("source metadata and records/profile required")
+        if not isinstance(records, list) or not records or not all(source.get(k) for k in ("url", "column", "evidence")) or "observed_at" not in source:
+            raise ValueError("source metadata and records required")
         url_check(source["url"], meta["platform"])
         if any(b["payload"] == payload for _p, b in batches):
             return {"already_saved": True, "durable_unique": len(rows)}
@@ -421,15 +413,13 @@ def main() -> dict:
             identifier = str(item["id"])
             proposed[identifier] = merge(proposed.get(identifier, {}), item)
             validate(proposed[identifier], meta["platform"])
-        merged_profile = {**profile, **payload.get("profile", {})}
         saved_at = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         saved = {"saved_at": saved_at, "payload_sha256": sha(raw(payload)), "payload": payload}
         path = directory / "batches" / (saved_at + ".json")
-        receipt = write_new(path, raw(saved))
-        actual = view(directory)
-        if actual[1] != proposed or actual[2] != merged_profile:
+        receipt = write_file(path, raw(saved))
+        if view(directory)[1] != proposed:
             raise ValueError("merged readback mismatch; preserve files")
-        return {**receipt, "added_unique": len(proposed) - len(rows), "durable_unique": len(actual[1]), "source_times": times([(path, saved)])}
+        return {**receipt, "added_unique": len(proposed) - len(rows), "durable_unique": len(proposed), "source_times": times([(path, saved)])}
 
     unresolved = []
     for identifier, row in rows.items():
@@ -437,7 +427,7 @@ def main() -> dict:
         if missing:
             notes = row.get("notes", {})
             unresolved.append({"id": identifier, "unread": [k for k in missing if not row.get(FIELDS[k]) and not notes.get(k)], "attempted_gaps": {k: notes.get(k) or "已读值不完整／不能解析" for k in missing if row.get(FIELDS[k]) or notes.get(k)}})
-    result: dict = {"durable_unique": len(rows), "field_complete": sum(not gaps(r) for r in rows.values()), "profile": profile, "unresolved": unresolved, "invalid_batches": invalid}
+    result: dict = {"durable_unique": len(rows), "field_complete": sum(not gaps(r) for r in rows.values()), "unresolved": unresolved, "invalid_batches": invalid}
 
     if args.command == "export":
         if invalid:
@@ -446,12 +436,23 @@ def main() -> dict:
         result.update(summary(meta, rows, config, sort_mode=args.sort, select_mode=args.select))
         if not args.output:
             raise ValueError("--output explicit destination required")
-        content, title_warnings = render_list(meta, profile, result, config, fmt=args.format, with_date=args.with_date, clean_titles=args.clean_titles)
+        content, title_warnings = render_list(result, config, fmt=args.format, with_date=args.with_date, clean_titles=args.clean_titles)
         path = Path(args.output).resolve()
-        if path.exists() and path.read_bytes() == content:
+        original = path.read_bytes() if path.exists() else None
+        if original is None:
+            result["report"] = write_file(path, content)
+        elif original == content:
             result["report"] = {"path": str(path), "already_saved": True, "sha256": sha(content)}
+        elif not args.replace:
+            raise ValueError(f"同名清单内容不同，原文件已保留：{path}。确认替换后用 --replace，或指定位置另存。")
         else:
-            result["report"] = write_new(path, content)
+            if directory == path.parent:
+                raise ValueError("请将 --dir 指向独立的缓存目录，以便保存原清单备份")
+            backup = directory / f"replaced-list{path.suffix}"
+            write_file(backup, original, replace=True)
+            if path.read_bytes() != original:
+                raise ValueError("清单已被其他窗口修改，请重新确认替换")
+            result["report"] = {**write_file(path, content, replace=True), "backup": str(backup), "replaced": True}
         _record_list_index(path, directory, meta, exported_ids=[str(r["id"]) for r in result.get("selected_records", [])])
         result["work_dir"] = str(directory)
         result["title_warnings"] = title_warnings

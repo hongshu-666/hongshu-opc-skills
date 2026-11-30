@@ -167,36 +167,61 @@ async function chromeEndpoint() {
     if (occupiedDetail) {
         throw browserError('port_occupied', occupiedDetail);
     }
-    throw browserError('needs_launch', '未检测到运行中的专用采集浏览器，请经用户同意后通过统一启动入口打开专用采集浏览器');
+    throw browserError('needs_launch', '未检测到运行中的专用采集浏览器，请通过统一启动入口打开');
 }
 
-async function createBackgroundTarget(browserWsUrl, background = true) {
-    if (!browserWsUrl) return '';
-    let ws;
+async function openSocket(debug, timeoutMs = 4000) {
+    const socket = new WebSocket(debug);
+    return new Promise((resolve, reject) => {
+        const fail = message => {
+            clearTimeout(timer);
+            socket.close();
+            reject(new Error(message));
+        };
+        const timer = setTimeout(() => fail('标签页连接超时'), timeoutMs);
+        const onError = () => fail('标签页连接失败');
+        socket.addEventListener('error', onError, {once: true});
+        socket.addEventListener('open', () => {
+            clearTimeout(timer);
+            socket.removeEventListener('error', onError);
+            resolve(socket);
+        }, {once: true});
+    });
+}
+
+function socketCaller(socket, timeoutMs = 7000) {
+    let serial = 0;
+    return (method, params) => new Promise((resolve, reject) => {
+        const msgId = ++serial;
+        const timeout = setTimeout(() => finish(new Error('浏览器动作超时')), timeoutMs);
+        function finish(error, result) {
+            clearTimeout(timeout);
+            socket.removeEventListener('message', onMessage);
+            socket.removeEventListener('close', onClose);
+            if (error) reject(error);
+            else resolve(result);
+        }
+        function onClose() { finish(new Error('浏览器连接已断开')); }
+        function onMessage(event) {
+            const reply = JSON.parse(event.data);
+            if (reply.id === msgId) finish(reply.error && new Error('浏览器动作失败：' + method), reply.result);
+        }
+        socket.addEventListener('message', onMessage);
+        socket.addEventListener('close', onClose);
+        try { socket.send(JSON.stringify({id: msgId, method, params})); }
+        catch { onClose(); }
+    });
+}
+
+async function createBackgroundTarget(browserWsUrl, background) {
+    let socket;
     try {
         const debug = new URL(browserWsUrl);
         if (debug.protocol !== 'ws:' || !loopback.has(debug.hostname)) return '';
-        ws = new WebSocket(debug);
-        await new Promise((resolve, reject) => {
-            const t = setTimeout(() => reject(new Error('timeout')), 3000);
-            ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, {once: true});
-            ws.addEventListener('error', () => { clearTimeout(t); reject(new Error('error')); }, {once: true});
-        });
-        const targetId = await new Promise((resolve, reject) => {
-            const t = setTimeout(() => reject(new Error('timeout')), 3000);
-            const onMsg = ev => {
-                const msg = JSON.parse(ev.data);
-                if (msg.id === 1) {
-                    clearTimeout(t);
-                    ws.removeEventListener('message', onMsg);
-                    resolve(msg.result?.targetId || '');
-                }
-            };
-            ws.addEventListener('message', onMsg);
-            ws.send(JSON.stringify({id: 1, method: 'Target.createTarget', params: {url: 'about:blank', background}}));
-        });
-        return targetId;
-    } catch { return ''; } finally { try { ws?.close(); } catch {} }
+        socket = await openSocket(debug, 3000);
+        const result = await socketCaller(socket, 3000)('Target.createTarget', {url: 'about:blank', background});
+        return result?.targetId || '';
+    } catch { return ''; } finally { socket?.close(); }
 }
 
 async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background = true, strictBackground = false) {
@@ -211,15 +236,8 @@ async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background 
             return tabs.find(item => item && item.id === id && item.type === 'page' && item.webSocketDebuggerUrl) || null;
         } catch { return null; }
     };
-    let target = null;
-    let reused = false;
-    if (resumeId) {
-        const found = await findTab(resumeId);
-        if (found) {
-            target = found;
-            reused = true;
-        }
-    }
+    let target = resumeId ? await findTab(resumeId) : null;
+    const reused = Boolean(target);
     if (!target && browserWsUrl) {
         const bgId = await createBackgroundTarget(browserWsUrl, background);
         if (bgId) {
@@ -247,39 +265,13 @@ async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background 
         const debug = new URL(webSocketDebuggerUrl);
         if (debug.protocol !== 'ws:' || !loopback.has(debug.hostname) || debug.port !== new URL(endpoint).port
             || debug.pathname !== '/devtools/page/' + id) throw new Error('标签页连接地址无效');
-        socket = new WebSocket(debug);
-        await new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error('标签页连接超时')), 4000);
-            const settle = fn => () => { clearTimeout(timeout); fn(); };
-            socket.addEventListener('open', settle(resolve), {once: true});
-            socket.addEventListener('error', settle(() => reject(new Error('标签页连接失败'))), {once: true});
-        });
+        socket = await openSocket(debug);
     } catch (error) {
         socket?.close();
         if (!reused) await closeTab();
         throw error;
     }
-    let serial = 0;
-    const call = (method, params) => new Promise((resolve, reject) => {
-        const msgId = ++serial;
-        const timeout = setTimeout(() => finish(new Error('浏览器动作超时')), 7000);
-        function finish(error, result) {
-            clearTimeout(timeout);
-            socket.removeEventListener('message', onMessage);
-            socket.removeEventListener('close', onClose);
-            if (error) reject(error);
-            else resolve(result);
-        }
-        function onClose() { finish(new Error('浏览器连接已断开')); }
-        function onMessage(event) {
-            const reply = JSON.parse(event.data);
-            if (reply.id === msgId) finish(reply.error && new Error('浏览器动作失败：' + method), reply.result);
-        }
-        socket.addEventListener('message', onMessage);
-        socket.addEventListener('close', onClose);
-        try { socket.send(JSON.stringify({id: msgId, method, params})); }
-        catch { onClose(); }
-    });
+    const call = socketCaller(socket);
     const tabGuard = `(() => {
         const bad = /^(?:bytedance|snssdk\\d*|aweme|xhsdiscover|bilibili|weixin|zhihu):/i;
         const mute = m => { if (m && 'muted' in m) { try { m.muted = true; m.volume = 0; } catch {} } };
@@ -315,7 +307,11 @@ async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background 
                 expression: '(' + fn + ')(...' + JSON.stringify(args) + ')',
                 returnByValue: true,
             });
-            if (value.exceptionDetails) throw new Error('页面结构变化，无法读取该页');
+            if (value.exceptionDetails) {
+                const {exception, lineNumber} = value.exceptionDetails;
+                const kind = /^[A-Za-z]+Error$/.test(exception?.className || '') ? exception.className : 'Error';
+                throw browserError('page_script_error', `页面脚本异常（${kind}，页内脚本第 ${lineNumber + 1} 行）`);
+            }
             return value.result.value;
         },
         disconnect() { socket.close(); },
@@ -404,25 +400,52 @@ function accountStep(platform, home, advance) {
 function playerEvidence(platform, targetHost, expectedId) {
     if (location.protocol !== 'https:' || location.hostname !== targetHost
         || !location.pathname.replace(/\/$/, '').endsWith('/' + expectedId)) return null;
-    const players = [...document.querySelectorAll('video')].filter(video => Number.isFinite(video.duration)
+    const xhs = platform === 'xiaohongshu';
+    const noteScope = xhs && document.querySelector('#noteContainer, .note-container, .note-detail-mask');
+    if (xhs && !noteScope) return {reason: 'page_pending'};
+    const pageNote = xhs && window.__INITIAL_STATE__?.note?.noteDetailMap?.[expectedId]?.note;
+    const note = pageNote?.noteId === expectedId ? pageNote : null;
+    const imageNote = note?.type === 'normal' && noteScope?.getClientRects().length > 0;
+    const players = [...(noteScope || document).querySelectorAll('video')].filter(video => Number.isFinite(video.duration)
         && video.duration > 0 && video.getBoundingClientRect().height >= 80);
-    if (players.length !== 1) return null;
+    if (!imageNote && players.length !== 1) return {reason: players.length ? 'ambiguous_stream' : 'player_pending'};
     const player = players[0];
-    try { player.muted = true; player.volume = 0; } catch {}
-    const videos = [{src: player.currentSrc, duration: player.duration, active: !player.paused,
-        sources: [...player.querySelectorAll('source[src]')].map(source => source.src)}];
-    const resourceHosts = platform === 'douyin' ? /(?:^|\.)(?:douyinvod\.com|douyin\.com)$/
-        : /(?:^|\.)(?:xhscdn\.com|xiaohongshu\.com)$/;
-    const paths = new Map();
-    for (const resource of performance.getEntriesByType('resource')) {
-        const url = new URL(resource.name);
-        if (url.protocol !== 'https:' || !resourceHosts.test(url.hostname)) continue;
-        if (platform === 'douyin' ? !/media-audio|\/aweme\/v1\/play\//.test(url.href) : !/\/stream\/|\.mp4(?:$|\?)/.test(url.href)) continue;
-        if (!paths.has(url.pathname)) paths.set(url.pathname, url.href);
+    let videos = [], bound = [], direct = [], noteStreams = 0;
+    if (!imageNote) {
+        try { player.muted = true; player.volume = 0; } catch {}
+        const duration = player.duration;
+        videos = [{src: player.currentSrc, duration, active: !player.paused,
+            sources: [...player.querySelectorAll('source[src]')].map(source => source.src)}];
+        const host = xhs ? /(?:^|\.)(?:xhscdn\.com|xiaohongshu\.com)$/ : /(?:^|\.)(?:douyinvod\.com|douyin\.com)$/;
+        const mediaUrl = (value, upgrade = false) => {
+            if (typeof value !== 'string') return null;
+            try {
+                const u = new URL(upgrade ? value.replace(/^http:/, 'https:') : value);
+                return u.protocol === 'https:' && host.test(u.hostname) && !u.username && !u.password ? u : null;
+            }
+            catch { return null; }
+        };
+        const variants = Object.values(note?.video?.media?.stream || {}).filter(Array.isArray).flat()
+            .map(v => ({...v, url: mediaUrl(v?.masterUrl, true)?.href}))
+            .filter(v => v.url && (!v.format || v.format === 'mp4') && Number(v.audioBitrate) > 0);
+        const estimate = v => Number(v.size) || Number(v.avgBitrate) * duration / 8 || Infinity;
+        const readable = v => Number(Math.min(v.width, v.height) >= 720);
+        variants.sort((a, b) => readable(b) - readable(a) || estimate(a) - estimate(b));
+        noteStreams = variants.length;
+        direct = [player.currentSrc, ...videos[0].sources].filter(u => xhs ? mediaUrl(u) : u.startsWith('https:'));
+        bound = [...new Set([...variants.map(v => v.url), ...direct])];
+        if (!bound.length) {
+            const paths = new Map();
+            for (const {name} of performance.getEntriesByType('resource')) {
+                const u = mediaUrl(name);
+                if (u && (xhs ? /\/stream\/|\.mp4(?:$|\?)/.test(u.href) : /media-audio|\/aweme\/v1\/play\//.test(u.href))) {
+                    if (!paths.has(u.pathname)) paths.set(u.pathname, u.href);
+                }
+            }
+            if (paths.size !== 1) return {reason: paths.size ? 'ambiguous_stream' : 'player_pending'};
+            bound = [...paths.values()];
+        }
     }
-    const direct = [player.currentSrc, ...videos[0].sources].filter(url => url.startsWith('https:'));
-    if (!direct.length && paths.size !== 1) return null;
-    const bound = direct.length ? direct : [...paths.values()];
     const textOf = sel => (document.querySelector(sel)?.textContent || '').trim();
     const metric = v => { const m = /(?:^|\s)(\d+(?:\.\d+)?\s*[万亿wWkK]?)(?:\s|$)/.exec(String(v || '')); return m ? m[1].replace(/\s+/g, '') : ''; };
     const bodyText = document.body?.innerText || '';
@@ -447,10 +470,10 @@ function playerEvidence(platform, targetHost, expectedId) {
         const likes = metric(likeEl?.textContent) || metric(likeEl?.getAttribute('aria-label')?.replace(/^点赞\s*/, ''));
         if (likes) meta.like_count = likes;
     } else {
-        const noteScope = document.querySelector('#noteContainer') || document.querySelector('.note-container') || document.querySelector('.note-detail-mask') || document;
         const firstText = (...sels) => {
             for (const sel of sels) {
-                const txt = (noteScope.querySelector(sel)?.textContent || '').trim();
+                const el = (noteScope || document).querySelector(sel);
+                const txt = el?.getClientRects().length ? (el.innerText || el.textContent || '').trim() : '';
                 if (txt) return txt;
             }
             return '';
@@ -473,8 +496,14 @@ function playerEvidence(platform, targetHost, expectedId) {
         const likes = metric(firstText('.engage-bar .like-wrapper .count', '.interact-container .like-wrapper .count', '.engage-bar-container .like-wrapper .count'));
         if (likes) meta.like_count = likes;
     }
+    if (imageNote) {
+        const slides = noteScope.querySelectorAll('[data-swiper-slide-index], .swiper-slide');
+        if (!meta.text && ![...slides].some(el => el.querySelector('img')?.getClientRects().length)) return {reason: 'page_pending'};
+        const indices = new Set([...slides].map((el, i) => el.getAttribute('data-swiper-slide-index') ?? i));
+        return {url: location.href, ...meta, content_type: '图文', expected_image_count: note.imageList?.length || indices.size};
+    }
     return {url: location.href, ...meta, videos, duration: player.duration,
-        ...(platform === 'douyin' ? {audioUrls: direct.length ? [] : bound} : {stream_urls: bound})};
+        ...(xhs ? {content_type: '视频', stream_urls: bound, note_stream_count: noteStreams} : {audioUrls: direct.length ? [] : bound})};
 }
 
 function save(path, result) {
@@ -547,25 +576,39 @@ async function verifyBrowser(tab, endpointInfo, output, customUrl) {
 async function collect(tab, address, platform, mode, output, limit) {
     const expectedPath = address.pathname.replace(/\/$/, '');
     if (mode === 'media') {
+        let reason = 'player_pending', scriptError;
         for (let attempt = 0; attempt < 16; attempt++) {
-            const result = await tab.evaluate(playerEvidence, platform, address.hostname, workId(address, platform));
-            if (result && workId(new URL(result.url), platform) === workId(address, platform)) {
+            let result;
+            try {
+                result = await tab.evaluate(playerEvidence, platform, address.hostname, workId(address, platform));
+            } catch (error) {
+                if (error.code !== 'page_script_error') throw error;
+                reason = error.code;
+                scriptError = error.message;
+            }
+            const sameWork = result?.url && workId(new URL(result.url), platform) === workId(address, platform);
+            const ready = sameWork && (platform !== 'xiaohongshu' || result.content_type !== '视频' || result.note_stream_count || attempt >= 5);
+            if (attempt >= 5 || (ready && platform === 'xiaohongshu')) {
+                const gated = await tab.evaluate(pageGate);
+                if (gated.gate === 'site_restricted') throw new Error('页面被平台限制访问：' + (gated.detail || '安全限制'));
+                if (gated.gate === 'needs_login' || gated.gate === 'needs_verification') return gateReply(tab, gated);
+            }
+            if (ready) {
                 save(output, result);
                 return {status: 'ready', browser_connected: true, page_accessible: true, platform_logged_in: null, path: output};
             }
-            if (attempt >= 5) {
-                const gated = await tab.evaluate(pageGate);
-                if (gated.gate === 'site_restricted') throw new Error('页面被平台限制访问：' + (gated.detail || '安全限制'));
-                if (gated.gate === 'needs_login' || gated.gate === 'needs_verification') {
-                    return await gateReply(tab, gated);
-                }
-            }
+            if (result?.reason && reason !== 'page_script_error') reason = result.reason;
             await wait(500);
         }
-        const finalGate = await tab.evaluate(pageGate);
-        if (finalGate.gate === 'site_restricted') throw new Error('页面被平台限制访问：' + (finalGate.detail || '安全限制'));
-        if (finalGate.gate === 'blank_page') throw new Error('页面为空白页，未能加载目标作品');
-        throw new Error('该页未确认唯一主播放器或同篇播放资源');
+        const gated = await tab.evaluate(pageGate);
+        if (gated.gate === 'blank_page') throw new Error('页面为空白页，未能加载目标作品');
+        const failures = {
+            page_script_error: scriptError,
+            ambiguous_stream: '找到多条播放资源，无法确认归属当前作品',
+            player_pending: '播放器尚未就绪或暂无同篇播放资源',
+            page_pending: '图文正文或图序尚未加载',
+        };
+        throw browserError(reason, failures[reason]);
     }
     let batch;
     try {
@@ -983,20 +1026,44 @@ async function acquireActiveTabLock(mode) {
     return () => {};
 }
 
+async function visitTab(info, tabId, url, background, strictBackground, settle, visit) {
+    const tab = await chromeTab(info.origin, tabId, info.wsUrl, background, strictBackground);
+    let outcome;
+    try {
+        const key = u => u.origin + u.pathname.replace(/\/$/, '');
+        const samePage = tab.reused && await tab.evaluate(() => location.href)
+            .then(href => key(new URL(href)) === key(url)).catch(() => false);
+        if (!samePage) {
+            const result = await tab.call('Page.navigate', {url: url.href});
+            if (result.errorText) throw new Error('指定网页未能在桌面打开：' + result.errorText);
+            await wait(settle);
+        }
+        outcome = await visit(tab);
+        console.log(JSON.stringify(outcome));
+    } finally {
+        if (outcome?.tab_kept_open) tab.disconnect();
+        else await tab.close();
+    }
+}
+
 async function main() {
     if (typeof WebSocket !== 'function') throw new Error('直连桌面 Chrome 需要支持 WebSocket 的 Node.js 22+');
     const {positional, tabId, ids, batchSize, strictBackground} = parseCli(process.argv.slice(2));
     const [mode, arg1, arg2, arg3] = positional;
     if (mode === 'probe') {
-        try {
-            const info = await chromeEndpoint();
-            console.log(JSON.stringify({status: 'connected', browser_connected: true, endpoint: info.origin, browser: info.browser}));
-            return;
-        } catch (error) {
-            const status = ['needs_permission', 'port_occupied'].includes(error.code) ? error.code : 'needs_launch';
-            console.log(JSON.stringify({status, browser_connected: false, message: error.message}));
-            process.exitCode = 1;
-            return;
+        const attempts = arg1 === 'wait' ? 10 : 1;
+        for (let i = 0; i < attempts; i++) {
+            if (attempts > 1) await wait(800);
+            try {
+                const {origin, browser} = await chromeEndpoint();
+                console.log(JSON.stringify({status: 'connected', browser_connected: true, endpoint: origin, browser}));
+                return;
+            } catch (error) {
+                if (error.code === 'needs_launch' && i + 1 < attempts) continue;
+                console.log(JSON.stringify({status: error.code || 'needs_launch', browser_connected: false, message: error.message}));
+                process.exitCode = 1;
+                return;
+            }
         }
     }
     if (mode === 'verify') {
@@ -1022,47 +1089,8 @@ async function main() {
         } finally { releaseLock(); }
         return;
     }
-    if (mode === 'article') {
-        if (!arg1 || !arg2) {
-            throw new Error('用法：browser_collect.js article <知乎回答或专栏 HTTPS 链接> <输出 JSON> [--tab <tabId>]');
-        }
-        const notReady = requireMachineReady();
-        if (notReady) {
-            console.log(JSON.stringify(notReady));
-            process.exitCode = 2;
-            return;
-        }
-        const info = await chromeEndpoint();
-        const target = zhihuPage(arg1);
-        const tab = await chromeTab(info.origin, tabId, info.wsUrl, true, strictBackground);
-        let keepOpen = false;
-        try {
-            let shouldNavigate = true;
-            if (tab.reused) {
-                try {
-                    const currentHref = await tab.evaluate(() => location.href);
-                    const cur = new URL(currentHref);
-                    if (cur.protocol === 'https:' && cur.hostname === target.url.hostname
-                        && cur.pathname.replace(/\/$/, '') === target.url.pathname.replace(/\/$/, '')) {
-                        shouldNavigate = false;
-                    }
-                } catch {}
-            }
-            if (shouldNavigate) {
-                const result = await tab.call('Page.navigate', {url: target.url.href});
-                if (result.errorText) throw new Error('指定网页未能在桌面打开：' + result.errorText);
-                await wait(750);
-            }
-            const outcome = await collectZhihuArticle(tab, target, resolve(arg2));
-            if (outcome.tab_kept_open) keepOpen = true;
-            console.log(JSON.stringify(outcome));
-        } finally {
-            if (keepOpen) tab.disconnect();
-            else await tab.close();
-        }
-        return;
-    }
-    if (!['list', 'media'].includes(mode) || !arg1 || !arg2 || (arg3 && (mode !== 'list' || !/^[1-9]\d*$/.test(arg3)))) {
+    const article = mode === 'article';
+    if (!['list', 'media', 'article'].includes(mode) || !arg1 || !arg2 || (arg3 && (mode !== 'list' || !/^[1-9]\d*$/.test(arg3)))) {
         throw new Error('用法：browser_collect.js probe | verify <凭证.json> [URL] | list|media|article <网页链接> <输出 JSON> [条数] [--tab <tabId>] | covers <批次JSON> <输出目录> --ids <id1,id2>');
     }
     const notReady = requireMachineReady();
@@ -1072,40 +1100,18 @@ async function main() {
         return;
     }
     const info = await chromeEndpoint();
-    const {url, platform} = await webPage(arg1, mode);
-    const useBackground = mode === 'list' && strictBackground;
-    const releaseLock = useBackground ? () => {} : await acquireActiveTabLock(mode);
+    const target = article ? zhihuPage(arg1) : await webPage(arg1, mode);
+    const background = article || (mode === 'list' && strictBackground);
+    const releaseLock = background ? () => {} : await acquireActiveTabLock(mode);
     try {
-        const tab = await chromeTab(info.origin, tabId, info.wsUrl, useBackground, strictBackground);
-        let keepOpen = false;
-        try {
-            let shouldNavigate = true;
-            if (tab.reused) {
-                try {
-                    const currentHref = await tab.evaluate(() => location.href);
-                    const cur = new URL(currentHref);
-                    if (cur.protocol === 'https:' && cur.hostname === url.hostname
-                        && cur.pathname.replace(/\/$/, '') === url.pathname.replace(/\/$/, '')) {
-                        shouldNavigate = false;
-                    }
-                } catch {}
-            }
-            if (shouldNavigate) {
-                const result = await tab.call('Page.navigate', {url: url.href});
-                if (result.errorText) throw new Error('指定网页未能在桌面打开：' + result.errorText);
-                await wait(650);
-            }
-            const outcome = await collect(tab, url, platform, mode, resolve(arg2), Number(arg3) || null);
-            if (outcome.tab_kept_open) keepOpen = true;
-            console.log(JSON.stringify(outcome));
-        } finally {
-            if (keepOpen) tab.disconnect();
-            else await tab.close();
-        }
+        const output = resolve(arg2);
+        await visitTab(info, tabId, target.url, background, strictBackground, article ? 750 : 650, tab =>
+            article ? collectZhihuArticle(tab, target, output) : collect(tab, target.url, target.platform, mode, output, Number(arg3) || null));
     } finally { releaseLock(); }
 }
 
 main().catch(error => {
-    console.error(error.message);
+    if (error.code) console.error(JSON.stringify({status: error.code, message: error.message}));
+    else console.error(error.message);
     process.exitCode = 1;
 });

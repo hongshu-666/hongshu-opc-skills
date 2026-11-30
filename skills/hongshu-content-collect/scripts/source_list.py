@@ -2,14 +2,14 @@
 """Update only the explicitly selected source Markdown table after verified intake."""
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 import sys
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from media_common import same_work, work_identity as identity
+from media_common import same_work
+from account_data import likes, write_file
 
 
 def cells(line):
@@ -99,23 +99,56 @@ def update(path, source=None):
     if result != original:
         if path.read_bytes() != original:
             raise RuntimeError("清单已被其他窗口修改，停止写入")
-        with path.open("wb") as handle:
-            handle.write(result)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if path.read_bytes() != result:
-            raise RuntimeError("清单回读不一致")
+        write_file(path, result, replace=True)
     return {"status": "marked" if source else "initialized", "path": str(path), "changed": result != original}
+
+
+def reorder(path, work_dir, minimum):
+    original = path.read_bytes()
+    lines = original.decode("utf-8").splitlines(keepends=True)
+    first, last, labels, _ = table(lines)
+    if labels.count("点赞数") != 1 or labels.count("序号") != 1:
+        raise ValueError("作品表须有唯一的点赞数和序号列")
+    like_col, number_col = labels.index("点赞数"), labels.index("序号")
+    ranked = []
+    for line in lines[first + 2:last]:
+        parts, start, _ = cells(line)
+        value, _ = likes(parts[start + like_col])
+        if minimum is None or (value is not None and value >= minimum):
+            ranked.append((value, parts, start))
+    ranked.sort(key=lambda row: (row[0] is not None, row[0] or 0), reverse=True)
+    ending = "\r\n" if lines[first].endswith("\r\n") else "\n"
+    reordered = []
+    for index, (_, parts, start) in enumerate(ranked, 1):
+        col = start + number_col
+        parts[col] = re.sub(r"\S+", str(index), parts[col], count=1) if parts[col].strip() else str(index)
+        reordered.append("|".join(parts) + ending)
+    result = "".join(lines[:first + 2] + reordered + lines[last:]).encode("utf-8")
+    if result != original:
+        if work_dir == path.parent:
+            raise ValueError("请指定与交付目录分开的过程缓存")
+        write_file(work_dir / "replaced-list.md", original, replace=True)
+        if path.read_bytes() != original:
+            raise RuntimeError("清单已被其他窗口修改，停止写入")
+        write_file(path, result, replace=True)
+    return {"status": "reordered", "path": str(path), "count": len(ranked), "changed": result != original}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("init", "mark"))
+    parser.add_argument("action", choices=("init", "mark", "reorder"))
     parser.add_argument("path", type=Path)
+    parser.add_argument("--work-dir", type=Path)
+    parser.add_argument("--min-likes", type=int)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--manifest", type=Path)
     group.add_argument("--verified-note", type=Path, help="仅在执行者已核实完整后使用；文件存在不代表完整")
     args = parser.parse_args()
+    if args.action == "reorder":
+        if not args.work_dir or args.manifest or args.verified_note or (args.min_likes is not None and args.min_likes < 0):
+            parser.error("reorder 需要 --work-dir，可选非负 --min-likes")
+        print(json.dumps(reorder(args.path.resolve(), args.work_dir.resolve(), args.min_likes), ensure_ascii=False))
+        raise SystemExit(0)
     source = None
     if args.action == "mark":
         if args.manifest:

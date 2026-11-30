@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import html
-import json
 from pathlib import Path
 import re
 import subprocess
@@ -16,11 +15,12 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
+    media_commands, run_media_cli,
     USER_AGENT, EnvironmentBlocked, NoSpeechDetected, _next_acquisition_route, acquisition,
-    acquisition_denied, check_runtime as shared_check_runtime, clean_topic_title, default_work_root,
-    diarize_existing, executable, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
+    acquisition_denied, cancel_pending_acquisition, clean_topic_title, default_work_root,
+    executable, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, probe_media,
-    read_json, run, run_asr, safe_error, shared_retry_excerpt as retry_excerpt, transcribe_and_merge, write_json,
+    read_json, run, run_asr, safe_error, transcribe_and_merge, write_json,
 )
 
 CUE_TIME_RE = re.compile(r"^(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})")
@@ -270,11 +270,7 @@ def prepare_one(
                     acquisition(manifest, "finish", outcome="success", media=media, info=info)
                 except Exception as exc:
                     if is_environment_error(exc):
-                        cur_m = read_json(manifest)
-                        att = (cur_m.get("acquisition") or {}).get("attempts") or []
-                        if att and att[-1].get("outcome") == "pending":
-                            att.pop()
-                            write_json(manifest, cur_m)
+                        cancel_pending_acquisition(manifest)
                         raise EnvironmentBlocked(f"本地工作目录权限或临时文件清理受限，请改用缓存工作目录或申请本机权限后重试：{safe_error(exc)}") from None
                     denied = acquisition_denied(exc, unauthenticated_cli=True)
                     acquisition(manifest, "finish", outcome="denied" if denied else "failed", detail=safe_error(exc))
@@ -367,30 +363,16 @@ def finalize(manifest: Path, reviewed: Path, tags: list[str] | None = None, outp
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    checker = sub.add_parser("check"); checker.add_argument("--output-dir", type=Path, required=True); checker.add_argument("--speakers", action="store_true")
-    prep = sub.add_parser("prepare"); prep.add_argument("--work-dir", type=Path, default=None); prep.add_argument("--output-dir", type=Path, required=True)
-    prep.add_argument("--media", type=Path); prep.add_argument("--subtitle", type=Path); prep.add_argument("--info-json", type=Path)
-    prep.add_argument("--speakers", action="store_true"); prep.add_argument("urls", nargs="+")
-    sub.add_parser("diarize").add_argument("--manifest", type=Path, required=True)
-    retry = sub.add_parser("retry-excerpt"); retry.add_argument("--manifest", type=Path, required=True); retry.add_argument("--clip", type=float, nargs=2, required=True, metavar=("START", "END"))
-    done = sub.add_parser("finalize"); done.add_argument("--manifest", type=Path, required=True); done.add_argument("--reviewed", type=Path, required=True)
-    done.add_argument("--output-dir", type=Path); done.add_argument("--tags", nargs="+"); done.add_argument("--title"); done.add_argument("--verified-silence", action="store_true")
-    args = parser.parse_args()
-    try:
-        if args.action == "check":
-            result = shared_check_runtime([args.output_dir], executable, speakers=args.speakers, downloader=True)
-        elif args.action == "prepare":
-            result = prepare(args.urls, args.work_dir, args.output_dir, speakers=args.speakers, media_override=args.media, subtitle_override=args.subtitle, info_override=args.info_json)
-        elif args.action == "diarize":
-            result = diarize_existing(args.manifest)
-        elif args.action == "retry-excerpt":
-            result = retry_excerpt(args.manifest, *args.clip)
-        else:
-            result = finalize(args.manifest, args.reviewed, tags=args.tags, output_dir=args.output_dir, title_override=args.title, verified_silence=args.verified_silence)
-    except Exception as exc:
-        result = {"status": "environment_blocked" if args.action == "check" or is_environment_error(exc) else "failed", "error": safe_error(exc)}
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 2 if result.get("status") == "environment_blocked" else int(result.get("status") in ("partial", "failed", "invalid_draft", "needs_media"))
+    media_commands(sub, lambda a: finalize(a.manifest, a.reviewed, a.tags, a.output_dir, a.title, a.verified_silence), downloader=True)
+    prep = sub.add_parser("prepare")
+    prep.add_argument("--work-dir", type=Path)
+    prep.add_argument("--output-dir", type=Path, required=True)
+    for name in ("media", "subtitle", "info-json"):
+        prep.add_argument("--" + name, type=Path)
+    prep.add_argument("--speakers", action="store_true")
+    prep.add_argument("urls", nargs="+")
+    prep.set_defaults(run_action=lambda a: prepare(a.urls, a.work_dir, a.output_dir, speakers=a.speakers, media_override=a.media, subtitle_override=a.subtitle, info_override=a.info_json))
+    return run_media_cli(parser, partial_error=True)
 
 
 if __name__ == "__main__":

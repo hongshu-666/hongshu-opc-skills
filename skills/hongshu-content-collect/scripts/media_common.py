@@ -19,9 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
 from urllib.parse import parse_qs, unquote, urlsplit
-import urllib.request
 import wave
 from zoneinfo import ZoneInfo
 
@@ -33,9 +31,12 @@ MULTI_SPEAKER_RE = re.compile(r"对谈|访谈|专访|对话|连麦|采访|问答
 BAD_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 CONTROL_WS_RE = re.compile(r"[\u200b-\u200f\ufeff]")
 PLATFORM_BOT_RE = re.compile(r"(?<![A-Za-z0-9._-])@(?:抖音小助手|DOU\+小助手|巨量引擎小助手|小红书(?:成长|创作)?助手|薯队长|哔哩哔哩创作中心)\s*", re.I)
-TRAILING_ATTACH_RE = re.compile(r"(?:[\s，,、|｜\-—]*(?:#[^\s#]+|(?<![A-Za-z0-9._-])@[^\s#@，。！？!?；;：:、\"'”’()（）\[\]【】]+))+\s*$")
-CJK_BEFORE_INLINE_MENTION_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=@[^\s#@，。！？!?；;：:、\"'”’()（）\[\]【】]+)")
-INLINE_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._-])@([^\s#@，。！？!?；;：:、\"'”’()（）\[\]【】]+)(?:\s+(?=[\u4e00-\u9fff，。！？!?；;：:、]))?")
+MENTION_BOUNDARY = r"""\s#@，。！？!?；;：:、"'”’()（）\[\]【】"""
+PRONOUN_MENTION = rf"[我你他她](?:一下|一声|[啦呀啊哦吧嘛呢了])?(?=[{MENTION_BOUNDARY}]|$)"
+ACCOUNT_MENTION = rf"@(?!{PRONOUN_MENTION})([^{MENTION_BOUNDARY}]+)"
+TRAILING_ATTACH_RE = re.compile(rf"(?:[\s，,、|｜\-—]*(?:#[^\s#]+|(?<![A-Za-z0-9._-]){ACCOUNT_MENTION}))+\s*$")
+CJK_BEFORE_INLINE_MENTION_RE = re.compile(rf"(?<=[\u4e00-\u9fff])\s+(?={ACCOUNT_MENTION})")
+INLINE_MENTION_RE = re.compile(rf"(?<![A-Za-z0-9._-]){ACCOUNT_MENTION}(?:\s+(?=[\u4e00-\u9fff，。！？!?；;：:、]))?")
 TRAILING_SITE_RE = re.compile(r"\s*[-_|｜]\s*(?:抖音|小红书|哔哩哔哩|bilibili|知乎)\s*$", re.I)
 LEADING_JUNK_RE = re.compile(r"^[，,、|｜\-—\s:：;；]+")
 TRAILING_JUNK_RE = re.compile(r"[，,、|｜\-—\s:：;；]+$")
@@ -128,19 +129,6 @@ def _default_chrome_path() -> str:
     return shutil.which("google-chrome") or shutil.which("chromium") or ""
 
 
-def _dedicated_profile_candidates() -> list[Path]:
-    out: list[Path] = []
-    recorded = _recorded_env().get("chrome_profile")
-    for cand in (
-        Path(recorded) if recorded else None,
-        persistent_app_dir() / "chrome-profile",
-        Path.home() / ".cache/chrome-devtools-mcp/chrome-profile",
-    ):
-        if cand is not None and cand not in out:
-            out.append(cand)
-    return out
-
-
 def default_work_root(platform_key: str, item_key: str = "") -> Path:
     base = Path.home() / ".cache/reach-tools/work" / platform_key
     target = (base / item_key) if item_key else base
@@ -155,93 +143,25 @@ def default_work_root(platform_key: str, item_key: str = "") -> Path:
         return fallback
 
 
-def _probe_local_chrome(port: int | None = None, expected_profile: Path | None = None) -> tuple[dict | None, str]:
-    """Return (info, state) where state in ('connected', 'needs_launch', 'needs_permission', 'port_occupied')."""
-    profiles = [expected_profile] if expected_profile is not None else []
-    for p in _dedicated_profile_candidates():
-        if p not in profiles:
-            profiles.append(p)
-    dap_ws_by_port: dict[int, set[str]] = {}
-    candidate_ports: list[int] = []
-    for prof in profiles:
-        dap = prof / "DevToolsActivePort"
-        if dap.is_file():
-            try:
-                lines = [s.strip() for s in dap.read_text(encoding="utf-8").splitlines() if s.strip()]
-                if len(lines) >= 2 and lines[0].isdigit() and lines[1].startswith("/devtools/browser/"):
-                    p_num = int(lines[0])
-                    if 1 <= p_num <= 65535:
-                        dap_ws_by_port.setdefault(p_num, set()).add(lines[1])
-                        if p_num not in candidate_ports:
-                            candidate_ports.append(p_num)
-            except Exception:
-                pass
-    ps_dedicated: set[int] = set()
-    ps_unsafe: set[int] = set()
-    ps_foreign: set[int] = set()
-    if platform.system() != "Windows":
-        try:
-            ps_out = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, timeout=1.5).stdout
-            for line in ps_out.splitlines():
-                if not re.match(r"^\s*(?:/(?:Applications|Users/[^/\n]+/Applications)/Google Chrome\.app/Contents/MacOS/Google Chrome|/\S+/(?:google-chrome(?:-stable)?|chromium|chrome))(?:\s|$)", line):
-                    continue
-                m_port = re.search(r"--remote-debugging-port(?:=|\s+)(\d+)", line)
-                if not m_port:
-                    continue
-                p_num = int(m_port.group(1))
-                if not (1 <= p_num <= 65535):
-                    continue
-                if re.search(r"\s--no-sandbox(?:\s|$)", line):
-                    ps_unsafe.add(p_num)
-                elif any(str(prof) in line for prof in profiles):
-                    ps_dedicated.add(p_num)
-                    if p_num not in candidate_ports:
-                        candidate_ports.append(p_num)
-                else:
-                    ps_foreign.add(p_num)
-        except Exception:
-            pass
-    ports_to_check = [port] if port is not None else candidate_ports
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    saw_permission = False
-    saw_occupied = False
-    for p_num in ports_to_check:
-        try:
-            with opener.open(f"http://127.0.0.1:{p_num}/json/version", timeout=1.2) as resp:
-                info = json.loads(resp.read().decode("utf-8"))
-                if isinstance(info, dict) and info.get("webSocketDebuggerUrl") and re.match(r"^(?:Chrome|Chromium)/", str(info.get("Browser") or "")):
-                    ws_path = urlsplit(str(info["webSocketDebuggerUrl"])).path
-                    if p_num in ps_unsafe or p_num in ps_foreign:
-                        saw_occupied = True
-                        continue
-                    dap_ws = dap_ws_by_port.get(p_num, set())
-                    dap_matched = ws_path in dap_ws
-                    ps_matched = (p_num in ps_dedicated) and (not dap_ws or dap_matched)
-                    if dap_matched or ps_matched:
-                        return {"endpoint": f"http://127.0.0.1:{p_num}", "port": p_num, "browser": info["Browser"]}, "connected"
-                    saw_occupied = True
-        except PermissionError:
-            saw_permission = True
-        except urllib.error.URLError as exc:
-            if isinstance(exc.reason, PermissionError) or getattr(exc.reason, "errno", None) in (1, 13):
-                saw_permission = True
-        except OSError as exc:
-            if getattr(exc, "errno", None) in (1, 13):
-                saw_permission = True
-        except Exception:
-            pass
-    if saw_permission:
-        return None, "needs_permission"
-    if saw_occupied:
-        return None, "port_occupied"
-    return None, "needs_launch"
+def _probe_local_chrome(node: str, *, wait_for_launch: bool = False) -> dict:
+    cmd = [node, str(Path(__file__).with_name("browser_collect.js")), "probe"]
+    if wait_for_launch:
+        cmd.append("wait")
+    env = {k: v for k, v in os.environ.items() if k != "REACH_CHROME_URL"}
+    result = subprocess.run(cmd, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=40)
+    if not result.stdout.strip():
+        raise EnvironmentBlocked(safe_error(RuntimeError(result.stderr or "无法核验专用浏览器")))
+    data = json.loads(result.stdout)
+    if data["status"] == "connected":
+        data["port"] = urlsplit(data["endpoint"]).port
+    return data
 
 
 def _applescript_string(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def env_browser_launcher(chrome_path: str = "", launch: bool = False) -> dict:
+def env_browser_launcher(chrome_path: str = "", launch: bool = False, node_path: str = "") -> dict:
     chrome = str(Path(chrome_path).expanduser().resolve()) if chrome_path else _default_chrome_path()
     if not chrome or not Path(chrome).is_file():
         raise EnvironmentBlocked("未找到本机 Google Chrome；请先经用户确认安装官方 Chrome")
@@ -325,13 +245,10 @@ def env_browser_launcher(chrome_path: str = "", launch: bool = False) -> dict:
             return {"status": "launcher_build_failed", **base, "message": f"未能生成专用采集浏览器启动器，请勿自行改用其他 Chrome 启动参数：{safe_error(exc)}"}
     if not launch:
         return {"status": "ready", **base}
-    live, state = _probe_local_chrome(expected_profile=profile)
-    if live:
-        return {"status": "connected", **base, **live}
-    if state == "needs_permission":
-        return {"status": "needs_permission", **base, "message": "当前会话缺少连接本机采集浏览器端口的权限，请申请本机权限后重试，无需重新打开浏览器"}
-    if state == "port_occupied":
-        return {"status": "port_occupied", **base, "message": "检测到冲突或关闭安全保护（--no-sandbox）的旧浏览器实例，保留现场不强行连接，请先退出旧实例后重试"}
+    node = node_path or executable("node")
+    probe = _probe_local_chrome(node)
+    if probe["status"] != "needs_launch":
+        return {**base, **probe}
     try:
         if system == "Darwin":
             run(["open", str(launcher)])
@@ -343,15 +260,9 @@ def env_browser_launcher(chrome_path: str = "", launch: bool = False) -> dict:
         if is_environment_error(exc):
             return {"status": "needs_permission", **base, "message": f"当前会话无法代开采集浏览器：{safe_error(exc)}"}
         return {"status": "needs_manual_launch", **base, "message": f"未能自动打开采集浏览器，请用户直接点击打开：{launcher}"}
-    for _ in range(10):
-        time.sleep(0.8)
-        live, state = _probe_local_chrome(expected_profile=profile)
-        if live:
-            return {"status": "connected", **base, **live}
-        if state == "needs_permission":
-            return {"status": "needs_permission", **base, "message": "采集浏览器可能已启动，但当前会话缺少连接本机端口的权限，请申请本机权限后重试"}
-        if state == "port_occupied":
-            return {"status": "port_occupied", **base, "message": "检测到非专用浏览器实例占用连接，保留现场不强行连接"}
+    probe = _probe_local_chrome(node, wait_for_launch=True)
+    if probe["status"] != "needs_launch":
+        return {**base, **probe}
     return {"status": "needs_manual_launch", **base, "message": f"未能自动连上采集浏览器，请不要改用 --no-sandbox，直接请用户点击打开一次：{launcher}"}
 
 
@@ -706,31 +617,19 @@ def env_status(agent: str | None = None) -> dict:
         return {"status": "not_ready", "reason": f"当前模型配置（{runtime['model']}）与已验收记录不一致", "path": str(path)}
     if missing:
         return {"status": "not_ready", "reason": f"登记路径或关键权重无效：{', '.join(missing)}", "missing": missing, "path": str(path)}
-    effective_tools = dict(tools)
+    status, effective_tools = "ready", dict(tools)
     if agent:
         entry = (data.get("agents") or {}).get(agent) or {}
-        agent_node = entry.get("node") or tools.get("node")
-        agent_python = entry.get("python") or tools.get("python")
-        if not (
-            entry.get("browser_verified")
-            and entry.get("tools_verified")
-            and agent_node and Path(agent_node).is_file()
-            and agent_python and Path(agent_python).is_file()
-        ):
-            shared_only = {k: tools[k] for k in SHARED_TOOL_KEYS if tools.get(k)}
-            return {
-                "status": "needs_agent_verify", "machine_ready": True, "agent": agent,
-                "tools": shared_only, "model_path": model_path,
-                "chrome_profile": data.get("chrome_profile") or str(dedicated_chrome_profile()),
-                "chrome_launcher": data.get("chrome_launcher") or str(dedicated_chrome_launcher()),
-                "path": str(path),
-            }
-        effective_tools.update(node=agent_node, python=agent_python)
+        agent_tools = {key: entry.get(key) or tools.get(key) for key in ("node", "python")}
+        if entry.get("browser_verified") and entry.get("tools_verified") and all(p and Path(p).is_file() for p in agent_tools.values()):
+            effective_tools.update(agent_tools)
+        else:
+            status = "needs_agent_verify"
+            effective_tools = {key: tools[key] for key in SHARED_TOOL_KEYS if tools.get(key)}
     return {
-        "status": "ready", "machine_ready": True, "agent": agent, "tools": effective_tools, "model_path": model_path,
+        "status": status, "machine_ready": True, "agent": agent, "tools": effective_tools, "model_path": model_path,
         "chrome_profile": data.get("chrome_profile") or str(dedicated_chrome_profile()),
-        "chrome_launcher": data.get("chrome_launcher") or str(dedicated_chrome_launcher()),
-        "path": str(path),
+        "chrome_launcher": data.get("chrome_launcher") or str(dedicated_chrome_launcher()), "path": str(path),
     }
 
 
@@ -1159,6 +1058,14 @@ def acquisition(path: Path | str, action: str, route: str | None = None, outcome
     return data
 
 
+def cancel_pending_acquisition(path: Path):
+    data = read_json(path)
+    attempts = (data.get("acquisition") or {}).get("attempts") or []
+    if attempts and attempts[-1].get("outcome") == "pending":
+        attempts.pop()
+        write_json(path, data)
+
+
 def acquisition_denied(exc: Exception | str, unauthenticated_cli: bool = False) -> bool:
     """Distinguish explicit platform content denial from unauthenticated CLI 403/login or local FS permission errors."""
     if isinstance(exc, PermissionError):
@@ -1228,7 +1135,7 @@ def fetch_verified_media(urls: str | list[str], platform: str, output: Path, sta
         for candidate in candidates:
             res = subprocess.run(
                 [
-                    executable("curl"), "--disable", "--http1.1", "--fail", "--location", "--retry", "0",
+                    executable("curl"), "--disable", "--fail", "--location", "--retry", "0",
                     "--connect-timeout", "15", "--max-time", str(timeout),
                     "-H", f"Referer: {PLATFORM_REFERERS[platform]}", "-H", f"Origin: {PLATFORM_ORIGINS[platform]}",
                     "-H", f"User-Agent: {USER_AGENT}", "-o", str(part), candidate,
@@ -1266,11 +1173,7 @@ def fetch_verified_media(urls: str | list[str], platform: str, output: Path, sta
         if is_environment_error(exc):
             if state_path is not None:
                 try:
-                    cur_s = read_json(state_path)
-                    att = (cur_s.get("acquisition") or {}).get("attempts") or []
-                    if att and att[-1].get("outcome") == "pending":
-                        att.pop()
-                        write_json(state_path, cur_s)
+                    cancel_pending_acquisition(Path(state_path))
                 except Exception:
                     pass
             if isinstance(exc, EnvironmentBlocked):
@@ -1546,36 +1449,23 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
             return {"status": "saved", "output": str(existing), "title": final_title, "published": pub_value, "used_entry_date": used_entry_date, "review_stats": stats}
         return {"status": "existing_needs_format_review", "output": str(existing)}
 
-    safe_name = BAD_FILENAME_RE.sub("_", final_title).strip(" .") or work_id or "未命名"
-    base = f"{fname_date:%y.%m.%d}-{safe_name}"
-    target = output_dir / f"{base}.md"
-    suffix = 2
-    while target.exists() and (not replace_path or target.resolve() != Path(replace_path).resolve()):
-        target = output_dir / f"{base}-{suffix}.md"
-        suffix += 1
-
     if replace_path:
-        replace_resolved = Path(replace_path).resolve()
-        if backup_dir is not None and replace_resolved.is_file():
+        target = Path(replace_path).resolve()
+        if backup_dir is not None:
             backup_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(replace_resolved, backup_dir / "replaced.md")
-        if replace_resolved == target.resolve():
-            target.write_text(content, encoding="utf-8")
-        else:
-            tmp: Path | None = None
-            try:
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_dir, prefix=".note-", delete=False) as handle:
-                    handle.write(content)
-                    tmp = Path(handle.name)
-                tmp.replace(target)
-                tmp = None
-            finally:
-                if tmp is not None:
-                    tmp.unlink(missing_ok=True)
-            replace_resolved.unlink()
+            shutil.copy2(target, backup_dir / "replaced.md")
     else:
-        with target.open("x", encoding="utf-8") as handle:
-            handle.write(content)
+        safe_name = BAD_FILENAME_RE.sub("_", final_title).strip(" .") or work_id or "未命名"
+        base = f"{fname_date:%y.%m.%d}-{safe_name}"
+        target = output_dir / f"{base}.md"
+        suffix = 2
+        while target.exists():
+            target = output_dir / f"{base}-{suffix}.md"
+            suffix += 1
+    with target.open("w" if replace_path else "x", encoding="utf-8") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
 
     if target.read_text(encoding="utf-8") != content:
         raise RuntimeError("保存回读不一致，保留现场")
@@ -1692,7 +1582,7 @@ def finalize_manifest_note(
     """Shared finalize wrapper across Douyin, Bilibili, and Xiaohongshu."""
     started = time.perf_counter()
     data = read_json(manifest_path)
-    body = reviewed_path.read_text(encoding="utf-8")
+    body = sys.stdin.buffer.read().decode("utf-8") if str(reviewed_path) == "-" else reviewed_path.read_text(encoding="utf-8")
     final_tags = tags if tags is not None else data.get("tags")
     raw_dir = output_dir or data.get("process_root") or data.get("output_dir") or ""
     if not str(raw_dir):
@@ -1747,10 +1637,58 @@ def finalize_manifest_note(
     return {**data, "used_entry_date": saved["used_entry_date"], "review_stats": saved["review_stats"]}
 
 
+def source_prepare_args(parser):
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--work-dir", type=Path)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--speakers", action="store_true")
+
+
+def media_commands(sub, finish, *, downloader=False, published=False):
+    check = sub.add_parser("check")
+    check.add_argument("--output-dir", type=Path, required=True)
+    check.add_argument("--speakers", action="store_true")
+    check.set_defaults(run_action=lambda a: check_runtime([a.output_dir], executable, speakers=a.speakers, downloader=downloader))
+    diarize = sub.add_parser("diarize")
+    retry = sub.add_parser("retry-excerpt")
+    finalize = sub.add_parser("finalize")
+    for command in (diarize, retry, finalize):
+        command.add_argument("--manifest", type=Path, required=True)
+    diarize.set_defaults(run_action=lambda a: diarize_existing(a.manifest))
+    retry.add_argument("--clip", type=float, nargs=2, required=True, metavar=("START", "END"))
+    retry.set_defaults(run_action=lambda a: shared_retry_excerpt(a.manifest, *a.clip))
+    finalize.add_argument("--reviewed", type=Path, required=True)
+    finalize.add_argument("--output-dir", type=Path)
+    finalize.add_argument("--tags", nargs="+")
+    finalize.add_argument("--title")
+    finalize.add_argument("--verified-silence", action="store_true")
+    if published:
+        finalize.add_argument("--published")
+    finalize.set_defaults(run_action=finish)
+
+
+def run_media_cli(parser, *, partial_error=False, compact_errors=False):
+    args = parser.parse_args()
+    try:
+        result = args.run_action(args)
+    except Exception as exc:
+        blocked = args.action == "check" or is_environment_error(exc)
+        result = {"status": "environment_blocked" if blocked else "failed", "error": safe_error(exc)}
+        print(json.dumps(result, ensure_ascii=False, indent=None if compact_errors else 2))
+        return 2 if blocked else 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    status = result.get("status")
+    if partial_error and status == "environment_blocked":
+        return 2
+    return int(status in ("needs_media", "invalid_draft", "failed") or (partial_error and status == "partial"))
+
+
 def _cli_main() -> int:
-    if len(sys.argv) >= 2 and sys.argv[1] == "acquisition":
-        parser = argparse.ArgumentParser(description="Record one complete authorized acquisition attempt; never reset ABAB")
-        parser.add_argument("command")
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command")
+    exit_code = 0
+    if command == "acquisition":
         parser.add_argument("action", choices=("begin", "finish", "skip"))
         parser.add_argument("path", type=Path)
         parser.add_argument("--route", choices=("A", "B"))
@@ -1760,12 +1698,9 @@ def _cli_main() -> int:
         parser.add_argument("--info-json", type=Path)
         args = parser.parse_args()
         result = acquisition(args.path, args.action, args.route, args.outcome, args.detail, args.media, read_json(args.info_json) if args.info_json else None)
-        print(json.dumps(result["acquisition"], ensure_ascii=False))
-        return 0
+        result = result["acquisition"]
 
-    if len(sys.argv) >= 2 and sys.argv[1] == "fetch-media":
-        parser = argparse.ArgumentParser(description="Fetch verified full media stream immediately")
-        parser.add_argument("command")
+    elif command == "fetch-media":
         parser.add_argument("--url", action="append", required=True)
         parser.add_argument("--platform", choices=tuple(sorted(PLATFORM_REFERERS)), required=True)
         parser.add_argument("--output", type=Path, required=True)
@@ -1776,12 +1711,9 @@ def _cli_main() -> int:
         parser.add_argument("--require-audio", action="store_true")
         parser.add_argument("--expected-duration", type=float)
         args = parser.parse_args()
-        print(json.dumps(fetch_verified_media(args.url, args.platform, args.output, args.state, args.route, args.timeout, require_audio=args.require_audio, expected_duration=args.expected_duration, info_json=args.info_json), ensure_ascii=False, indent=2))
-        return 0
+        result = fetch_verified_media(args.url, args.platform, args.output, args.state, args.route, args.timeout, require_audio=args.require_audio, expected_duration=args.expected_duration, info_json=args.info_json)
 
-    if len(sys.argv) >= 2 and sys.argv[1] == "save-note":
-        parser = argparse.ArgumentParser(description="Save canonical 7-field Markdown note with quality gate")
-        parser.add_argument("command")
+    elif command == "save-note":
         parser.add_argument("--meta", type=Path, required=True)
         parser.add_argument("--body", type=Path, required=True)
         parser.add_argument("--output-dir", type=Path, required=True)
@@ -1798,12 +1730,8 @@ def _cli_main() -> int:
             clean_title_flag=bool(meta.get("clean_title", True)), backup_dir=args.meta.resolve().parent,
             verified_silence=bool(args.verified_silence or meta.get("verified_silence")),
         )
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
 
-    if len(sys.argv) >= 2 and sys.argv[1] == "env":
-        parser = argparse.ArgumentParser(description="Inspect local readiness, prepare/launch browser, run smoke ASR, or write stamp")
-        parser.add_argument("command")
+    elif command == "env":
         parser.add_argument("action", choices=("status", "check", "mark-ready", "browser-launcher"))
         parser.add_argument("--agent", default="")
         parser.add_argument("--output-dir", type=Path)
@@ -1817,30 +1745,25 @@ def _cli_main() -> int:
         parser.add_argument("--launch", action="store_true")
         args = parser.parse_args()
         if args.action == "status":
-            print(json.dumps(env_status(args.agent or None), ensure_ascii=False, indent=2))
-            return 0
-        if args.action == "browser-launcher":
-            result = env_browser_launcher(chrome_path=args.chrome, launch=args.launch)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0 if result.get("status") in ("ready", "connected") else 1
-        if args.action == "check":
-            dirs = [args.output_dir] if args.output_dir else []
-            result = check_runtime(dirs, executable, speakers=args.speakers, require_downloader=True, smoke=args.smoke)
+            result = env_status(args.agent or None)
+        elif args.action == "browser-launcher":
+            result = env_browser_launcher(chrome_path=args.chrome, launch=args.launch, node_path=args.node)
+            exit_code = int(result.get("status") not in ("ready", "connected"))
+        elif args.action == "check":
+            result = check_runtime([args.output_dir] if args.output_dir else [], executable, speakers=args.speakers, require_downloader=True, smoke=args.smoke)
             if args.asr_proof:
                 args.asr_proof.parent.mkdir(parents=True, exist_ok=True)
                 write_json(args.asr_proof, result)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
-        if not args.browser_proof or not args.agent or not args.chrome or not args.node:
-            raise ValueError("mark-ready 需要 --browser-proof、--agent、--chrome、--node")
-        print(json.dumps(env_mark_ready(args.browser_proof, args.asr_proof, args.reuse_machine_asr, args.agent, args.chrome, args.node), ensure_ascii=False, indent=2))
-        return 0
-
-    if len(sys.argv) >= 3 and sys.argv[1] == "_diarize":
-        print(json.dumps(diarize(Path(sys.argv[2]), Path(sys.argv[3])), ensure_ascii=False))
-        return 0
-
-    raise ValueError("未知 media_common 子命令")
+        else:
+            if not (args.browser_proof and args.agent and args.chrome and args.node):
+                raise ValueError("mark-ready 需要 --browser-proof、--agent、--chrome、--node")
+            result = env_mark_ready(args.browser_proof, args.asr_proof, args.reuse_machine_asr, args.agent, args.chrome, args.node)
+    elif command == "_diarize" and len(sys.argv) >= 3:
+        result = diarize(Path(sys.argv[2]), Path(sys.argv[3]))
+    else:
+        raise ValueError("未知 media_common 子命令")
+    print(json.dumps(result, ensure_ascii=False, indent=None if command in ("acquisition", "_diarize") else 2))
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 try:
@@ -2031,6 +2032,7 @@ def check_spec(spec_file):
         return dict(ok=False, mode=None, total_pages=0,
                     errors=['缺少制图组件（Pillow），请按 references/environment.md 配齐后重试。'], warnings=[])
     errors, warnings, total_pages, mode = [], [], 0, None
+    page_details = None
     try:
         _, spec, mode, reuse = prepare_spec(spec_file, apply_gallery=False)
         if mode in ('朋友圈', '字幕'):
@@ -2068,11 +2070,52 @@ def check_spec(spec_file):
             text = TextLayout(spec, mode)
             plans = text.pages(cover_only=bool(reuse))
             total_pages = len(plans) + len(reuse)
+            page_details, mark_lines = [], {}
+            for physical, plan in enumerate(plans, 1):
+                if plan['kind'] != 'body':
+                    continue
+                rows_by_block = {}
+                for row in plan['rows']:
+                    rows_by_block.setdefault(row['block'], []).append(row)
+                detail = dict(page=physical, rows=len(plan['rows']),
+                              bottom_gap_px=text.p['bottom'] - plan['bottom'], marks_count=0, blocks=[])
+                for bi, rows in rows_by_block.items():
+                    content = text.blocks[bi]['text']
+                    lo, hi = rows[0]['offset'], rows[-1]['end']
+                    detail['blocks'].append(dict(block=bi, full=lo == 0 and hi == len(content), text=content[lo:hi]))
+                    for a, z in text.marks[bi]:
+                        if a >= hi or z <= lo:
+                            continue
+                        detail['marks_count'] += 1
+                        mark_lines.setdefault((bi, a, z), []).extend(
+                            (physical, content[max(a, row['offset']):min(z, row['end'])])
+                            for row in rows if a < row['end'] and z > row['offset']
+                        )
+                page_details.append(detail)
+                if not detail['marks_count']:
+                    warnings.append(f'第{physical}页正文漏标：未命中高亮。')
+                elif mode == '备忘录' and detail['marks_count'] > 1:
+                    warnings.append(f'第{physical}页备忘录命中{detail["marks_count"]}处高亮，仅渲染第1处。')
+
+            for (bi, a, z), lines in mark_lines.items():
+                phrase = text.blocks[bi]['text'][a:z]
+                involved = dict.fromkeys(page for page, _ in lines)
+                if len(involved) > 1:
+                    page_list = '、'.join(str(page) for page in involved)
+                    warnings.append(f'第{page_list}页高亮跨页切断：「{phrase}」。')
+                if len(lines) > 1:
+                    for page, fragment in (lines[0], lines[-1]):
+                        chars = ''.join(ch for ch in fragment if not ch.isspace() and not unicodedata.category(ch).startswith('P'))
+                        if len(chars) <= 1:
+                            warnings.append(f'第{page}页高亮单字落行：「{phrase}」，落单片段「{chars or fragment}」。')
         if total_pages > 18:
             warnings.append(f'共 {total_pages} 页，已超过小红书单篇 18 张上限，发布小红书建议精简或拆分。')
     except Exception as e:
         errors.append(str(e))
-    return dict(ok=not errors, mode=mode, total_pages=total_pages, errors=errors, warnings=warnings)
+    report = dict(ok=not errors, mode=mode, total_pages=total_pages, errors=errors, warnings=warnings)
+    if page_details is not None:
+        report['pages'] = page_details
+    return report
 
 
 def build_overview_image(images, mode):

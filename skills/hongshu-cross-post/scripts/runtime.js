@@ -110,6 +110,7 @@ export async function launch({ visible = false } = {}) {
   );
   if (!visible) quietContexts.add(context);
   context.setDefaultTimeout(8000);
+  context.setDefaultNavigationTimeout(30000);
   return context;
 }
 

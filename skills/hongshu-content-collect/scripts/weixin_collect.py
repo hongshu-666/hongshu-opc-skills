@@ -15,20 +15,9 @@ from urllib.parse import parse_qs, quote, urlsplit
 from zoneinfo import ZoneInfo
 
 from extract_weixin import body_metrics, canonical_body, extract
-try:
-    from media_common import executable as _find_executable
-except Exception:
-    _find_executable = lambda name: name
+from media_common import executable as _find_executable, read_json as load_json, write_json
 
 USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/138.0.0.0 Safari/537.36'
-
-
-def load_json(path):
-    return json.loads(path.read_text(encoding='utf-8'))
-
-
-def write_json(path, payload):
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 
 
 def emit(stage, **fields):
@@ -114,36 +103,35 @@ def prepare_one(index, url, work, vault, args):
             raise FileNotFoundError(f'explicit HTML missing or empty: {explicit_src}')
         if explicit_src != html.resolve():
             shutil.copy2(explicit_src, html)
-    data = extract(html.read_text(encoding='utf-8', errors='replace')) if html.exists() else None
-    if data and _weixin_url_mismatch(url, data.get('canonical_url', '')):
-        html.replace(folder / 'rejected.html')
-        if explicit_src is not None:
-            return dict(item, status='needs_chrome', canonical_url=data.get('canonical_url', ''),
-                        error='传入 HTML 的页面文章链接与目标链接不匹配，请确认保存的是同一篇文章',
-                        risk_flags=['html_url_mismatch'])
-        data = None
-    if data and not data['is_article']:
-        html.replace(folder / 'rejected.html')
-        if explicit_src is not None:
-            return dict(item, status='needs_chrome', blocked_markers=data.get('blocked_markers', []),
-                        error='显式传入的 HTML 为验证页或缺少正文容器，请在已登录桌面浏览器加载正文后重新保存',
-                        risk_flags=data['reasons'])
-        data = None
-    if data is None:
+    rejected = folder / 'rejected.html'
+    if html.exists():
+        data = extract(html.read_text(encoding='utf-8', errors='replace'))
+        mismatch = _weixin_url_mismatch(url, data.get('canonical_url', ''))
+        if mismatch or not data['is_article']:
+            html.replace(rejected)
+            if explicit_src is not None:
+                if mismatch:
+                    return dict(item, status='needs_chrome', canonical_url=data.get('canonical_url', ''),
+                                error='传入 HTML 的页面文章链接与目标链接不匹配，请确认保存的是同一篇文章',
+                                risk_flags=['html_url_mismatch'])
+                return dict(item, status='needs_chrome', blocked_markers=data.get('blocked_markers', []),
+                            error='显式传入的 HTML 为验证页或缺少正文容器，请在已登录桌面浏览器加载正文后重新保存',
+                            risk_flags=data['reasons'])
+    if not html.exists():
         kind, error = fetch_html(url, html, args.timeout)
         if kind:
             return dict(item, status='needs_chrome', fetch_error_kind=kind,
                         fetch_error=error, risk_flags=['fetch_failed', kind])
         data = extract(html.read_text(encoding='utf-8', errors='replace'))
         if _weixin_url_mismatch(url, data.get('canonical_url', '')):
-            html.replace(folder / 'rejected.html')
+            html.replace(rejected)
             return dict(item, status='needs_chrome', canonical_url=data.get('canonical_url', ''),
                         error='抓取结果链接与目标文章不匹配', risk_flags=['html_url_mismatch'])
     valid = data.pop('is_article')
     flags = data.pop('reasons')
     (folder / 'body.md').write_text(data.pop('body') + '\n', encoding='utf-8')
     if not valid:
-        html.replace(folder / 'rejected.html')
+        html.replace(rejected)
     else:
         flags += [f'missing_{key}' for key in ('account', 'author', 'published_at') if not data[key]]
     canonical = data['canonical_url'] or url

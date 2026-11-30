@@ -35,8 +35,8 @@ export async function checkImages(p,k,m){
     }else{
       const u=new URL(uri,p.url());
       if(u.protocol!=="https:")throw Error("预览图地址无效");
-      const r=await p.request.get(u.href,{timeout:10000});
-      if(r.ok()&&/^image\//.test(r.headers()["content-type"]||""))bytes=(await r.body()).toString("base64");
+      const r=await p.request.get(u.href,{timeout:15000}).catch(()=>null);
+      if(r?.ok()&&/^image\//.test(r.headers()["content-type"]||""))bytes=(await r.body()).toString("base64");
       else{
         const n=nodes.nth(index);await n.scrollIntoViewIfNeeded();
         const b=await n.boundingBox();crop={width:b.width,height:b.height};
@@ -160,7 +160,7 @@ export async function verifyCopy(p,t,m,prepared){
 }
 export async function preparePhoto(p,t,m){
   const k=t.platform,f=fields[k];
-  if(k==="mp"){await p.waitForLoadState("load");await p.locator(f.title).waitFor();await p.waitForTimeout(1000);}
+  if(k==="mp"){await p.waitForLoadState("load",{timeout:15000}).catch(()=>{});await p.locator(f.title).waitFor();await p.waitForTimeout(1000);}
   await p.locator(f.file).setInputFiles(m.photos.map(f=>f.file));
   await p.locator(f.title).waitFor();
   if(k==="xhs"){

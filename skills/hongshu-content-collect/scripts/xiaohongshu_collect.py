@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 import re
 import sys
@@ -11,11 +10,12 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
-    EnvironmentBlocked, NoSpeechDetected, _next_acquisition_route, acquisition, acquisition_denied,
-    check_runtime as shared_check_runtime, clean_topic_title, default_work_root, diarize_existing,
+    media_commands, run_media_cli, source_prepare_args,
+    EnvironmentBlocked, NoSpeechDetected, _next_acquisition_route, acquisition, acquisition_denied, cancel_pending_acquisition,
+    clean_topic_title, default_work_root,
     executable, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, probe_media, read_json, run,
-    run_asr, safe_error, shared_retry_excerpt as retry_excerpt, transcribe_and_merge, write_json,
+    run_asr, safe_error, transcribe_and_merge, write_json,
 )
 
 ID_RE = re.compile(r"/(?:explore|discovery/item|user/profile/[0-9a-f]{24})/([0-9a-f]{24})(?:[/?#]|$)", re.I)
@@ -47,17 +47,38 @@ def _resolve_work_dir(source_path: Path, output_dir: Path, iid: str, work_dir: P
     return default_work_root("xiaohongshu", iid)
 
 
-def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = None) -> dict:
+def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = None, output_dir: Path | None = None) -> dict:
     started = time.perf_counter()
     source_path = source_path.resolve()
     data = read_json(source_path)
     data["id"] = note_id(data["url"])
     data.setdefault("started_at_epoch", time.time())
-    if not data.get("output_dir"):
+    direct_input = output_dir is not None
+    target = output_dir or data.get("output_dir")
+    if not target:
         raise ValueError("保存到哪个文件夹？")
-    output_dir = Path(data["output_dir"]).expanduser().resolve()
+    output_dir = Path(target).expanduser().resolve()
     data["output_dir"] = str(output_dir)
-    work = _resolve_work_dir(source_path, output_dir, data["id"], work_dir, data)
+    if direct_input:
+        base = work_dir.expanduser().resolve() if work_dir else default_work_root("xiaohongshu")
+        work = base if base.name == data["id"] else base / data["id"]
+        if work == output_dir:
+            raise ValueError("交付目录须与过程目录分开")
+        work.mkdir(parents=True, exist_ok=True)
+        state = work / "acquisition.json"
+        if state.resolve() == source_path:
+            raise ValueError("浏览器凭证须与获取状态文件分开")
+        persisted = state if state.is_file() else work / "manifest.json"
+        prior = read_json(persisted) if persisted.is_file() else {}
+        if prior and prior.get("id") != data["id"]:
+            raise ValueError("获取状态与笔记 ID 不符")
+        data["acquisition"] = prior.get("acquisition", data.get("acquisition", {}))
+        if not data.get("media") and prior.get("media") and Path(prior["media"]).is_file():
+            data["media"] = prior["media"]
+        data.setdefault("content_type", "视频" if data.get("stream_urls") or data.get("media") else "图文")
+        source_path = state
+    else:
+        work = _resolve_work_dir(source_path, output_dir, data["id"], work_dir, data)
     raw_pub_disp = str(data.get("published_display") or data.get("published") or "").strip()
     if raw_pub_disp:
         data.setdefault("published_display", raw_pub_disp)
@@ -78,7 +99,7 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
     replacing_media = False
     if manifest.exists():
         previous = read_json(manifest)
-        if previous.get("url") != data["url"]:
+        if note_id(previous.get("url", "")) != data["id"]:
             raise ValueError("现有状态与作品不匹配")
         if explicit_media is not None:
             old_media = Path(previous["media"]).resolve() if previous.get("media") else None
@@ -106,6 +127,8 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
     use_speakers = bool(speakers or data.get("speakers"))
     timings, extra_warnings = {}, []
 
+    if direct_input and data["content_type"] == "视频":
+        write_json(source_path, data)
     if data["content_type"] == "视频":
         if data.get("acquisition", {}).get("blocked") or data.get("media_incomplete"):
             raise RuntimeError("来源已受限或媒体已知不完整，停止该条")
@@ -159,11 +182,7 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
                     data = acquisition(source_path, "finish", outcome="success", media=media)
                 except Exception as exc:
                     if is_environment_error(exc):
-                        cur_d = read_json(source_path)
-                        att = (cur_d.get("acquisition") or {}).get("attempts") or []
-                        if att and att[-1].get("outcome") == "pending":
-                            att.pop()
-                            write_json(source_path, cur_d)
+                        cancel_pending_acquisition(source_path)
                         raise EnvironmentBlocked(f"本地工作目录权限或临时文件清理受限，请改用缓存工作目录或申请本机权限后重试：{safe_error(exc)}") from None
                     denied = acquisition_denied(exc, unauthenticated_cli=True)
                     acquisition(source_path, "finish", outcome="denied" if denied else "failed", detail=safe_error(exc))
@@ -237,31 +256,11 @@ def finalize(manifest: Path, reviewed: Path, tags: list[str] | None = None, outp
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    cp = sub.add_parser("check"); cp.add_argument("--output-dir", type=Path, required=True); cp.add_argument("--speakers", action="store_true")
-    prep = sub.add_parser("prepare"); prep.add_argument("--source", type=Path, required=True); prep.add_argument("--work-dir", type=Path, default=None); prep.add_argument("--speakers", action="store_true")
-    sub.add_parser("diarize").add_argument("--manifest", type=Path, required=True)
-    retry = sub.add_parser("retry-excerpt"); retry.add_argument("--manifest", type=Path, required=True); retry.add_argument("--clip", type=float, nargs=2, required=True, metavar=("START", "END"))
-    done = sub.add_parser("finalize"); done.add_argument("--manifest", type=Path, required=True); done.add_argument("--reviewed", type=Path, required=True)
-    done.add_argument("--output-dir", type=Path); done.add_argument("--tags", nargs="+"); done.add_argument("--title"); done.add_argument("--verified-silence", action="store_true")
-    args = parser.parse_args()
-    try:
-        if args.action == "check":
-            result = shared_check_runtime([args.output_dir], executable, speakers=args.speakers, downloader=True)
-        elif args.action == "prepare":
-            result = prepare(args.source, speakers=args.speakers, work_dir=args.work_dir)
-        elif args.action == "diarize":
-            result = diarize_existing(args.manifest)
-        elif args.action == "retry-excerpt":
-            result = retry_excerpt(args.manifest, *args.clip)
-        else:
-            result = finalize(args.manifest, args.reviewed, tags=args.tags, output_dir=args.output_dir, title_override=args.title, verified_silence=args.verified_silence)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return int(result.get("status") in ("needs_media", "invalid_draft", "failed"))
-    except Exception as exc:
-        error = safe_error(exc)
-        blocked = args.action == "check" or is_environment_error(exc)
-        print(json.dumps({"status": "environment_blocked" if blocked else "failed", "error": error}, ensure_ascii=False))
-        return 2 if blocked else 1
+    media_commands(sub, lambda a: finalize(a.manifest, a.reviewed, a.tags, a.output_dir, a.title, a.verified_silence), downloader=True)
+    prep = sub.add_parser("prepare")
+    source_prepare_args(prep)
+    prep.set_defaults(run_action=lambda a: prepare(a.source, speakers=a.speakers, work_dir=a.work_dir, output_dir=a.output_dir))
+    return run_media_cli(parser, compact_errors=True)
 
 
 if __name__ == "__main__":

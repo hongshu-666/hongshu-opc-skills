@@ -16,10 +16,11 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
-    NoSpeechDetected, acquisition, check_runtime as shared_check_runtime, clean_topic_title, diarize_existing,
+    media_commands, run_media_cli, source_prepare_args,
+    NoSpeechDetected, acquisition, clean_topic_title, diarize_existing,
     executable, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
-    inspect_draft_quality, is_environment_error, media_signature, merge_transcript, normalize_published_date,
-    probe_media, read_json, run_asr, safe_error, shared_retry_excerpt as retry_excerpt, transcribe_and_merge, write_json,
+    inspect_draft_quality, media_signature, merge_transcript, normalize_published_date,
+    probe_media, read_json, run_asr, safe_error, transcribe_and_merge, write_json,
 )
 
 ID_RE = re.compile(r"(?:video|note)/(\d+)|\b(\d{15,22})\b")
@@ -406,40 +407,22 @@ def finalize(manifest_path: Path, reviewed_path: Path, output_dir: Path | None =
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    c = sub.add_parser("check"); c.add_argument("--output-dir", type=Path, required=True); c.add_argument("--speakers", action="store_true")
-    im = sub.add_parser("import-media"); im.add_argument("--payload", type=Path, required=True); im.add_argument("--output", type=Path, required=True)
-    ms = sub.add_parser("media-script"); ms.add_argument("--source", type=Path, required=True); ms.add_argument("--output", type=Path, required=True)
-    for cmd_name in ("prepare", "transcribe"):
-        p = sub.add_parser(cmd_name); p.add_argument("--source", type=Path, required=True); p.add_argument("--work-dir", type=Path); p.add_argument("--output-dir", type=Path); p.add_argument("--speakers", action="store_true")
-    sub.add_parser("diarize").add_argument("--manifest", type=Path, required=True)
-    sub.add_parser("recover").add_argument("--manifest", type=Path, required=True)
-    re_p = sub.add_parser("retry-excerpt"); re_p.add_argument("--manifest", type=Path, required=True); re_p.add_argument("--clip", type=float, nargs=2, required=True, metavar=("START", "END"))
-    fin = sub.add_parser("finalize"); fin.add_argument("--manifest", type=Path, required=True); fin.add_argument("--reviewed", type=Path, required=True)
-    fin.add_argument("--output-dir", type=Path); fin.add_argument("--tags", nargs="+"); fin.add_argument("--title"); fin.add_argument("--published"); fin.add_argument("--verified-silence", action="store_true")
-    args = parser.parse_args()
-    try:
-        if args.action == "check":
-            result: Any = shared_check_runtime([args.output_dir], executable, speakers=args.speakers)
-        elif args.action == "import-media":
-            result = import_media(args.payload, args.output)
-        elif args.action == "media-script":
-            result = media_script(args.source, args.output)
-        elif args.action in ("prepare", "transcribe"):
-            result = prepare_one(args.source, args.output_dir, speakers=args.speakers, work_dir=args.work_dir)
-        elif args.action == "diarize":
-            result = diarize_existing(args.manifest)
-        elif args.action == "retry-excerpt":
-            result = retry_excerpt(args.manifest, *args.clip)
-        elif args.action == "recover":
-            result = recover(args.manifest)
-        else:
-            result = finalize(args.manifest, args.reviewed, args.output_dir, args.title, args.published, args.tags, verified_silence=args.verified_silence)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 1 if result.get("status") in ("needs_media", "invalid_draft", "failed") else 0
-    except Exception as exc:
-        blocked = args.action == "check" or is_environment_error(exc)
-        print(json.dumps({"status": "environment_blocked" if blocked else "failed", "error": safe_error(exc)}, ensure_ascii=False, indent=2))
-        return 2 if blocked else 1
+    media_commands(sub, lambda a: finalize(a.manifest, a.reviewed, a.output_dir, a.title, a.published, a.tags, a.verified_silence), published=True)
+    imported = sub.add_parser("import-media")
+    imported.add_argument("--payload", type=Path, required=True)
+    imported.add_argument("--output", type=Path, required=True)
+    imported.set_defaults(run_action=lambda a: import_media(a.payload, a.output))
+    generated = sub.add_parser("media-script")
+    generated.add_argument("--source", type=Path, required=True)
+    generated.add_argument("--output", type=Path, required=True)
+    generated.set_defaults(run_action=lambda a: media_script(a.source, a.output))
+    prep = sub.add_parser("prepare", aliases=["transcribe"])
+    source_prepare_args(prep)
+    prep.set_defaults(run_action=lambda a: prepare_one(a.source, a.output_dir, speakers=a.speakers, work_dir=a.work_dir))
+    recovery = sub.add_parser("recover")
+    recovery.add_argument("--manifest", type=Path, required=True)
+    recovery.set_defaults(run_action=lambda a: recover(a.manifest))
+    return run_media_cli(parser)
 
 
 if __name__ == "__main__":

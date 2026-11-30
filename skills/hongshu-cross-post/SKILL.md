@@ -2,7 +2,7 @@
 name: hongshu-cross-post
 description: 立即或定时分发视频和图文，支持公众号发表或存草稿。跨对话问「刚才那批约上了吗」、查批次进度、续跑、查后台排期、草稿、发表记录或发布偏好时使用，即使没提平台名。
 metadata:
-  version: "0.5.2"
+  version: "0.5.4"
   short-description: 跨平台分发视频和图文，支持批量预约、公众号发表或草稿和跨对话查回执。
   origin: hongshu
 ---

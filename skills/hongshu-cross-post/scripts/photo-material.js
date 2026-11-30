@@ -41,9 +41,11 @@ export async function photoMaterial(job){
   if(job.targets?.some(t=>t.platform!=="douyin")&&!title)throw Error("小红书或公众号贴图缺标题");
   const pages=spec.result?.pages;
   if(raw && (!Array.isArray(pages)||!pages.length))throw Error("制作记录缺正式页清单，请核对 result.pages");
+  const fallback=raw&&pages.some(p=>p.reused&&!names.includes(String(p.file??"").split(/[\\/]/).pop()))?numbered(names):null;
   const ordered=raw?pages.map((p,i)=>{
     if(p.physical_page!=null && p.physical_page!==i+1)throw Error("制作记录页序冲突");
-    const n=String(p.file??"").split(/[\\/]/).pop();
+    const rawName=String(p.file??"").split(/[\\/]/).pop();
+    const n=p.reused&&!names.includes(rawName)&&fallback?.length===pages.length?fallback[i]:rawName;
     if(!n||!photoExt.test(n)||n.includes("总览"))throw Error("正式页记录包含无效文件或总览图");return n;
   }):numbered(names);
   if(ordered.length<1||ordered.length>18||new Set(ordered).size!==ordered.length)throw Error("正式图需为1–18张且无重复页名");
