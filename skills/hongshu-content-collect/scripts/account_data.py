@@ -15,7 +15,7 @@ import sys
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from media_common import clean_topic_title
+from media_common import clean_topic_title, work_identity, yaml_line
 
 FIELDS = {"title": "title", "likes": "likes_display"}
 PLATFORMS = {"douyin": "抖音", "bilibili": "B站", "xiaohongshu": "小红书"}
@@ -131,7 +131,7 @@ def stamp(value):
     try:
         result = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         return result.astimezone(dt.timezone.utc) if result.utcoffset() is not None else None
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -230,7 +230,31 @@ def md_cell(value) -> str:
     return str(value if value is not None and value != "" else "未知").replace("|", "\\|").replace("\n", " ")
 
 
-def render_list(result: dict, config: dict, fmt: str = "md", with_date: bool = False, clean_titles: bool = False) -> tuple[bytes, list[dict]]:
+def homepage_key(value: str) -> tuple[str, str] | None:
+    try:
+        parts = urlsplit(value)
+        if parts.scheme in ("http", "https") and parts.hostname:
+            return parts.hostname.removeprefix("www."), parts.path.rstrip("/")
+    except ValueError:
+        pass
+    return None
+
+
+def _first_collected_day(batches: list) -> str:
+    days = []
+    for _path, saved in batches:
+        source = saved["payload"]["source"]
+        observed, stored = stamp(source.get("observed_at")), stamp(saved.get("saved_at"))
+        if stored is not None:
+            collected = min(observed, stored) if observed is not None else stored
+            try:
+                days.append(collected.astimezone(dt.timezone(dt.timedelta(hours=8))).date())
+            except OverflowError:
+                continue
+    return min(days).isoformat() if days else ""
+
+
+def render_list(result: dict, config: dict, fmt: str = "md", with_date: bool = False, clean_titles: bool = False, *, meta: dict | None = None, batches: list | None = None) -> tuple[bytes, list[dict]]:
     rows = result["selected_records"]
     default_fields = ["序号", "选题"]
     if with_date:
@@ -262,7 +286,20 @@ def render_list(result: dict, config: dict, fmt: str = "md", with_date: bool = F
         writer.writerows(prepared_rows)
         return buf.getvalue().encode("utf-8"), title_warnings
 
-    lines = ["## 作品清单", "", "|" + "|".join(map(md_cell, fields)) + "|", "|" + "|".join("---" for _ in fields) + "|"]
+    lines: list[str] = []
+    if meta:
+        homepage = str(meta.get("homepage") or "")
+        key = homepage_key(homepage)
+        same_home = [(path, saved) for path, saved in (batches or [])
+                     if key and homepage_key(saved["payload"]["source"].get("url") or "") == key]
+        names = (str(saved["payload"]["source"].get("account_name") or "").strip() for _path, saved in same_home)
+        author = next((name for name in names if name), "") or str(config.get("account_name") or meta.get("account_name") or "").strip()
+        lines.extend([
+            "---", yaml_line("作者", author), yaml_line("平台", PLATFORMS[meta["platform"]]),
+            yaml_line("采集日期", _first_collected_day(same_home)), yaml_line("原文链接", homepage),
+            "---", "",
+        ])
+    lines.extend(["## 作品清单", "", "|" + "|".join(map(md_cell, fields)) + "|", "|" + "|".join("---" for _ in fields) + "|"])
     lines.extend("|" + "|".join(md_cell(item[f]) for f in fields) + "|" for item in prepared_rows)
     return ("\n".join(lines) + "\n\n").encode("utf-8"), title_warnings
 
@@ -290,39 +327,44 @@ def _record_list_index(list_path: Path, work_dir: Path, meta: dict, exported_ids
         pass
 
 
-def _extract_list_entries(list_path: Path, platform: str) -> list[tuple[str, str]]:
-    """Parse exact ordered (work_id, url) entries from a Markdown (or CSV) list file."""
-    path = list_path.resolve()
-    if not path.is_file():
-        raise ValueError(f"指定的清单文件不存在：{path}")
-    id_re = {
-        "douyin": re.compile(r"/(?:video|note)/(\d{15,22})(?:[/?#]|$)"),
-        "bilibili": re.compile(r"/video/(BV[A-Za-z0-9]{10})(?:[/?#]|$)"),
-        "xiaohongshu": re.compile(r"/(?:explore|discovery/item|user/profile/[0-9a-fA-F]{24})/([0-9a-fA-F]{24})(?:[/?#]|$)"),
-    }[platform]
-    entries: list[tuple[str, str]] = []
-    seen: set[str] = set()
+def _platform_identity(url: str, platform: str) -> tuple[str, ...] | None:
+    try:
+        identity = work_identity(url)
+    except ValueError:
+        return None
+    return identity if identity[0] == platform else None
+
+
+def _list_cells(path: Path):
     if path.suffix.lower() == ".csv":
         with path.open("r", encoding="utf-8-sig", newline="") as fh:
             for row in csv.DictReader(fh):
-                url = str(row.get("链接") or row.get("原文链接") or "").strip()
-                m = id_re.search(url)
-                if m and m.group(1) not in seen:
-                    seen.add(m.group(1))
-                    entries.append((m.group(1), url))
-        return entries
+                yield [str(row.get("链接") or row.get("原文链接") or "").strip()], str(row.get("选题") or row.get("标题") or "")
+        return
     import source_list
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    first, last, _labels, link_col = source_list.table(lines)
-    for i in range(first + 2, last):
-        parts, a, _b = source_list.cells(lines[i])
-        urls = re.findall(r"https?://[^\s<>\[\])]+", parts[a + link_col])
-        for url in urls:
-            m = id_re.search(url)
-            if m and m.group(1) not in seen:
-                seen.add(m.group(1))
-                entries.append((m.group(1), url))
-                break
+    lines = path.read_bytes().decode("utf-8-sig").splitlines(keepends=True)
+    first, last, labels, link_col = source_list.table(lines)
+    title_col = next((idx for idx, label in enumerate(labels) if label in ("选题", "标题")), None)
+    for line in lines[first + 2:last]:
+        parts, a, b = source_list.cells(line)
+        cells = parts[a:b]
+        yield re.findall(r"https?://[^\s<>\[\])]+", cells[link_col]), cells[title_col].replace("\\|", "|") if title_col is not None else ""
+
+
+def _extract_list_entries(list_path: Path, platform: str) -> list[tuple[tuple[str, ...], str, str]]:
+    path = list_path.resolve()
+    if not path.is_file():
+        raise ValueError(f"指定的清单文件不存在：{path}")
+    entries, seen = [], set()
+    for links, title in _list_cells(path):
+        candidates = [(identity, url) for url in links if (identity := _platform_identity(url, platform))]
+        if len(candidates) != 1:
+            continue
+        identity, url = candidates[0]
+        if identity not in seen:
+            clean = title.strip().removesuffix("〔生成〕").strip()
+            entries.append((identity, url, "" if clean == "未知" else clean))
+            seen.add(identity)
     return entries
 
 
@@ -436,7 +478,7 @@ def main() -> dict:
         result.update(summary(meta, rows, config, sort_mode=args.sort, select_mode=args.select))
         if not args.output:
             raise ValueError("--output explicit destination required")
-        content, title_warnings = render_list(result, config, fmt=args.format, with_date=args.with_date, clean_titles=args.clean_titles)
+        content, title_warnings = render_list(result, config, fmt=args.format, with_date=args.with_date, clean_titles=args.clean_titles, meta=meta, batches=batches)
         path = Path(args.output).resolve()
         original = path.read_bytes() if path.exists() else None
         if original is None:
@@ -462,8 +504,14 @@ def main() -> dict:
         if args.for_list:
             list_file = Path(args.for_list).expanduser().resolve()
             entries = _extract_list_entries(list_file, meta["platform"])
-            scoped_rows = [rows[wid] if wid in rows else {"id": wid, "url": u, "notes": {"cache": "清单该项未在当前缓存批次命中"}} for wid, u in entries]
-            scoped_ids = {wid for wid, _u in entries}
+            cached = {identity: row for row in rows.values()
+                      if (identity := _platform_identity(row["url"], meta["platform"]))}
+            scoped_rows = [
+                {**cached.get(identity, {"id": identity[1], "notes": {"cache": "清单该项未在当前缓存批次命中"}}),
+                 "url": url, **({"list_title": title} if title else {})}
+                for identity, url, title in entries
+            ]
+            scoped_ids = {str(cached[identity]["id"]) for identity, _, _ in entries if identity in cached}
             result["list_path"] = str(list_file)
             result["list_count"] = len(scoped_rows)
             result["unresolved"] = [u for u in unresolved if u["id"] in scoped_ids]

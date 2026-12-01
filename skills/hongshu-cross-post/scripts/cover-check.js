@@ -1,36 +1,8 @@
 import {readFile} from "node:fs/promises";
 import path from "node:path";
-import {capture,pixels} from "./evidence.js";
+import {capture,compareImages,pixels} from "./evidence.js";
 
-// Pure page function. Compare the visible crop, including local differences
-// that a whole-image average would dilute on covers with a white background.
-export async function visualDistance({original,preview,ratio,visibleOnly=false}) {
-  async function sample(data){
-    const image=await createImageBitmap(new Blob([Uint8Array.from(atob(data),c=>c.charCodeAt(0))]));
-    const sw=Math.min(image.width,image.height*ratio),sh=sw/ratio;
-    const ctx=new OffscreenCanvas(96,96).getContext("2d");
-    ctx.imageSmoothingQuality="high";
-    ctx.fillStyle="white";ctx.fillRect(0,0,96,96);
-    ctx.drawImage(image,(image.width-sw)/2,(image.height-sh)/2,sw,sh,0,0,96,96);image.close();
-    return ctx.getImageData(0,0,96,96).data;
-  }
-  const [a,b]=await Promise.all([sample(original),sample(preview)]);
-  const blocks=new Array(64).fill(0);
-  for(let p=0;p<96*96;p++){
-    const i=p*4,block=Math.floor(p%96/12)+8*Math.floor(p/96/12);
-    blocks[block]+=(Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]))/(12*12*3*255);
-  }
-  if(visibleOnly){
-    // Exclude rounded corners and the bottom editing toolbar. The raw final
-    // thumbnail still undergoes the stricter, full-image comparison.
-    const center=blocks.filter((v,i)=>i%8>=1 && i%8<=6 && i>=8 && i<48);
-    return center.reduce((sum,v)=>sum+v,0)/center.length;
-  }
-  blocks.sort((a,b)=>b-a);
-  return (blocks[0]+blocks[1])/2;
-}
-export function finalCoverThreshold(ratio) {
-  // Compression and glyph rasterization vary with each thumbnail's aspect.
+function finalCoverThreshold(ratio) {
   return ratio>1 ? 0.082 : ratio>0.7 ? 0.067 : 0.051;
 }
 
@@ -51,7 +23,7 @@ async function savedBilibiliCovers(page,assets,dir) {
       let consecutive=0,distance;
       do {
         const preview=await canvas.evaluate(n=>n.toDataURL("image/png").split(",")[1]);
-        distance=await page.evaluate(visualDistance,{original,preview,ratio});
+        distance=await page.evaluate(compareImages,{mode:"blocks",original,preview,ratio});
         consecutive=distance<=threshold ? consecutive+1 : 0;
         if(consecutive===2)break;
         await page.waitForTimeout(200);
@@ -125,8 +97,8 @@ export async function verifyFinalCovers(page,k,slots,assets,dir){
       if(width<32||height<32)throw Error("最终封面缩略图太小，无法核对");
       const rendered=png.toString("base64");
       method=raw?"final-slot-image+screen":"final-slot-screenshot";
-      distance=await page.evaluate(visualDistance,{original,preview:raw||rendered,ratio});
-      surfaceDistance=await page.evaluate(visualDistance,{original,preview:rendered,ratio,visibleOnly:true});
+      distance=await page.evaluate(compareImages,{mode:"blocks",original,preview:raw||rendered,ratio});
+      surfaceDistance=await page.evaluate(compareImages,{mode:"visible",original,preview:rendered,ratio});
       const stable=src===await displayedSource(tile);
       const identity=src||method;
       consecutive=stable && surfaceDistance<=0.12 && distance<=finalCoverThreshold(ratio) ? (previous===identity?consecutive+1:1) : 0;

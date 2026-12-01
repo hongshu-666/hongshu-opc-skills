@@ -1,5 +1,6 @@
 import {readFile} from "node:fs/promises";
 import {channelCover} from "./channels.js";
+import {compareImages} from "./evidence.js";
 import {createHash} from "node:crypto";
 import {setTimeout as wait} from "node:timers/promises";
 
@@ -44,23 +45,7 @@ async function waitForCover(page,canvas,file,ratio){
   let score;
   do{
     const preview=(await canvas.screenshot({animations:"disabled"})).toString("base64");
-    score=await page.evaluate(async({original,preview,ratio})=>{
-      const sample=async(data)=>{
-        const bitmap=await createImageBitmap(new Blob([Uint8Array.from(atob(data),c=>c.charCodeAt(0))]));
-        const sw=Math.min(bitmap.width,bitmap.height*ratio),sh=sw/ratio;
-        const c=new OffscreenCanvas(48,48),g=c.getContext("2d");
-        // The editing board surrounds the actual crop with grey gutters.
-        g.drawImage(bitmap,(bitmap.width-sw)/2,(bitmap.height-sh)/2,sw,sh,0,0,48,48);
-        bitmap.close();return g.getImageData(0,0,48,48).data;
-      };
-      const [a,b]=await Promise.all([sample(original),sample(preview)]);
-      let all=0,bottom=0;
-      for(let i=0;i<a.length;i+=4){
-        const e=Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]);
-        all+=e;if(i>=a.length/2)bottom+=e;
-      }
-      return Math.max(all,2*bottom)/(48*48*3*255);
-    },{original,preview,ratio});
+    score=await page.evaluate(compareImages,{mode:"crop",original,preview,ratio});
     if(score<.105)return;
     await wait(200);
   }while(Date.now()<end);

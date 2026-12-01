@@ -28,6 +28,15 @@ test("无标题抖音图文按前缀、新标识和预约分钟唯一匹配",asy
   const list={filter(){return this;},all:async()=>cards},page={locator:()=>list};
   assert.equal((await locate(page,t,{baseline:["old"]})).key.id,"new");
   cards.push(card("second","18:00"));await assert.rejects(locate(page,t,{baseline:["old"]}),/多条/);
+  function v2Card(id,time,status,title="标题"){
+    const pub={count:async()=>1,locator:()=>({allInnerTexts:async()=>status?[status]:[]}),getByText:()=>({filter(){return this;},allInnerTexts:async()=>["2099年01月03日 "+time]})};
+    return {scrollIntoViewIfNeeded:async()=>{},innerText:async()=>title+"\n2099年01月03日 "+time+"\n"+(status||""),evaluate:async()=>["","",id,id],locator:s=>
+      s.includes("work-card__title")?{allInnerTexts:async()=>["开头正文"]}:s.includes("work-card__publish")?pub:{first:()=>({evaluate:async()=>{}})}};
+  }
+  const v2Page={locator:()=>({filter(){return this;},all:async()=>[v2Card("/a.webp","18:00","定时发布","视频标题"),v2Card("/b.webp","15:00",null,"旧视频")]})};
+  assert.equal((await locate(v2Page,t,{baseline:[]})).booking.status,"定时发布");
+  assert.equal((await locate(v2Page,{...t,scheduleAt:"2099-01-03 15:00"},{baseline:[]},false,true)).booking.status,"已发布");
+  assert.equal((await locate(v2Page,{platform:"douyin",media:"video",title:"视频标题",scheduleAt:"2099-01-03 18:00"},{baseline:[]},false,true)).booking.minute,"2099-01-03 18:00");
 });
 test("提交边界中断只能续查，已成功只跳过",()=>{
   assert.equal(nextOperation({state:"submitting"},{state:"uncertain"}),"recover");

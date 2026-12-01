@@ -1,7 +1,7 @@
 import {mkdir} from "node:fs/promises";
 import path from "node:path";
-import {home,backgroundTab,requestHuman} from "./runtime.js";
-import {openForAccounts,challengeOn} from "./account.js";
+import {home,launch,backgroundTab,requestHuman} from "./runtime.js";
+import {challengeOn} from "./account.js";
 import {config} from "./platforms.js";
 import {photoIdentity,mpHome} from "./photo-entry.js";
 import {save} from "./control.js";
@@ -49,9 +49,20 @@ export async function bind(keys) {
     }
     discovered.set(k,account);return account.display;
   }
-  const targets=[...new Set(keys)].map(k=>{config(k);return {platform:k};});
-  const {context,results}=await openForAccounts(targets,probe);
+  const targets=[...new Set(keys)].map(k=>{site(k);return {platform:k};});
+  let context=await launch(), results={};
+  const sweep=async()=>{
+    for(const t of targets){
+      try{results[t.platform]=await probe(context,t);}
+      catch(e){if(!e.handoff)throw e;results[t.platform]=e.handoff;}
+    }
+  };
   try{
+    await sweep();
+    if(Object.values(results).some(v=>v?.requiresVisibleLogin)){
+      await context.close();tabs.clear();results={};
+      context=await launch({visible:true});await sweep();
+    }
     for(const t of targets){
       const k=t.platform;
       if(results[k]?.status==="needs_user"){

@@ -3,7 +3,6 @@ import {capture} from "./evidence.js";
 import {config,titleCards} from "./platforms.js";
 import {digest} from "./material.js";
 import {accountVerifier} from "./account.js";
-import {requestHuman} from "./runtime.js";
 import {verifySchedule} from "./schedule.js";
 
 const tabs={douyin:/^(全部作品|已发布|定时发布|定时作品)$/,xhs:/^(全部笔记|全部|定时发布|待发布)$/,bilibili:/^(全部稿件|进行中|已发布|审核中|待发布|未通过)(?:\s*\d+)?$/,channels:/^(全部|定时发表|待发表)$/};
@@ -22,17 +21,17 @@ async function identity(r,t) {
   await r.locator("img").first().evaluate(el=>el.decode().catch(()=>{}),null,{timeout:3000}).catch(()=>{});
   const data=await r.evaluate(el=>{
     const href=Array.from(el.querySelectorAll('a[href]'),a=>a.getAttribute('href')||'').find(s=>/BV[a-zA-Z0-9]+|\/(?:explore|discovery\/item|video)\/[a-zA-Z0-9]+|[?&](?:noteId|note_id|item_id|aweme_id|objectId)=[\w-]+/.test(s));
-    const asset=el.querySelector("img.content,img.thumb,img");
+    const v2Cover=el.querySelector('img[class^="creator-work-card__image-"]')?.currentSrc;
+    const asset=el.querySelector('img[class^="creator-work-card__image-"],img.content,img.thumb,img');
     const cover=el.querySelector('[class^="video-card-cover-"]');
     const background=cover && getComputedStyle(cover).backgroundImage.match(/^url\(["']?(.*?)["']?\)$/)?.[1];
-    const src=asset?.currentSrc||background;
-    return [el.getAttribute("data-id")||el.getAttribute("data-note-id")||"",href||"",src?new URL(src,location.href).pathname:"",background?new URL(background,location.href).pathname:""];
+    const src=asset?.currentSrc||background, realCover=background||v2Cover;
+    return [el.getAttribute("data-id")||el.getAttribute("data-note-id")||"",href||"",src?new URL(src,location.href).pathname:"",realCover?new URL(realCover,location.href).pathname:""];
   });
   const id=data[0]||data[1].match(/(?:BV[a-zA-Z0-9]+|(?:item_id|aweme_id|objectId|note_id|noteId)=[\w-]+|(?:explore|discovery\/item|video)\/[\w-]+)/)?.[0];
   if(id)return {id,kind:"platform"};
   const cover=untitledPhoto(t)?data[3]:data[2];
   if(!cover)return null;
-  // Older baselines could hash a decorative image layered over the actual cover.
   const legacyId=data[2] && data[2]!==cover ? digest([t.platform,t.title,data[2]]) : null;
   return {id:digest([t.platform,t.title,cover]),kind:"title-and-thumbnail",legacyId};
 }
@@ -48,13 +47,15 @@ export async function beforeSubmission(p,t) {
 }
 function untitledPhoto(t){return t.platform==="douyin" && t.media==="photo" && !t.includeTitle;}
 
-// Read only the status area. Dates and status words can also appear in the caption.
-async function photoBooking(card) {
-  const meta=card.locator('[class^="info-op-left-"]:visible');
-  const states=await meta.locator('[class^="info-status-"]:visible').allInnerTexts();
-  if(states.length!==1)return null;
-  const status=states[0].trim();
-  const dates=["审核中","已发布","已发表"].includes(status)
+// Read only the status area on Douyin v1 & manage-v2 cards.
+async function douyinBooking(card) {
+  const v2=card.locator('[class^="creator-work-card__publish-"]:visible');
+  const isV2=await v2.count?.()===1;
+  const meta=isV2?v2:card.locator('[class^="info-op-left-"]:visible');
+  const states=await meta.locator(isV2?'[data-status-tag]:visible':'[class^="info-status-"]:visible').allInnerTexts();
+  if(isV2?states.length>1:states.length!==1)return null;
+  const status=states[0]?.trim()||"已发布";
+  const dates=isV2||["审核中","已发布","已发表"].includes(status)
     ? meta.getByText(/^\s*\d{4}年\d{1,2}月\d{1,2}日\s*\d{2}:\d{2}\s*$/)
     : meta.locator('[class^="schedule-time-"]');
   const times=await dates.filter({visible:true}).allInnerTexts();
@@ -69,7 +70,7 @@ export async function locate(p,t,record,requireKey=false,history=false) {
   for(const r of await matches(p,t).all()){
     const untitled=untitledPhoto(t);
     if(untitled){
-      const captions=await r.locator('[class^="info-title-text-"]:visible').allInnerTexts();
+      const captions=await r.locator('[class^="info-title-text-"]:visible,[class^="creator-work-card__title-"]:visible').allInnerTexts();
       if(captions.length!==1)throw Error("作品卡片未显示唯一的正文预览");
       if(!captions[0].trimStart().startsWith(t.title))continue;
     }else if(t.platform==="xhs"){
@@ -84,15 +85,20 @@ export async function locate(p,t,record,requireKey=false,history=false) {
     if(!key || record.baseline.includes(key.id) || (key.legacyId && record.baseline.includes(key.legacyId)))continue;
     if(record.key && record.key!==key.id && record.key!==key.legacyId)continue;
     let booking;
-    if(untitled){
-      booking=await photoBooking(r);
-      if(!booking)throw Error("同前缀新稿的状态或预约分钟不明确");
-      if(booking.minute!==t.scheduleAt){
-        if(record.key)throw Error("原稿的预约时间已变化");
-        continue;
+    if(t.platform==="douyin"){
+      const parsed=await douyinBooking(r);
+      if(untitled){
+        booking=parsed;
+        if(!booking)throw Error("同前缀新稿的状态或预约分钟不明确");
+        if(booking.minute!==t.scheduleAt){
+          if(record.key)throw Error("原稿的预约时间已变化");
+          continue;
+        }
+        const pendingReview=booking.status==="审核中" && Date.parse(t.scheduleAt.replace(" ","T")+":00+08:00")>Date.now();
+        if(!/^(定时发布中|定时发布|待定时发布|预约发布)$/.test(booking.status) && !pendingReview && !(history && /^(已发布|已发表)$/.test(booking.status)))throw Error("同一时刻的作品未显示预约或待审状态");
+      }else if(parsed && parsed.minute===t.scheduleAt){
+        booking=parsed;
       }
-      const pendingReview=booking.status==="审核中" && Date.parse(t.scheduleAt.replace(" ","T")+":00+08:00")>Date.now();
-      if(!/^(定时发布中|定时发布|待定时发布|预约发布)$/.test(booking.status) && !pendingReview && !(history && /^(已发布|已发表)$/.test(booking.status)))throw Error("同一时刻的作品未显示预约或待审状态");
     }
     if(t.platform==="xhs"){
       const row=r.locator(".note-card__row--time:visible");
@@ -103,10 +109,10 @@ export async function locate(p,t,record,requireKey=false,history=false) {
     }
     hits.push({r,key,booking});
   }
-  if(hits.length>1)throw Error("有多条同题新稿，保留记录核对，不执行删除");
+  if(hits.length>1)throw Error("有多条同题新稿，保留记录核对");
   return hits[0];
 }
-export async function searchNew(p,t,record,{once=false,history=false,waitForBooking=false}={}) {
+async function searchNew(p,t,record,{once=false,history=false,waitForBooking=false}={}) {
   const end=Date.now()+(once?0:45000);
   do{
     await listing(p,t);
@@ -120,7 +126,6 @@ export async function searchNew(p,t,record,{once=false,history=false,waitForBook
     }
     if(found){
       if(!waitForBooking || found.booking)return found;
-      // Follow this new note while review gives way to its scheduled minute.
       record={...record,key:found.key.id};
     }
     if(once)break;
@@ -150,8 +155,9 @@ export async function bookedReceipt(p,t,record,dir,name,{history=false}={}) {
     if(found.booking)return {...output,status:found.booking.status,scheduledAt:found.booking.minute,verified:true};
     return {...output,reason:"同稿已出现，后台尚未核实目标预约分钟",next:"recover"};
   }
-  const displayed=normalized(text);
-  const wanted=t.scheduleAt;
+  if(found.booking && (/^(定时发布中|定时发布|待定时发布|预约发布)$/.test(found.booking.status) || (found.booking.status==="审核中" && Date.parse(t.scheduleAt.replace(" ","T")+":00+08:00")>Date.now())))
+    return {...output,status:found.booking.status,scheduledAt:found.booking.minute,verified:true};
+  const displayed=normalized(text), wanted=t.scheduleAt;
   const rx=new RegExp("(?<!\\d)"+wanted.replace(/-0(\d)/g,"-0?$1").replace(" ","\\s*")+"(?::00)?(?!\\d)");
   let readback=status && rx.test(displayed) ? status : null;
   if(!readback && t.platform==="douyin" && t.media==="photo" && Date.parse(wanted.replace(" ","T")+":00+08:00")>Date.now()){
@@ -160,9 +166,8 @@ export async function bookedReceipt(p,t,record,dir,name,{history=false}={}) {
     if(await review.count()===1 && await times.count()===1 && rx.test(normalized(await times.innerText())))readback="审核中";
   }
   if(readback)return {...output,status:readback,verified:true,scheduledAt:wanted};
-  const edit=r.getByText(/^(编辑|修改定时|修改时间|编辑作品)$/,{exact:true}).filter({visible:true});
+  const edit=r.getByText(/^(编辑|修改定时|修改时间|编辑作品|继续编辑)$/,{exact:true}).filter({visible:true});
   if(await edit.count()!==1)return output;
-  // Read the saved scheduling controls of this exact backend record.
   const opened=p.context().waitForEvent("page",{timeout:2500}).catch(()=>null);
   await edit.click();const tab=(await opened)||p;
   try {
@@ -179,34 +184,4 @@ export async function bookedReceipt(p,t,record,dir,name,{history=false}={}) {
     return {...output,status:status||"后台重开定时设置",scheduledAt:time,verified:true};
   }catch{return output;}
   finally{if(tab!==p)await tab.close();else await listing(p,t);}
-}
-export async function removeBooking(p,t,record,{waiting=false}={}) {
-  const validation=p.locator(".ui-modal:visible").filter({hasText:"验证并删除此视频"});
-  async function handoff(){
-    const message="请在B站当前「验证并删除此视频」窗口完成本人验证，完成后续查本稿。";
-    await requestHuman(p,message);
-    const e=Error(message);e.handoff={status:"needs_user",message,pageKept:true};throw e;
-  }
-  if(waiting && await validation.isVisible())return handoff();
-  const hit=await searchNew(p,t,record,{once:true});
-  if(!hit){if(record.state==="removing")return {removed:true};throw Error("本次回执对应的预约未找到");}
-  const r=hit.r;await r.hover();
-  if(t.platform==="bilibili"&&await r.locator(".more-btn").count()===1)await r.locator(".more-btn").hover();
-  const selected={xhs:'.note-card__action-btn--del',bilibili:'.del-btn,.delete-btn,[title="删除"],[aria-label="删除"]',channels:'[title="删除"],[aria-label="删除"]'}[t.platform];
-  let trigger=r.getByText(/^(删除稿件|删除作品|删除|撤回定时发布|取消定时发表)$/,{exact:true}).filter({visible:true});
-  if(t.platform==="channels" && await r.getByText("删除",{exact:true}).count()===1)trigger=r.getByText("删除",{exact:true}).locator("..").locator(".opr-item");
-  if(!await trigger.count() && selected)trigger=r.locator(selected).filter({visible:true});
-  if(await trigger.count()!==1){
-    const more=r.getByText(/^(更多|更多操作)$/,{exact:true}).or(r.locator('[title="更多"],[aria-label="更多"],.more-btn,.more-action,.more-wrap')).filter({visible:true});
-    if(await more.count()===1){await more.click();trigger=r.getByText(/^(删除|删除作品)$/,{exact:true}).filter({visible:true});}
-  }
-  if(await trigger.count()!==1)throw Error("该预约稿卡片内尚未定位到唯一清理按钮");
-  await trigger.click();
-  if(t.platform==="bilibili" && await validation.waitFor({timeout:1500}).then(()=>true,()=>false))return handoff();
-  const modal=p.locator('[role=dialog]:visible,dialog:visible,.d-modal:visible,.bcc-dialog:visible,.weui-desktop-dialog:visible,[class*=modal-content]:visible').filter({hasText:/删除|移除|撤回/});
-  const ok=modal.getByText(/^(确定删除|确认删除|删除|确定|确认)$/,{exact:true}).filter({visible:true});
-  if(await ok.first().waitFor({timeout:2000}).then(()=>true,()=>false)){if(await ok.count()!==1)throw Error("清理确认项不唯一");await ok.click();}
-  await p.waitForTimeout(600);
-  if(await searchNew(p,t,record,{once:true}))throw Error("刷新后仍找到同一条预约稿");
-  return {removed:true};
 }

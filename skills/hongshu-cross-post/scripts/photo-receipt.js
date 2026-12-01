@@ -4,6 +4,7 @@ import {capture} from "./evidence.js";
 import {actualTitle,verifyCopy,checkImages} from "./photo-form.js";
 import {fitPhotoPage,mpHome} from "./photo-entry.js";
 import {digest} from "./material.js";
+import {readySubmitButton} from "./page.js";
 import {requestHuman} from "./runtime.js";
 
 export async function openList(p,t,refresh=false){
@@ -50,7 +51,7 @@ export async function rowKey(row,k,action){
  }
  const time=text.match(receiptDate)?.[0];
  if(!time)throw Error("作品行未读到提交时间");
- return digest([time,await row.evaluate(e=>{const img=e.querySelector("img.content,img");return img?.currentSrc?new URL(img.currentSrc).pathname:"";})]);
+ return digest([time,await row.evaluate(e=>{const img=e.querySelector('img[class^="creator-work-card__image-"],img.content,img');return img?.currentSrc?new URL(img.currentSrc).pathname:"";})]);
 }
 export async function keys(p,t,m){
  const out=[];for(const row of await matching(p,t,m).all())out.push(await rowKey(row,t.platform,t.action));return out;
@@ -60,21 +61,14 @@ const mpDialogSel='.weui-desktop-dialog:visible,[role=dialog]:visible';
 const closeDialog=async d=>{const b=d.getByRole("button",{name:/^(取消|关闭)$/}).filter({visible:true}).or(d.locator(".weui-desktop-dialog__close-btn:visible")).first();if(await b.count())await b.click();await d.waitFor({state:"hidden",timeout:5000}).catch(()=>{});};
 
 export async function submitButton(p,t,reserve){
- const k=t.platform;
- if(new URL(p.url()).origin!==new URL(k==="mp"?mpHome:config(k).edit).origin)throw Error("编辑页站点已变化");
+ const k=t.platform, origin=k==="mp"?mpHome:config(k).edit;
  const findBtn=async label=>{
    let b=k==="xhs"?p.locator("xhs-publish-btn:visible"):p.getByRole("button",{name:label,exact:true}).filter({visible:true});
    if(!await b.count()&&k==="mp")b=p.getByText(label,{exact:true}).filter({visible:true});
-   if(await b.count()!==1||!await b.isEnabled())throw Error("提交入口尚未就绪："+label);
-   return b;
+   const pos=await readySubmitButton(p,k,origin,b,"发布");
+   return {btn:b,pos};
  };
- const btn=await findBtn(k==="mp"?(t.action==="draft"?"保存为草稿":"发表"):"发布");
- let pos;
- if(k==="xhs"){
-   if(await btn.getAttribute("submit-text")!=="发布"||await btn.getAttribute("submit-disabled")!=="false")throw Error("小红书发布栏尚未就绪");
-   const box=await btn.boundingBox();if(!box||box.width<415||box.height<47)throw Error("发布栏尺寸变化");
-   pos={position:{x:411,y:45}};
- }
+ const {btn,pos}=await findBtn(k==="mp"?(t.action==="draft"?"保存为草稿":"发表"):"发布");
  if(k==="douyin"){
    await btn.scrollIntoViewIfNeeded();
    try{await btn.click({...pos,trial:true,timeout:10000});}
@@ -104,7 +98,7 @@ export async function submitButton(p,t,reserve){
  const dialog=dialogs.first(), text=(await dialog.innerText()).trim();
  if(mpQuotaRe.test(text)){
    await closeDialog(dialog);
-   const draftBtn=await findBtn("保存为草稿");
+   const {btn:draftBtn}=await findBtn("保存为草稿");
    await reserve("draft");await draftBtn.click();
    await p.waitForFunction(()=>new URLSearchParams(location.search).has("appmsgid"),null,{timeout:6000}).catch(()=>{});
    return {action:"draft",fallback:"今日群发额度已用完，已转存草稿",appmsgid:new URL(p.url()).searchParams.get("appmsgid")||null};
@@ -170,7 +164,7 @@ export async function mpReceipt(p,t,m,row,dir,id){
    return {key:assetId,status:"草稿箱已重开核对",imageCheck,desktop:[proof,editorProof]};
  }finally{if(edit!==p)await edit.close();else await openList(p,t);}
 }
-export async function draftCard(title){
+async function draftCard(title){
  const card=title.locator('xpath=ancestor::*[@data-appid and contains(@class,"weui-desktop-card")][1]');
  if(await card.count()!==1)throw Error("尚未识别这条草稿卡片");
  return card;

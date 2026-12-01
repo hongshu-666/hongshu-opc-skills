@@ -6,7 +6,7 @@ import {fillCovers} from "./covers.js";
 import {topics,declaration,bilibiliDescription} from "./editor.js";
 import {shortTitle,description,validateShortTitle,playerReceipt} from "./channels.js";
 import {capture} from "./evidence.js";
-import {displayText,readText} from "./page.js";
+import {displayText,readText,readySubmitButton} from "./page.js";
 
 const layouts={
   douyin:['input[placeholder*="填写作品标题"]','.editor-comp-publish[contenteditable=true]','重新上传',null],
@@ -41,7 +41,7 @@ export async function videoEntry(c,p,k) {
   await editor.locator('input[type=file][accept*="video"]').first().waitFor({state:"attached"});
   return editor;
 }
-export async function uploadVideo(page,k,assets,dir){
+async function uploadVideo(page,k,assets,dir){
   const ready=layouts[k][2];
   const video=page.locator(k==="bilibili"?'.bcc-upload-wrapper input[type=file][accept*=".mp4"]':'input[type=file][accept*="mp4" i],input[type=file][accept*="video" i]').first();
   await video.setInputFiles(assets.video.file,{timeout:45000});
@@ -63,7 +63,7 @@ export async function prepare(page,t,assets,dir,{opened=false}={}){
   if(k==="bilibili"||!t.topics.length)await page.locator(body).fill(t.body);
   await topics(page,cfg,t,spec(t));
   for(const value of t.options||[])await page.getByText(value,{exact:true}).filter({visible:true}).click();
-  await declaration(page,cfg,t,t.declaration?.spec,true);
+  await declaration(page,t,true);
   const slots=channelSlots||await fillCovers(page,k,assets);
   const checks=await verifyFinalCovers(page,k,slots,assets,dir);
   const tiles=checks.map(c=>c.tile).filter(Boolean);
@@ -73,18 +73,11 @@ export async function prepare(page,t,assets,dir,{opened=false}={}){
   return {proof,roles:slots.map(s=>s.role),url:page.url(),account:t.account.value,title:t.title};
 }
 export async function clickSubmit(page,t,reserve){
-  const cfg=config(t.platform);if(new URL(page.url()).origin!==new URL(cfg.edit).origin)throw Error("投稿页已改变");
+  const cfg=config(t.platform);
   await verifyText(page,t);
   const btn=(t.platform==="douyin"?page.getByRole("button",{name:"发布",exact:true}):page.locator(layouts[t.platform][3])).filter({visible:true});
-  if(await btn.count()!==1||!await btn.isEnabled())throw Error("发表按钮尚未就绪");
-  let pos;
-  if(t.platform==="xhs"){
-    if(await btn.getAttribute("submit-text")!=="发布"||await btn.getAttribute("submit-disabled")!=="false")throw Error("发布组件未就绪");
-    const box=await btn.boundingBox();
-    if(!box||box.height<47||box.width<415)throw Error("发布栏布局有变");
-    pos={position:{x:411,y:45}};
-  }
-  if(t.platform==="bilibili")await declaration(page,cfg,t,t.declaration?.spec,false);
+  const pos=await readySubmitButton(page,t.platform,cfg.edit,btn,"发布");
+  if(t.platform==="bilibili")await declaration(page,t,false);
   const messages=[];
   const watch=page.locator('[role=alert]:visible,.bcc-message:visible,.bcc-form-item-error:visible,[class*=error-tip]:visible,[class*=toast]:visible');
   await reserve();await btn.click(pos);
@@ -125,6 +118,10 @@ export async function receipt(page,t,record,dir,expectedSeconds){
     for(const row of await group.all()){
       const s=await row.innerText(),time=s.match(receiptDate)?.[0];
       let status=s.match(/原创审核中|审核中|已发布|已发表|已声明原创|转码中/)?.[0];
+      if(!status && t.platform==="douyin"){
+        const pub=row.locator('[class^="creator-work-card__publish-"]:visible');
+        if(await pub.count()===1 && !await pub.locator('[data-status-tag]:visible').count())status="已发布";
+      }
       if(t.platform==="bilibili"){
         if(!s.split("\n").some(line=>line.trim()===t.title))continue;
         if(publishedTab && await publishedTab.isVisible() && await row.locator('a[href*="BV"]').count() && await row.getByText("数据",{exact:true}).isVisible())status="已发布";

@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 export function digest(value) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
-export async function hashFile(file) {
+async function hashFile(file) {
   const hash = createHash("sha256");
   for await (const block of createReadStream(file)) hash.update(block);
   return hash.digest("hex");
@@ -47,7 +47,7 @@ async function dimensions(file) {
     await fd.close();
   }
 }
-export async function inventory(dir) {
+async function inventory(dir) {
   const folder = await realpath(dir);
   const entries = (await readdir(folder, { withFileTypes: true })).filter(
     (e) => e.isFile() && !e.name.startsWith("."),
@@ -58,18 +58,7 @@ export async function inventory(dir) {
   const images = [];
   for (const e of entries.filter((e) => /\.(jpe?g|png|webp)$/i.test(e.name))) {
     const size = await dimensions(path.join(folder, e.name));
-    images.push({
-      name: e.name,
-      size,
-      ratio: size ? aspect(size) : null,
-      orientation: !size
-        ? "未知"
-        : size[0] > size[1]
-          ? "横"
-          : size[0] < size[1]
-            ? "竖"
-            : "方",
-    });
+    images.push({ name: e.name, ratio: size ? aspect(size) : null });
   }
   return { folder, videos, images };
 }

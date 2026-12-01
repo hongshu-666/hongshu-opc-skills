@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import sys
-import tempfile
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -18,9 +17,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
     media_commands, run_media_cli, source_prepare_args,
     NoSpeechDetected, acquisition, clean_topic_title, diarize_existing,
-    executable, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
+    executable, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, media_signature, merge_transcript, normalize_published_date,
-    probe_media, read_json, run_asr, safe_error, transcribe_and_merge, write_json,
+    image_draft_body, probe_media, read_json, record_manifest, retarget_prepared, run_asr, safe_error,
+    transcribe_and_merge, work_dir_with_fallback, write_draft, write_json,
 )
 
 ID_RE = re.compile(r"(?:video|note)/(\d+)|\b(\d{15,22})\b")
@@ -75,44 +75,42 @@ def import_media(payload_path: Path, output: Path) -> dict[str, Any]:
     return {"status": "imported", "media": str(output), "bytes": len(body), "duration": probed["duration"], "streams": probed["streams"]}
 
 
+def _video_inputs(info: dict) -> list[dict]:
+    return [v for v in (info.get("videos") or []) if isinstance(v, dict)
+            and (str(v.get("src", "")).startswith(("https://", "blob:")) or v.get("sources"))]
+
+
+def _source_urls(video: dict) -> list[str]:
+    return [str(url or "") for url in [video.get("src"), *(video.get("sources") or [])]]
+
+
 def _select_video(info: dict[str, Any], iid: str) -> dict[str, Any] | None:
-    raw_videos = [v for v in (info.get("videos") or []) if isinstance(v, dict) and (str(v.get("src", "")).startswith(("https://", "blob:")) or v.get("sources"))]
     matched = []
-    for v in raw_videos:
-        all_u = [str(v.get("src") or ""), *(str(s or "") for s in (v.get("sources") or []))]
-        vids = {v_id for u in all_u if u for v_id in parse_qs(urlsplit(u).query).get("__vid", [])}
+    for v in _video_inputs(info):
+        vids = {v_id for u in _source_urls(v) if u for v_id in parse_qs(urlsplit(u).query).get("__vid", [])}
         if not vids or iid in vids:
             matched.append((iid in vids, bool(v.get("active")), isinstance(v.get("duration"), (int, float)) and v["duration"] > 0, v))
     if not matched:
         return None
-    for idx in (0, 1, 2):
-        narrowed = [item for item in matched if item[idx]]
-        if len(narrowed) == 1:
-            return narrowed[0][3]
-        if narrowed:
-            matched = narrowed
-    if len(matched) == 1:
-        return matched[0][3]
+    priority = max(item[:3] for item in matched)
+    best = [video for *flags, video in matched if tuple(flags) == priority]
+    if len(best) == 1:
+        return best[0]
     raise RuntimeError("检测到多个活跃或已加载播放器且无法唯一锁定当前作品，请只传入当前主播放器")
 
 
 def _candidate_urls(info: dict[str, Any], active_video: dict[str, Any] | None = None, iid: str | None = None, *, out_attributed: set[str] | None = None) -> list[str]:
     work_iid = iid or (item_id(info if info.get("id") else info["url"]) if (info.get("id") or info.get("url")) else "")
-    loaded_videos = [v for v in (info.get("videos") or []) if isinstance(v, dict) and (str(v.get("src", "")).startswith(("https://", "blob:")) or v.get("sources"))]
+    loaded_videos = _video_inputs(info)
     if active_video is None and loaded_videos and work_iid:
         active_video = _select_video(info, work_iid)
-    raw: list[Any] = []
-    active_urls: set[str] = set()
-    if isinstance(active_video, dict):
-        for u in [*(active_video.get("sources") or []), active_video.get("src")]:
-            su = str(u or "").strip()
-            if su.startswith(("https://", "http://")):
-                active_urls.add(su)
-                raw.append(su)
+    sources = _source_urls(active_video) if isinstance(active_video, dict) else []
+    raw = [url.strip() for url in sources[1:] + sources[:1] if url.strip().startswith(("https://", "http://"))]
+    active_urls = set(raw)
     active_vids = {vid for u in active_urls for vid in parse_qs(urlsplit(u).query).get("video_id", []) if vid}
     other_vids = {
         vid for v in loaded_videos if v is not active_video
-        for u in [str(v.get("src") or ""), *(str(s or "") for s in (v.get("sources") or []))]
+        for u in _source_urls(v)
         for vid in parse_qs(urlsplit(u).query).get("video_id", []) if vid
     } - active_vids
     for key in ("audio_url", "audioUrls", "play_url", "play_urls", "source_urls", "sourceUrls", "media_url", "media_urls"):
@@ -120,7 +118,7 @@ def _candidate_urls(info: dict[str, Any], active_video: dict[str, Any] | None = 
         raw.extend([val] if isinstance(val, str) else (val if isinstance(val, list) else []))
     foreign_seen = any(
         work_iid and (vids := parse_qs(urlsplit(u).query).get("__vid", [])) and work_iid not in vids
-        for v in loaded_videos for u in [str(v.get("src") or ""), *(str(s or "") for s in (v.get("sources") or []))]
+        for v in loaded_videos for u in _source_urls(v)
     )
     seen: list[str] = []
     attr_set: set[str] = set()
@@ -190,14 +188,9 @@ def _resolve_work_dir(iid: str, target_out: Path, work_dir: Path | None, info: d
     legacy = target_out / ".douyin-reach" / iid
     if (legacy / "manifest.json").is_file():
         return legacy
-    try:
-        work = (Path(os.environ.get("REACH_DOUYIN_CACHE", "~/.cache/reach-douyin")).expanduser() / iid).resolve()
-        work.mkdir(parents=True, exist_ok=True)
-        return work
-    except OSError:
-        work = Path(tempfile.gettempdir()).resolve() / "reach-douyin" / iid
-        work.mkdir(parents=True, exist_ok=True)
-        return work
+    cache = Path(os.environ.get("REACH_DOUYIN_CACHE", "~/.cache/reach-douyin")).expanduser() / iid
+    return work_dir_with_fallback(cache, Path("reach-douyin") / iid, resolve_first=True)
+
 
 
 def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = False, work_dir: Path | None = None) -> dict[str, Any]:
@@ -230,16 +223,9 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         prior = read_json(manifest)
         if (prior.get("id") and str(prior["id"]) != iid) or (prior.get("work_dir") and Path(prior["work_dir"]).resolve() != work.resolve()):
             raise RuntimeError("现有结果与本次作品不匹配")
-        if explicit_media is not None:
-            old_media = Path(prior["media"]).resolve() if prior.get("media") else None
-            new_sig = media_signature(explicit_media) if (explicit_media.is_file() and explicit_media.stat().st_size) else None
-            replacing_media = (old_media != explicit_media) or bool(new_sig and prior.get("media_sig") and prior["media_sig"] != new_sig)
+        replacing_media = explicit_media is not None and explicit_media_changed(explicit_media, prior)
         if prior.get("id") and (prior.get("process_root") != str(target_out) or prior.get("output_dir") != str(target_out)):
-            prior["process_root"] = prior["output_dir"] = str(target_out)
-            if prior.get("status") == "saved" and Path(prior.get("draft", "")).is_file():
-                prior["status"] = "prepared"
-                prior.pop("output", None)
-            write_json(manifest, prior)
+            retarget_prepared(manifest, prior, target_out, process_root=True)
         if not replacing_media:
             if prior.get("status") == "prepared" and Path(prior.get("draft", "")).is_file():
                 quality = inspect_draft_quality(Path(prior["draft"]).read_text(encoding="utf-8"))
@@ -277,20 +263,14 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
     }
 
     if content_type in ("图文", "纯文字"):
-        blocks = [f"## 笔记正文\n\n{description.strip()}"] if description.strip() else []
-        if content_type == "图文" and info.get("image_texts"):
-            blocks.extend(f"## 【图{i}】\n\n{str(text).strip()}" for i, text in enumerate(info["image_texts"], 1) if str(text).strip())
-        elif not info.get("image_texts") and description.strip():
-            blocks = [description.strip()]
-        body = "\n\n".join(b.strip() for b in blocks if b.strip())
-        if not body.strip():
+        image_texts = info.get("image_texts") or []
+        body = image_draft_body(description, image_texts if content_type == "图文" else [], heading=bool(image_texts))
+        if not body:
             raise RuntimeError("图文／纯文字缺少可用正文")
         draft = work / "draft.txt"
         draft.write_text(body + "\n", encoding="utf-8")
         timings["prepare_total"] = round(time.perf_counter() - started, 3)
-        result.update(draft=str(draft), draft_quality=inspect_draft_quality(body), timings=timings)
-        write_json(manifest, result)
-        return result
+        return record_manifest(manifest, result, draft=str(draft), draft_quality=inspect_draft_quality(body), timings=timings)
 
     active_video = _select_video(info, iid) if info.get("videos") else None
     raw_dur = info.get("duration") if isinstance(info.get("duration"), (int, float)) and info["duration"] > 0 else (
@@ -358,9 +338,7 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         tx = transcribe_and_merge(media, work, speakers=use_speakers, expected_duration=result["duration"], replacing=replacing_media, runner=run_asr)
     except NoSpeechDetected as exc:
         timings["prepare_total"] = round(time.perf_counter() - started, 3)
-        result.update(status="no_speech", note=str(exc), timings=timings)
-        write_json(manifest, result)
-        return result
+        return record_manifest(manifest, result, status="no_speech", note=str(exc), timings=timings)
 
     timings.update(tx["timings"], prepare_total=round(time.perf_counter() - started, 3))
     if tx["replaced_invalid"]:
@@ -369,9 +347,9 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         for k in ("output", "note", "error", "verified_silence", "verified_silence_sig"):
             result.pop(k, None)
     quality = tx["draft_quality"]
-    result.update(status="prepared" if quality["usable"] else "invalid_draft", asr=tx["asr"], draft=tx["draft"], draft_quality=quality, speaker_count=tx["speaker_count"], duration=tx["duration"] or result["duration"], diarized=use_speakers, timings=timings)
-    write_json(manifest, result)
-    return result
+    return record_manifest(manifest, result, status="prepared" if quality["usable"] else "invalid_draft",
+                           asr=tx["asr"], draft=tx["draft"], draft_quality=quality, speaker_count=tx["speaker_count"],
+                           duration=tx["duration"] or result["duration"], diarized=use_speakers, timings=timings)
 
 
 def recover(manifest: Path) -> dict[str, Any]:
@@ -389,8 +367,7 @@ def recover(manifest: Path) -> dict[str, Any]:
     rows = read_json(work / "speakers.json") if (work / "speakers.json").is_file() else None
     body, spk = merge_transcript(read_json(asr_path), rows, data.get("duration"), include_timestamps=False)
     draft = work / "draft.txt"
-    draft.write_text(body + "\n", encoding="utf-8")
-    quality = inspect_draft_quality(body)
+    quality = write_draft(draft, body)
     data.update(draft=str(draft), draft_quality=quality, speaker_count=spk, status="prepared" if quality["usable"] else "invalid_draft")
     data.setdefault("timings", {})["recovery"] = round(time.perf_counter() - started, 3)
     write_json(manifest, data)

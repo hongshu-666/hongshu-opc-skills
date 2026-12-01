@@ -14,6 +14,6 @@
 "$PYTHON" "$SKILL_DIR/scripts/account_data.py" export --dir "<缓存目录>" --clean-titles --output "<用户交付目录/博主名称-平台-作品清单.md>"
 ```
 
-通读批次题名，确认后设 `title_reviewed=true` 再 `save` 和 `export`。完整标题直接用。空题、明显截断或长正文用 `covers` 批量按 ID 看封面补题，禁止逐篇开详情。封面无清晰题字时，有文案依据才提炼并标 `〔生成〕`，否则留待补。清单名用 `source.account_name`，缺昵称直接用账号标识，严禁自动加日期。**同份清单按赞重排直接运行 `source_list.py reorder <清单.md> --work-dir <过程缓存>`，可加 `--min-likes N`，按整行保留修改与进度。另存按指定位置。跨任务重建时，同名异文用 `--replace` 前确认。** 默认按主页顺序，按发布日期或点赞选集、排序用 `--select`、`--sort`。`--with-date` 显示日期，证实发布日才填「发布日期」。日期未证实时可用已确认的 `selected_ids` 保留主页顺序，汇报选集依据。
+通读批次题名，确认后设 `title_reviewed=true` 再 `save` 和 `export`。完整标题直接用。空题、明显截断或长正文用 `covers` 批量按 ID 看封面补题，禁止逐篇开详情。封面无清晰题字时，有文案依据才提炼并标 `〔生成〕`，否则留待补。清单名用 `source.account_name`，缺昵称直接用账号标识，Markdown 清单顶部统一写 `作者／平台／采集日期／原文链接` 四字段 YAML，文件名严禁自动加日期。**同份清单按赞重排直接运行 `source_list.py reorder <清单.md> --work-dir <过程缓存>`，可加 `--min-likes N`，按整行保留修改与进度。另存按指定位置。跨任务重建时，同名异文用 `--replace` 前确认。** 默认按主页顺序，按发布日期或点赞选集、排序用 `--select`、`--sort`。`--with-date` 显示日期，证实发布日才填「发布日期」。日期未证实时可用已确认的 `selected_ids` 保留主页顺序，汇报选集依据。
 
 已有采集通道生成的批次可直接用同一保存入口。批次含 `source`（`url、column、observed_at、evidence`）及 `records`（`id、url、title、title_reviewed`；按需加 `likes_display、evidence.likes、published_display、date_kind`）。`notes` 字符串为普通备注，点赞未显示可记 `notes.likes`。

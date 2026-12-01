@@ -5,7 +5,7 @@ export const platforms = {
     edit: "https://creator.douyin.com/creator-micro/content/upload",
     list: "https://creator.douyin.com/creator-micro/content/manage",
     hosts: ["creator.douyin.com"],
-    listCard: "[class^=\"video-card-\"][class*=\" video-card-new-\"]",
+    listCard: "[class^=\"video-card-\"][class*=\" video-card-new-\"],article[class*=\"creator-work-card-\"]",
   },
   xhs: {
     label: "小红书",

@@ -77,6 +77,10 @@ def run(argv: list) -> subprocess.CompletedProcess[str]:
 
 
 SMOKE_KEYWORDS = ("环境", "测试", "通过")
+MLX_WEIGHT_SUFFIXES = (".npz", ".bin", ".safetensors", ".pt", ".ckpt")
+CT2_MODEL_FILES = ("config.json", "model.bin", "preprocessor_config.json", "tokenizer.json", "vocabulary.json")
+CT2_WEIGHT_BYTES = 1617884929
+TOOL_PROBES = {"ffmpeg": ["-version"], "ffprobe": ["-version"], "curl": ["--fail-with-body", "--version"], "yt-dlp": ["--version"]}
 
 
 def env_ready_path() -> Path:
@@ -129,18 +133,21 @@ def _default_chrome_path() -> str:
     return shutil.which("google-chrome") or shutil.which("chromium") or ""
 
 
-def default_work_root(platform_key: str, item_key: str = "") -> Path:
-    base = Path.home() / ".cache/reach-tools/work" / platform_key
-    target = (base / item_key) if item_key else base
+def work_dir_with_fallback(target: Path, fallback_dir: Path, *, resolve_first: bool = False) -> Path:
     try:
+        if resolve_first:
+            target = target.resolve()
         target.mkdir(parents=True, exist_ok=True)
-        return target.resolve()
+        return target if resolve_first else target.resolve()
     except OSError:
-        fallback = Path(tempfile.gettempdir()).resolve() / "reach-tools-work" / platform_key
-        if item_key:
-            fallback = fallback / item_key
+        fallback = Path(tempfile.gettempdir()).resolve() / fallback_dir
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback
+
+
+def default_work_root(platform_key: str, item_key: str = "") -> Path:
+    suffix = Path(platform_key) / item_key
+    return work_dir_with_fallback(Path.home() / ".cache/reach-tools/work" / suffix, Path("reach-tools-work") / suffix)
 
 
 def _probe_local_chrome(node: str, *, wait_for_launch: bool = False) -> dict:
@@ -257,8 +264,21 @@ def env_browser_launcher(chrome_path: str = "", launch: bool = False, node_path:
         else:
             subprocess.Popen([str(launcher)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as exc:
-        if is_environment_error(exc):
-            return {"status": "needs_permission", **base, "message": f"当前会话无法代开采集浏览器：{safe_error(exc)}"}
+        detail = str(getattr(exc, "stderr", "") or exc)
+        launch_denied = is_environment_error(exc) or (
+            system == "Darwin" and bool(re.search(
+                r"(?<!\d)-(?:10826|1743)(?!\d)|kLSNoLaunchPermissionErr|not allowed to send Apple events"
+                r"|\b(?:EPERM|EACCES)\b|access (?:is )?denied|sandbox.{0,60}(?:den(?:y|ied)|violation)"
+                r"|(?=.*(?<!\d)-10810(?!\d))(?=.*\bsandbox(?:ed)?\b)",
+                detail, re.I | re.S,
+            ))
+        ) or (
+            system == "Windows" and (getattr(exc, "winerror", None) in (5, 740, 1260) or bool(re.search(
+                r"Access is denied|UnauthorizedAccess|\b0x(?:80070005|800702e4|800704ec)\b", detail, re.I,
+            )))
+        )
+        if launch_denied:
+            return {"status": "needs_permission", **base, "message": "当前会话缺少打开采集浏览器的权限"}
         return {"status": "needs_manual_launch", **base, "message": f"未能自动打开采集浏览器，请用户直接点击打开：{launcher}"}
     probe = _probe_local_chrome(node, wait_for_launch=True)
     if probe["status"] != "needs_launch":
@@ -293,11 +313,10 @@ def _model_weights_present(path: Path, backend: str) -> bool:
         cfg = path / "config.json"
         if not cfg.is_file() or cfg.stat().st_size == 0:
             return False
-        return any(p.is_file() and p.stat().st_size > 0 and p.suffix in (".npz", ".bin", ".safetensors", ".pt", ".ckpt") for p in path.iterdir())
-    required = ("config.json", "model.bin", "preprocessor_config.json", "tokenizer.json", "vocabulary.json")
-    if any(not (path / n).is_file() or (path / n).stat().st_size == 0 for n in required):
+        return any(p.is_file() and p.stat().st_size > 0 and p.suffix in MLX_WEIGHT_SUFFIXES for p in path.iterdir())
+    if any(not (path / n).is_file() or (path / n).stat().st_size == 0 for n in CT2_MODEL_FILES):
         return False
-    return (path / "model.bin").stat().st_size == 1617884929
+    return (path / "model.bin").stat().st_size == CT2_WEIGHT_BYTES
 
 
 def executable(name: str) -> str:
@@ -465,14 +484,46 @@ def speaker_ready_hint(runtime: dict) -> bool:
         return False
 
 
+FASTER_RUNTIME_PROBE = (
+    "import json,sys,platform,importlib.metadata as m; import faster_whisper,ctranslate2,av,onnxruntime,tokenizers; "
+    "assert m.version('faster-whisper') == '1.2.1' and m.version('ctranslate2') == '4.6.0', '需要已指定的 faster-whisper 1.2.1 / CTranslate2 4.6.0；先说明并获准配置，不自动改版本'; "
+    "assert 'float32' in ctranslate2.get_supported_compute_types('cpu'); "
+    "print(json.dumps({'python':sys.executable,'os':platform.system(),'arch':platform.machine(),'versions':{n:m.version(n) for n in ('faster-whisper','ctranslate2','av','onnxruntime','tokenizers')}}))"
+)
+
+def probe_tool(name, tools, lookup, *, check_version=True):
+    path = lookup(name)
+    result = run([path, *TOOL_PROBES[name]])
+    version = result.stdout.splitlines()[0] if check_version else None
+    tools[name] = path
+    return {"path": path, "version": version}
+
+
+def probe_asr_runtime(runtime, tools, lookup, *, full=True):
+    if runtime["backend"] == "mlx":
+        cli = lookup("mlx_whisper")
+        tools["mlx_whisper"] = tools["asr_runtime"] = cli
+        return {"cli": cli, "help": bool(run([cli, "--help"]).stdout)}
+    python = runtime["asr_python"]
+    result = run([python, "-c", FASTER_RUNTIME_PROBE if full else "import faster_whisper, ctranslate2"])
+    info = json.loads(result.stdout) if full else {"python": python}
+    tools["asr_runtime"] = info["python"]
+    return info
+
+
 def check_runtime(directories: list, lookup=executable, speakers: bool = False, downloader: bool = False, require_downloader: bool = False, smoke: bool = False) -> dict:
     runtime = reach_runtime()
     errors, details, resolved_tools = [], {}, {"python": sys.executable}
 
-    def inspect(label: str, action) -> None:
+    def inspect(label, action, *, optional=False):
         try:
             details[label] = action()
+            if optional:
+                details[label + "_ready"] = True
         except Exception as exc:
+            if optional:
+                details[label + "_ready"] = False
+                return
             msg = str(getattr(exc, "stderr", None) or exc)
             if platform.system() == "Darwin" and re.search(r"Metal|IOAccelerator|kIOGPU|No GPU|GPU|Operation not permitted|Permission denied", msg, re.I):
                 msg += "（疑似 macOS 命令沙箱拦截 GPU 或本机权限；请先申请脱离命令沙箱执行后重试，勿误判为缺少硬件或重下模型）"
@@ -494,10 +545,10 @@ def check_runtime(directories: list, lookup=executable, speakers: bool = False, 
         return str(target)
 
     def model_files(path: Path, mlx: bool = False) -> dict:
-        names = ("config.json",) if mlx else ("config.json", "model.bin", "preprocessor_config.json", "tokenizer.json", "vocabulary.json")
+        names = ("config.json",) if mlx else CT2_MODEL_FILES
         files = [path / name for name in names]
         if mlx:
-            weights = [p for p in path.iterdir() if p.is_file() and p.suffix in (".npz", ".bin", ".safetensors", ".pt", ".ckpt")]
+            weights = [p for p in path.iterdir() if p.is_file() and p.suffix in MLX_WEIGHT_SUFFIXES]
             if not weights:
                 raise EnvironmentBlocked(f"缺少本地模型权重：{path}")
             files.extend(weights)
@@ -505,7 +556,7 @@ def check_runtime(directories: list, lookup=executable, speakers: bool = False, 
             readable_model_file(file)
         if not mlx:
             weight = path / "model.bin"
-            if weight.stat().st_size != 1617884929:
+            if weight.stat().st_size != CT2_WEIGHT_BYTES:
                 raise EnvironmentBlocked("CT2 权重大小不符；需要已指定 revision 的完整 FP16 large-v3-turbo，不换小模型或量化权重")
             with weight.open("rb") as handle:
                 digest = hashlib.file_digest(handle, "sha256").hexdigest()
@@ -519,42 +570,12 @@ def check_runtime(directories: list, lookup=executable, speakers: bool = False, 
     for index, directory in enumerate(directories):
         inspect(f"directory_{index + 1}", lambda directory=directory: writable(directory))
 
-    def _inspect_bin(name: str, args: list[str]) -> dict:
-        bin_path = lookup(name)
-        ver = run([bin_path, *args]).stdout.splitlines()[0]
-        resolved_tools[name] = bin_path
-        return {"path": bin_path, "version": ver}
-
-    for name in ("ffmpeg", "ffprobe"):
-        inspect(name, lambda name=name: _inspect_bin(name, ["-version"]))
-    inspect("curl", lambda: _inspect_bin("curl", ["--fail-with-body", "--version"]))
-    if require_downloader:
-        inspect("yt_dlp", lambda: _inspect_bin("yt-dlp", ["--version"]))
-    elif downloader:
-        try:
-            details["yt_dlp"] = _inspect_bin("yt-dlp", ["--version"])
-            details["yt_dlp_ready"] = True
-        except Exception:
-            details["yt_dlp_ready"] = False
+    for name in ("ffmpeg", "ffprobe", "curl"):
+        inspect(name, lambda name=name: probe_tool(name, resolved_tools, lookup))
+    if require_downloader or downloader:
+        inspect("yt_dlp", lambda: probe_tool("yt-dlp", resolved_tools, lookup), optional=not require_downloader)
     inspect("asr_model", lambda: model_files(runtime["model"], mlx=runtime["backend"] == "mlx"))
-    if runtime["backend"] == "mlx":
-        def _check_mlx() -> dict:
-            cli = lookup("mlx_whisper")
-            resolved_tools["mlx_whisper"] = resolved_tools["asr_runtime"] = cli
-            return {"cli": cli, "help": bool(run([cli, "--help"]).stdout)}
-        inspect("asr_runtime", _check_mlx)
-    else:
-        probe = (
-            "import json,sys,platform,importlib.metadata as m; import faster_whisper,ctranslate2,av,onnxruntime,tokenizers; "
-            "assert m.version('faster-whisper') == '1.2.1' and m.version('ctranslate2') == '4.6.0', '需要已指定的 faster-whisper 1.2.1 / CTranslate2 4.6.0；先说明并获准配置，不自动改版本'; "
-            "assert 'float32' in ctranslate2.get_supported_compute_types('cpu'); "
-            "print(json.dumps({'python':sys.executable,'os':platform.system(),'arch':platform.machine(),'versions':{n:m.version(n) for n in ('faster-whisper','ctranslate2','av','onnxruntime','tokenizers')}}))"
-        )
-        def _check_faster() -> dict:
-            info = json.loads(run([runtime["asr_python"], "-c", probe]).stdout)
-            resolved_tools["asr_runtime"] = info["python"]
-            return info
-        inspect("asr_runtime", _check_faster)
+    inspect("asr_runtime", lambda: probe_asr_runtime(runtime, resolved_tools, lookup))
     if speakers:
         inspect("speaker_model", lambda: check_speaker_files(runtime))
         probe = (
@@ -591,7 +612,8 @@ def check_runtime(directories: list, lookup=executable, speakers: bool = False, 
     }
 
 
-SHARED_TOOL_KEYS = ("chrome", "ffmpeg", "ffprobe", "curl", "yt-dlp", "asr_runtime")
+SHARED_TOOL_KEYS = ("chrome", *TOOL_PROBES, "asr_runtime")
+RUNTIME_IDENTITY = ("os", "arch", "backend")
 
 
 def env_status(agent: str | None = None) -> dict:
@@ -605,7 +627,7 @@ def env_status(agent: str | None = None) -> dict:
         return {"status": "not_ready", "reason": safe_error(exc), "path": str(path)}
     if data.get("browser_verified") is not True or data.get("asr_smoke_verified") is not True:
         return {"status": "not_ready", "reason": "浏览器或短音频转写验收尚未同时通过", "path": str(path)}
-    if (data.get("os"), data.get("arch"), data.get("backend")) != (runtime["os"], runtime["arch"], runtime["backend"]):
+    if any(data.get(key) != runtime[key] for key in RUNTIME_IDENTITY):
         return {"status": "not_ready", "reason": "系统或架构与就绪记录不匹配", "path": str(path)}
     tools = data.get("tools") or {}
     check_keys = SHARED_TOOL_KEYS if agent else (*SHARED_TOOL_KEYS, "node", "python")
@@ -663,21 +685,13 @@ def env_mark_ready(browser_proof_path: Path, asr_proof_path: Path | None, reuse_
         model_path = asr.get("model_path") or str(runtime["model"])
     elif reuse_machine_asr:
         rec_model = existing.get("model_path") or ""
-        if not (existing.get("asr_smoke_verified") is True and (existing.get("os"), existing.get("arch"), existing.get("backend")) == (runtime["os"], runtime["arch"], runtime["backend"]) and _model_weights_present(Path(rec_model), runtime["backend"])):
+        if not (existing.get("asr_smoke_verified") is True and all(existing.get(key) == runtime[key] for key in RUNTIME_IDENTITY) and _model_weights_present(Path(rec_model), runtime["backend"])):
             raise EnvironmentBlocked("本机尚无有效的短音频转写就绪记录或权重已失效，无法跳过首次转写验收")
         ZoneInfo("Asia/Shanghai")
         resolved = {"python": sys.executable}
-        for name, flag in (("ffmpeg", ["-version"]), ("ffprobe", ["-version"]), ("curl", ["--fail-with-body", "--version"]), ("yt-dlp", ["--version"])):
-            bin_path = executable(name)
-            run([bin_path, *flag])
-            resolved[name] = bin_path
-        if runtime["backend"] == "mlx":
-            cli = executable("mlx_whisper")
-            run([cli, "--help"])
-            resolved["mlx_whisper"] = resolved["asr_runtime"] = cli
-        else:
-            run([runtime["asr_python"], "-c", "import faster_whisper, ctranslate2"])
-            resolved["asr_runtime"] = runtime["asr_python"]
+        for name in TOOL_PROBES:
+            probe_tool(name, resolved, executable, check_version=False)
+        probe_asr_runtime(runtime, resolved, executable, full=False)
         model_path = str(Path(rec_model).resolve())
         smoke_info = existing.get("asr_smoke") or {"passed": True}
     else:
@@ -737,7 +751,7 @@ output=Path(p['output']); temporary=output.with_suffix('.json.partial')
 temporary.write_text(json.dumps(data,ensure_ascii=False,indent=2,default=lambda x:x.item())+'\n',encoding='utf-8')
 os.replace(temporary,output)
 """
-    for name in ("config.json", "model.bin", "preprocessor_config.json", "tokenizer.json", "vocabulary.json"):
+    for name in CT2_MODEL_FILES:
         readable_model_file(runtime["model"] / name)
     run([runtime["asr_python"], "-c", code, json.dumps({"media": str(media), "model": str(runtime["model"]), "output": str(work / "asr.json"), "previous": previous, "clip": clip, "prompt": prompt})])
 
@@ -934,6 +948,18 @@ def _next_acquisition_route(attempts: list[dict], default_first: str = "A") -> s
     return nxt if sum(a.get("route") == nxt for a in attempts) < 2 else None
 
 
+def download_bilibili_audio(url: str, work: Path, *, save_info: bool = False) -> Path:
+    result = run([
+        executable("yt-dlp"), "--ignore-config", "--no-playlist", "-f", "bestaudio",
+        "--retries", "0", "--extractor-retries", "0", "--fragment-retries", "0",
+        "--socket-timeout", "20", *(["--write-info-json"] if save_info else []), "--print", "after_move:filepath",
+        "-o", str(work / "audio.%(ext)s"), url,
+    ])
+    if acquisition_denied(result.stderr, unauthenticated_cli=True):
+        raise RuntimeError(result.stderr)
+    return Path(result.stdout.strip().splitlines()[-1]).resolve()
+
+
 def _ensure_subtitle_audio(manifest_path: Path, data: dict, work: Path, purpose: str) -> tuple[Path | None, dict | None]:
     """Download audio on demand when a Bilibili subtitle-lane item later needs diarization or excerpt retry."""
     if not (data.get("subtitle_source") and data.get("url")):
@@ -948,15 +974,7 @@ def _ensure_subtitle_audio(manifest_path: Path, data: dict, work: Path, purpose:
         return None, {"status": "needs_media", "route": "B", "manifest": str(manifest_path), "url": data["url"], "note": f"已保留现成字幕，请走路线 B 下载同篇音频后复跑{purpose}"}
     acquisition(manifest_path, "begin", route="A")
     try:
-        res = run([
-            executable("yt-dlp"), "--ignore-config", "--no-playlist", "-f", "bestaudio",
-            "--retries", "0", "--extractor-retries", "0", "--fragment-retries", "0",
-            "--socket-timeout", "20", "--print", "after_move:filepath",
-            "-o", str(work / "audio.%(ext)s"), str(data["url"]),
-        ])
-        if acquisition_denied(res.stderr, unauthenticated_cli=True):
-            raise RuntimeError(res.stderr)
-        media = Path(res.stdout.strip().splitlines()[-1]).resolve()
+        media = download_bilibili_audio(str(data["url"]), work)
         acquisition(manifest_path, "finish", outcome="success", media=media)
         return media, None
     except Exception as exc:
@@ -999,8 +1017,7 @@ def diarize_existing(manifest_path: Path) -> dict:
         shutil.copy2(draft_path, single_backup)
 
     body, speaker_count = merge_transcript(asr, rows, speech["duration"], include_timestamps=False)
-    draft_path.write_text(body + "\n", encoding="utf-8")
-    quality = inspect_draft_quality(body)
+    quality = write_draft(draft_path, body)
     data.update(speaker_count=speaker_count, speaker_limit=3, diarized=True, duration=speech["duration"], draft=str(draft_path), draft_quality=quality)
     timings = data.setdefault("timings", {})
     timings["diarization_followup"] = round(time.perf_counter() - started, 3)
@@ -1226,6 +1243,46 @@ def media_signature(path: Path) -> str:
     return f"{resolved}:{size}:{digest.hexdigest()[:16]}"
 
 
+def recorded_media_evidence(data: dict) -> tuple[str, bool]:
+    live = Path(data["media"]) if data.get("media") else None
+    signature = media_signature(live) if live and live.is_file() else str(data.get("media_sig") or "")
+    silence = bool(data.get("verified_silence")) and "verified_silence_sig" in data and str(data["verified_silence_sig"] or "") == signature
+    return signature, silence
+
+
+def explicit_media_changed(media: Path, previous: dict) -> bool:
+    old_media = Path(previous["media"]).resolve() if previous.get("media") else None
+    new_sig = media_signature(media) if media.is_file() and media.stat().st_size else None
+    return old_media != media or bool(new_sig and previous.get("media_sig") and previous["media_sig"] != new_sig)
+
+
+def retarget_prepared(manifest: Path, data: dict, output: Path, *, process_root: bool = False) -> None:
+    if process_root:
+        data["process_root"] = str(output)
+    data["output_dir"] = str(output)
+    if data.get("status") == "saved" and Path(data.get("draft", "")).is_file():
+        data["status"] = "prepared"
+        data.pop("output", None)
+    write_json(manifest, data)
+
+
+def image_draft_body(text, images: list, *, heading: bool) -> str:
+    blocks = [f"## 笔记正文\n\n{text.strip()}" if heading else str(text)] if str(text).strip() else []
+    blocks.extend(f"## 【图{i}】\n\n{str(value).strip()}" for i, value in enumerate(images, 1) if str(value).strip())
+    return "\n\n".join(block.strip() for block in blocks)
+
+
+def write_draft(path: Path, body: str) -> dict:
+    path.write_text(body + "\n", encoding="utf-8")
+    return inspect_draft_quality(body)
+
+
+def record_manifest(path: Path, data: dict, **fields) -> dict:
+    data.update(fields)
+    write_json(path, data)
+    return data
+
+
 def _has_repetition_loop(text: str) -> str | None:
     compact = re.sub(r"[\s，,。．.！？!?、；;：:…—\-~～()（）\[\]【】「」『』“”\"'‘’]+", "", text)
     single = re.search(r"(.)\1{11,}", compact)
@@ -1299,13 +1356,23 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
             raise ValueError("正文单一字符占比异常过高，疑似占位符刷屏坏稿，拒绝写入")
 
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    if is_transcript and len(non_ws) >= 300:
+    if is_transcript:
         for idx, para in enumerate(paragraphs, 1):
             p_len = len(re.sub(r"\s+", "", para))
             if p_len > 900:
                 raise ValueError(f"第 {idx} 段达 {p_len} 字，超出单段 900 字上限；请按完整话题与论点自然分段")
-            if p_len > 220 and not re.search(r"[。！？!?…]", para):
-                raise ValueError(f"第 {idx} 段达 {p_len} 字却无句末标点（。！？），疑似连写未校对；请补齐句末标点并分段")
+            spans = re.sub(
+                r'https?://[^\s<>“”"。，！？、；：（）【】\u3400-\u9fff]+',
+                lambda match: " 链接." if match[0].endswith(".") else " 链接 ", para, flags=re.I,
+            )
+            spans = re.sub(r"(?<=\d)[.,](?=\d)", "_", spans)
+            for sent in re.split(r"[。！？!?]+|\.(?=\s|$|[\x22\x27”’）)\]])", spans):
+                s = re.sub(r"\s+", "", sent)
+                if not s:
+                    continue
+                commas = s.count("，") + s.count(",")
+                if len(s) > 240 or (len(s) >= 160 and commas >= 16):
+                    raise ValueError(f"第 {idx} 段存在连续 {len(s)} 字（{commas} 个逗号）无句末标点（。！？），疑似连写或一逗到底；请补齐句末标点并合理断句")
 
     draft_eff = _effective_chars(draft_text) if draft_text else None
     draft_base_eff = _effective_chars(draft_text, dedupe_loops=True) if draft_text else None
@@ -1413,13 +1480,12 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
         if mfile.is_file():
             try:
                 mdata = read_json(mfile)
-                live_m = Path(mdata["media"]) if mdata.get("media") else None
-                cur_sig = media_signature(live_m) if (live_m and live_m.is_file()) else str(mdata.get("media_sig") or "")
+                cur_sig, stored_silence = recorded_media_evidence(mdata)
                 for item in mdata.get("excerpt_retries") or []:
                     if "start" in item and "end" in item and str(item.get("media_sig") or "") == cur_sig:
                         key_span = (float(item["start"]), float(item["end"]))
                         retry_states[key_span] = str(item.get("status") or "")
-                if mdata.get("verified_silence") and "verified_silence_sig" in mdata and str(mdata.get("verified_silence_sig") or "") == cur_sig:
+                if stored_silence:
                     verified_silence = True
             except Exception:
                 pass
@@ -1598,9 +1664,7 @@ def finalize_manifest_note(
         raw_pub = data.get("date") if data.get("date") is not None else (data.get("published") or data.get("published_display") or "")
     like_val = data.get("like_count") if "like_count" in data else data.get("likes", "")
     content_type = "图文" if data.get("content_type") in ("图文", "纯文字") else "视频"
-    live_m = Path(data["media"]) if data.get("media") else None
-    cur_sig = media_signature(live_m) if (live_m and live_m.is_file()) else str(data.get("media_sig") or "")
-    stored_silence = bool(data.get("verified_silence")) and "verified_silence_sig" in data and str(data.get("verified_silence_sig") or "") == cur_sig
+    cur_sig, stored_silence = recorded_media_evidence(data)
     allow_silence = bool(verified_silence or stored_silence)
     effective_replace = replace_path
     if effective_replace is None and data.get("status") == "saved" and data.get("output") and data.get("output_sha256"):

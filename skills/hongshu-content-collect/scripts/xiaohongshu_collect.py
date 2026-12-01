@@ -14,8 +14,8 @@ from media_common import (
     EnvironmentBlocked, NoSpeechDetected, _next_acquisition_route, acquisition, acquisition_denied, cancel_pending_acquisition,
     clean_topic_title, default_work_root,
     executable, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
-    inspect_draft_quality, is_environment_error, media_signature, probe_media, read_json, run,
-    run_asr, safe_error, transcribe_and_merge, write_json,
+    explicit_media_changed, image_draft_body, is_environment_error, media_signature, probe_media, read_json, run,
+    record_manifest, retarget_prepared, run_asr, safe_error, transcribe_and_merge, write_draft, write_json,
 )
 
 ID_RE = re.compile(r"/(?:explore|discovery/item|user/profile/[0-9a-f]{24})/([0-9a-f]{24})(?:[/?#]|$)", re.I)
@@ -101,16 +101,9 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
         previous = read_json(manifest)
         if note_id(previous.get("url", "")) != data["id"]:
             raise ValueError("现有状态与作品不匹配")
-        if explicit_media is not None:
-            old_media = Path(previous["media"]).resolve() if previous.get("media") else None
-            new_sig = media_signature(explicit_media) if (explicit_media.is_file() and explicit_media.stat().st_size) else None
-            replacing_media = (old_media != explicit_media) or bool(new_sig and previous.get("media_sig") and previous["media_sig"] != new_sig)
+        replacing_media = explicit_media is not None and explicit_media_changed(explicit_media, previous)
         if Path(previous.get("output_dir", "")).resolve() != output_dir:
-            previous["output_dir"] = str(output_dir)
-            if previous.get("status") == "saved" and Path(previous.get("draft", "")).is_file():
-                previous["status"] = "prepared"
-                previous.pop("output", None)
-            write_json(manifest, previous)
+            retarget_prepared(manifest, previous, output_dir)
         if not replacing_media:
             if previous.get("status") == "saved" and Path(previous.get("output", "")).is_file():
                 return {"status": "existing_needs_format_review", "output": previous["output"]}
@@ -196,8 +189,8 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
             tx = transcribe_and_merge(media, work, speakers=use_speakers, expected_duration=float(raw_exp) if raw_exp else None, replacing=replacing_media, runner=run_asr)
         except NoSpeechDetected as exc:
             timings["prepare_total"] = round(time.perf_counter() - started, 3)
-            data.update(status="no_speech", media=str(media), media_sig=media_signature(media), note=str(exc), timings=timings)
-            write_json(manifest, data)
+            record_manifest(manifest, data, status="no_speech", media=str(media), media_sig=media_signature(media),
+                            note=str(exc), timings=timings)
             return {"status": "no_speech", "manifest": str(manifest), "id": data["id"], "note": str(exc)}
         timings.update(tx["timings"], prepare_total=round(time.perf_counter() - started, 3))
         if tx["replaced_invalid"]:
@@ -213,19 +206,16 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
         draft, quality = Path(tx["draft"]), tx["draft_quality"]
         data.update(media=str(media), media_sig=media_signature(media), duration=tx["duration"], asr=tx["asr"], speaker_count=tx["speaker_count"], diarized=use_speakers)
     elif data["content_type"] in ("图文", "纯文字"):
-        blocks = [str(data.get("text") or "")]
         image_texts, expected_imgs = data.get("image_texts") or [], data.get("expected_image_count")
         if isinstance(expected_imgs, int) and expected_imgs > 0 and len(image_texts) != expected_imgs:
             extra_warnings.append(f"图文张数提示：预期 {expected_imgs} 张，传入 {len(image_texts)} 项，请核对首图封面与图序")
-        if data["content_type"] == "图文" and image_texts:
-            blocks = [f"## 笔记正文\n\n{data['text'].strip()}"] if str(data.get("text") or "").strip() else []
-            blocks.extend(f"## 【图{i}】\n\n{str(text).strip()}" for i, text in enumerate(image_texts, 1) if str(text).strip())
-        body = "\n\n".join(b.strip() for b in blocks if b.strip())
-        if not body.strip():
+        if data["content_type"] != "图文":
+            image_texts = []
+        body = image_draft_body(data.get("text") or "", image_texts, heading=bool(image_texts))
+        if not body:
             raise ValueError("没有取得正文")
         draft = work / "draft.txt"
-        draft.write_text(body + "\n", encoding="utf-8")
-        quality = inspect_draft_quality(body)
+        quality = write_draft(draft, body)
         timings["prepare_total"] = round(time.perf_counter() - started, 3)
     else:
         raise ValueError("content_type 只能为视频、图文或纯文字")

@@ -2,14 +2,14 @@ import path from "node:path";
 import {mkdir} from "node:fs/promises";
 import {home,backgroundTab} from "./runtime.js";
 import {normalizeReceipt,read,save,availableSubmission,reserveSubmission} from "./control.js";
-import {accountVerifier} from "./account.js";
 import {config} from "./platforms.js";
-import {digest,hashFile} from "./material.js";
+import {digest} from "./material.js";
+import {readySubmitButton} from "./page.js";
 import {photoEntry} from "./photo-entry.js";
 import {preparePhoto,verifyCopy,checkImages,photoStep} from "./photo-form.js";
 import {prepare,verifyText,videoEntry} from "./workflow.js";
 import {declaration} from "./editor.js";
-import {beforeSubmission,bookedReceipt,removeBooking} from "./scheduled-receipt.js";
+import {beforeSubmission,bookedReceipt} from "./scheduled-receipt.js";
 const exact = value => new RegExp("^\\s*" + value + "(?:\\s*[时分])?\\s*$");
 const dayPattern = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
 
@@ -145,17 +145,10 @@ async function setSchedule(p,t) {
 
 async function submitControl(p,t) {
   const k=t.platform;
-  if(new URL(p.url()).origin!==new URL(config(k).edit).origin)throw Error("编辑页域名变化");
-  let button,options;
-  if(k==="xhs"){
-    button=p.locator("xhs-publish-btn:visible");
-    if(await button.getAttribute("submit-text")!=="定时发布" || await button.getAttribute("submit-disabled")!=="false")throw Error("小红书未显示可用的定时发布按钮");
-    const box=await button.boundingBox();
-    if(!box || box.width<415 || box.height<47)throw Error("发布栏布局变化");
-    options={position:{x:411,y:45}};
-  }else if(k==="bilibili")button=p.getByText(/^(立即投稿|定时投稿|提交稿件)$/,{exact:true}).filter({visible:true});
-  else button=p.getByRole("button",{name:k==="douyin"?/^(发布|定时发布)$/:/^(发表|定时发表)$/}).filter({visible:true});
-  if(await button.count()!==1 || !await button.isEnabled())throw Error("当前成稿的提交入口不唯一或不可用");
+  const button=k==="xhs"?p.locator("xhs-publish-btn:visible")
+    :k==="bilibili"?p.getByText(/^(立即投稿|定时投稿|提交稿件)$/,{exact:true}).filter({visible:true})
+    :p.getByRole("button",{name:k==="douyin"?/^(发布|定时发布)$/:/^(发表|定时发表)$/}).filter({visible:true});
+  const options=await readySubmitButton(p,k,config(k).edit,button,"定时发布");
   await button.click({...options,trial:true,timeout:5000});
   return ()=>button.click(options);
 }
@@ -189,34 +182,12 @@ export async function runScheduled(session,s,cmd){
   if(cmd.op==="submit"){
     if(!availableSubmission(r,id)||!s.prepared||cmd.approval!==approval||cmd.seen?.[key]!==s.prepared)throw Error("本次预约未准备好或已经点击过");
     if(photo){await verifyCopy(s.edit,t,assets,s.proof);await checkImages(s.edit,k,assets);}
-    else {await verifyText(s.edit,t);if(k==="bilibili")await declaration(s.edit,config(k),t,t.declaration?.spec,false);}
+    else {await verifyText(s.edit,t);if(k==="bilibili")await declaration(s.edit,t,false);}
     const click=await submitControl(s.edit,t);
     await photoStep("回读预约时间",()=>verifySchedule(s.edit,t),stepPrefix);
     r={state:"uncertain",platform:k,media:t.media,account:t.account.value,title:t.title,scheduleAt:t.scheduleAt,approval,baseline:s.old,session:id,started:new Date().toISOString(),...(s.proof?.skipped?{note:s.proof.skipped}:{})};
     await reserveSubmission(marker,id,s.previous,r);
     await click();await s.edit.waitForTimeout(2800);
-  }
-  if(cmd.op==="clean"){
-    if(!job.testBatch||!job.receiptDir||!r?.desktop?.length||r.approval!==cmd.approval||JSON.stringify(cmd.seen?.[key])!==JSON.stringify(r.desktop.map(x=>x.sha256)))throw Error("仅可清理已核对桌面截图的本批测试预约");
-    if(r.state==="removed")return {removed:true};
-    for(const shot of r.desktop)if(await hashFile(shot.file)!==shot.sha256)throw Error("桌面截图已变化");
-    await accountVerifier(ctx).verify(config(k),t.account);
-    const old=r.state;await save(marker,{...r,state:"removing"});
-    async function remove(){
-      try{return await removeBooking(s.list,t,{...r,state:old},{waiting:s.awaitingOwner});}
-      catch(e){if(e.handoff)s.awaitingOwner=true;throw e;}
-    }
-    let result;
-    try {result=await remove();}
-    catch(e){
-      if(!e.handoff?.requiresVisibleLogin)throw e;
-      // Chrome cannot display a headless challenge. Reopen the bound profile
-      // only for this genuine handoff. Committed records remain recoverable.
-      await session.reopenVisible();
-      await accountVerifier(session.ctx).verify(config(k),t.account);
-      s.list=await backgroundTab(session.ctx);result=await remove();
-    }
-    await save(marker,{...r,state:"removed"});return result;
   }
   if(!["submit","recover"].includes(cmd.op)||!r)throw Error("未找到可续查的本批投稿");
   if(r.state==="removed"||r.state==="receipt"&&r.verified)return r;

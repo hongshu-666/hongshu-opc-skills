@@ -25,7 +25,7 @@ export function browserEngine() {
     throw Error("发布工具版本需要更新，请运行 setup");
   return requireRuntime("playwright-core").chromium;
 }
-export function chromePath() {
+function chromePath() {
   if (platform() === "darwin")
     return [
       "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",

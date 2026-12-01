@@ -18,9 +18,9 @@ from media_common import (
     media_commands, run_media_cli,
     USER_AGENT, EnvironmentBlocked, NoSpeechDetected, _next_acquisition_route, acquisition,
     acquisition_denied, cancel_pending_acquisition, clean_topic_title, default_work_root,
-    executable, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
+    download_bilibili_audio, executable, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, probe_media,
-    read_json, run, run_asr, safe_error, transcribe_and_merge, write_json,
+    read_json, record_manifest, retarget_prepared, run, run_asr, safe_error, transcribe_and_merge, write_draft, write_json,
 )
 
 CUE_TIME_RE = re.compile(r"^(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})")
@@ -134,6 +134,14 @@ def _published_date(info: dict) -> str:
     return raw if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw) else ""
 
 
+def _work_metadata(key, url, info, raw_title, title):
+    return {
+        "key": key, "url": url, "title": title, "raw_title": raw_title,
+        "author": info.get("uploader") or info.get("author") or "", "published": _published_date(info),
+        "likes": info.get("like_count") if info.get("like_count") is not None else info.get("likes", ""),
+    }
+
+
 def prepare_one(
     url: str, work_root: Path, output_root: Path, speakers: bool = False,
     *, media_override: Path | None = None, subtitle_override: Path | None = None, info_override: Path | None = None,
@@ -149,12 +157,10 @@ def prepare_one(
         manifest = work / "manifest.json"
         extra_info = read_json(info_override.expanduser().resolve()) if info_override else None
         if not manifest.exists():
-            write_json(manifest, {"status": "acquiring", "key": key, "url": url, "output_dir": str(output_root), **({"source_info": extra_info} if extra_info else {})})
+            write_json(manifest, {"status": "acquiring", "key": key, "url": url, "output_dir": str(output_root),
+                                  **({"source_info": extra_info} if extra_info else {})})
         elif extra_info:
-            cur_m = read_json(manifest)
-            cur_m["source_info"] = extra_info
-            write_json(manifest, cur_m)
-
+            record_manifest(manifest, read_json(manifest), source_info=extra_info)
         if media_override is not None:
             m_ov = media_override.expanduser().resolve()
             if not m_ov.is_file() or not m_ov.stat().st_size:
@@ -163,12 +169,10 @@ def prepare_one(
             cur_attempts = (cur_m.get("acquisition") or {}).get("attempts") or []
             if not cur_attempts:
                 acquisition(manifest, "begin", route="B")
-                acquisition(manifest, "finish", outcome="success", media=m_ov, info=extra_info)
-            elif cur_attempts[-1].get("outcome") == "pending":
+            if not cur_attempts or cur_attempts[-1].get("outcome") == "pending":
                 acquisition(manifest, "finish", outcome="success", media=m_ov, info=extra_info)
             else:
-                cur_m["media"] = str(m_ov)
-                write_json(manifest, cur_m)
+                record_manifest(manifest, cur_m, media=str(m_ov))
 
         old = read_json(manifest)
         local_m = Path(old["media"]).resolve() if old.get("media") and Path(old["media"]).is_file() else None
@@ -177,11 +181,7 @@ def prepare_one(
         supplying_sub_dur = bool(extra_info and extra_info.get("duration") and old.get("subtitle_source") and not old.get("duration"))
         replacing_sub = subtitle_override is not None or supplying_sub_dur
         if Path(old.get("output_dir", "")).resolve() != output_root:
-            old["output_dir"] = str(output_root)
-            if old.get("status") == "saved" and Path(old.get("draft", "")).is_file():
-                old["status"] = "prepared"
-                old.pop("output", None)
-            write_json(manifest, old)
+            retarget_prepared(manifest, old, output_root)
         if not replacing_media and not replacing_sub:
             if old.get("status") == "saved" and Path(old.get("output", "")).is_file():
                 return {"status": "saved", "url": url, "output": old["output"], "reused": True}
@@ -219,8 +219,7 @@ def prepare_one(
             duration = float(info.get("duration") or 0) or None
             body, speaker_count = merge_transcript(asr, None, duration, include_timestamps=False)
             draft = work / "draft.txt"
-            draft.write_text(body + "\n", encoding="utf-8")
-            quality = inspect_draft_quality(body)
+            quality = write_draft(draft, body)
             media_str, subtitle_source, asr_str = "", (asr.get("subtitle_file") or "bilibili_subtitle"), str(asr_path)
         else:
             stage, tick = "download", time.perf_counter()
@@ -255,15 +254,7 @@ def prepare_one(
                     return {"status": "needs_media", "route": "B", "manifest": str(manifest), "url": url}
                 acquisition(manifest, "begin", route="A")
                 try:
-                    res = run([
-                        executable("yt-dlp"), "--ignore-config", "--no-playlist", "-f", "bestaudio",
-                        "--retries", "0", "--extractor-retries", "0", "--fragment-retries", "0",
-                        "--socket-timeout", "20", "--write-info-json", "--print", "after_move:filepath",
-                        "-o", str(work / "audio.%(ext)s"), url,
-                    ])
-                    if acquisition_denied(res.stderr, unauthenticated_cli=True):
-                        raise RuntimeError(res.stderr)
-                    media = Path(res.stdout.strip().splitlines()[-1]).resolve()
+                    media = download_bilibili_audio(url, work, save_info=True)
                     info = read_json(work / "audio.info.json")
                     if extra_info:
                         info = {**info, **{k: v for k, v in extra_info.items() if v not in (None, "")}}
@@ -287,14 +278,10 @@ def prepare_one(
                 tx = transcribe_and_merge(media, work, speakers=speakers, expected_duration=exp_dur, replacing=replacing_media, reuse_asr=reuse_sub, runner=run_asr)
             except NoSpeechDetected as exc:
                 raw_title = str(info.get("title") or key)
-                data = {
-                    **read_json(manifest), "status": "no_speech", "key": key, "url": url,
-                    "title": clean_topic_title(raw_title) or raw_title, "raw_title": raw_title,
-                    "author": info.get("uploader") or info.get("author") or "", "published": _published_date(info),
-                    "likes": info.get("like_count") if info.get("like_count") is not None else info.get("likes", ""),
-                    "media": str(media), "media_sig": media_signature(media), "output_dir": str(output_root), "note": str(exc), "timings": timings,
-                }
-                write_json(manifest, data)
+                record_manifest(manifest, read_json(manifest), status="no_speech",
+                                **_work_metadata(key, url, info, raw_title, clean_topic_title(raw_title) or raw_title),
+                                media=str(media), media_sig=media_signature(media), output_dir=str(output_root),
+                                note=str(exc), timings=timings)
                 return {"status": "no_speech", "url": url, "manifest": str(manifest), "note": str(exc)}
             timings.update(tx["timings"])
             if tx["replaced_invalid"]:
@@ -303,7 +290,7 @@ def prepare_one(
             media_str, subtitle_source = str(media), (str(state["subtitle_source"]) if reuse_sub else "")
 
         raw_title = str(info.get("title") or key)
-        clean = clean_topic_title(raw_title) or raw_title
+        title = clean_topic_title(raw_title) or raw_title
         timings["prepare_wall"] = round(time.time() - started, 3)
         base_manifest = read_json(manifest)
         if replacing_media:
@@ -311,10 +298,7 @@ def prepare_one(
                 base_manifest.pop(k, None)
         data = {
             **base_manifest, "status": "prepared" if quality["usable"] else "invalid_draft",
-            "key": key, "url": url, "title": clean, "raw_title": raw_title,
-            "author": info.get("uploader") or info.get("author") or "",
-            "published": _published_date(info),
-            "likes": info.get("like_count") if info.get("like_count") is not None else info.get("likes", ""),
+            **_work_metadata(key, url, info, raw_title, title),
             "duration": duration, "speaker_count": speaker_count, "speaker_limit": 3, "diarized": speakers,
             "multi_speaker_hint": has_multi_speaker_hint(raw_title, info.get("description") or ""),
             "media": media_str, "media_sig": media_signature(Path(media_str)) if media_str else "",

@@ -191,6 +191,25 @@ async function work(id,mode,attempt) {
     await save(notice,{busy:true,same,message:e.message});
   }
 }
+async function preview(file){
+  const input=JSON.parse(await readFile(file,"utf8"));
+  const snap=await preferenceSnapshot(input), plan=await makePlan(input,snap);
+  return withLease("profile",async()=>{
+    const ctx=await launch({visible:false}), results=[];
+    try{
+      const keeper=ctx.pages()[0]||await backgroundTab(ctx);
+      for(const t of plan.rows){
+        try{
+          const assets=await readAssets(pair(t.job));
+          const ready=await executeJob(randomUUID(),structuredClone(t.job),{execution:structuredClone(t.execution),assets,context:ctx,preview:true});
+          results.push({key:t.key,account:t.account,state:"previewed",title:ready.title,scheduledAt:ready.scheduledAt,images:ready.images,proof:ready.proof?.file});
+        }catch(e){results.push({key:t.key,account:t.account,state:e.handoff?.status==="needs_user"?"needs_login":"failed",reason:message(e)});}
+        finally{for(const tab of ctx.pages())if(tab!==keeper)await tab.close().catch(()=>{});}
+      }
+    }finally{await ctx.close();}
+    return {preview:true,warnings:plan.warnings,preferences:plan.rows.filter(t=>Object.keys(t.applied).length).map(t=>({key:t.key,account:t.account,values:t.applied})),results};
+  });
+}
 export async function command(cmd,args){
   await mkdir(home,{recursive:true,mode:0o700});
   if(cmd==="pref")return pref(args);
@@ -204,6 +223,10 @@ export async function command(cmd,args){
     options.splice(at,2);
   }
   let [op,arg]=options;
+  if(op==="--preview"){
+    if(options.length!==2)throw Error("run --preview 任务.json");
+    return preview(arg);
+  }
   if(op==="--status"||op==="--resume"){
     if(options.length!==2)throw Error("请给出批次号");
     const current=await status(arg);
@@ -212,7 +235,7 @@ export async function command(cmd,args){
     if(!owner?.released && await alive(owner))return waitStatus(arg,seconds);
     return start(arg,batchDir(arg),"resume",seconds);
   }
-  if(options.length!==1 || !op || op.startsWith("-"))throw Error("run 任务.json | run --status 批次 | run --resume 批次");
+  if(options.length!==1 || !op || op.startsWith("-"))throw Error("run 任务.json | run --preview 任务.json | run --status 批次 | run --resume 批次");
   const input=JSON.parse(await readFile(op,"utf8")),id=digest(input).slice(0,24),dir=batchDir(id);
   await mkdir(dir,{recursive:true,mode:0o700});
   const created=await writeOnce(path.join(dir,"input.json"),input);

@@ -10,16 +10,6 @@ import {openList,rowKey} from "./photo-receipt.js";
 import {photoIdentity} from "./photo-entry.js";
 import {withLease} from "./lease.js";
 
-export async function historical(record) {
-  if(record.platform&&record.account)return record;
-  if(!/^[0-9a-f-]{36}$/.test(record.session||""))return record;
-  const ready=await read(path.join(home,"sessions",record.session,"ready"));
-  if(!ready || ready.approval!==record.approval || ready.items?.length!==1)return record;
-  const [platform,media]=ready.items[0].split("-");
-  const account=ready.identities?.[platform];
-  if(typeof account!=="string")return record;
-  return {...record,platform,media,account};
-}
 function argsMap(args){
   const opts={};
   for(let i=0;i<args.length;i++){
@@ -77,15 +67,15 @@ async function checkPage(ctx,page,k,rows,opts){
       }catch(e){row.verified=false;row.reason=e.message.split("Call log")[0];}
       results[i]=row;
     }
-    if(!opts.batch)for(const s of (await cards.allInnerTexts()).map(t=>t.trim().slice(0,350)).filter(Boolean))
-      if(matchesDate(s))visible.push(v.tag+s);
+    if(!opts.batch)for(const s of (await cards.allInnerTexts()).map(t=>t.trim()).filter(Boolean))
+      if(matchesDate(s)){const tail=s.split("\n").find(l=>receiptDate.test(l));visible.push(v.tag+(s.length>350&&tail&&!s.slice(0,350).includes(tail)?s.slice(0,300)+" … "+tail.trim():s.slice(0,350)));}
   }
   const output={platform:k,account:saved.display,results:results.filter(Boolean)};
   return opts.batch?output:{...output,scope:k==="mp"?"当前可见的发表记录与草稿箱":"当前可见的作品或草稿列表",visible};
 }
 export async function query(args) {
   const opts=argsMap(args);
-  let rows=await Promise.all((await ledger()).map(historical)), plan,state;
+  let rows=await ledger(), plan,state;
   if(opts.batch){
     if(!/^[0-9a-f]{24}$/.test(opts.batch))throw Error("批次号无效");
     const dir=path.join(home,"batches",opts.batch);

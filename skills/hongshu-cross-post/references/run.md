@@ -26,4 +26,4 @@
 
 ## 只预览
 
-预览使用旧单篇格式，由 start 启动，prepare 核对后 close。立即视频 mode=single-now，图文 mode=photo；定时格式 mode=scheduled 并使用 items。立即路径目标键是平台名，预约路径用平台-体裁。只预览时不要调用 submit。需测试清理时沿用对应测试会话和原始回执的散列。
+沿用同一批次清单格式，执行 `sh scripts/run.sh run --preview 任务.json` 完成上传、文案与预约核对后自动关闭浏览器，不点击提交也不写提交账本。

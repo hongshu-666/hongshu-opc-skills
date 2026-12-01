@@ -41,3 +41,13 @@ export async function readText(node) {
     return blocks.length && blocks.every(n=>n.tagName==="P") ? blocks.map(n=>n.textContent).join("\n") : copy.textContent;
   });
 }
+export async function readySubmitButton(page, k, expectedOrigin, btn, xhsText = "发布") {
+  if (new URL(page.url()).origin !== new URL(expectedOrigin).origin) throw Error("编辑页站点已变化");
+  if (await btn.count() !== 1 || !await btn.isEnabled()) throw Error("提交入口尚未就绪");
+  if (k !== "xhs") return undefined;
+  if (await btn.getAttribute("submit-text") !== xhsText || await btn.getAttribute("submit-disabled") !== "false")
+    throw Error("小红书发布栏尚未就绪：" + xhsText);
+  const box = await btn.boundingBox();
+  if (!box || box.width < 415 || box.height < 47) throw Error("发布栏布局变化");
+  return { position: { x: 411, y: 45 } };
+}

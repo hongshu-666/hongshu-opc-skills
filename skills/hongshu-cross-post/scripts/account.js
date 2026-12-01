@@ -4,7 +4,7 @@ import {save,read} from "./control.js";
 import {platforms} from "./platforms.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { find, owned } from "./page.js";
-import { backgroundTab, requestHuman, launch, home } from "./runtime.js";
+import { backgroundTab, requestHuman, home } from "./runtime.js";
 
 const challenges = [
   [/(?:请|需要|进行|完成|开始|通过).{0,6}(?:人脸识别|人脸验证|刷脸验证|扫脸验证)/, "请按官网指引完成本人面部验证"],
@@ -75,12 +75,6 @@ export function accountVerifier(context) {
     throw error;
   }
   const verifier = {
-    async inspect(cfg) {
-      const tab = pending.get(cfg);
-      if (!tab || tab.isClosed()) throw Error("没有需要核对的账号页");
-      if (awaitingUser.has(tab)) throw Error("官网验证页已置前，请由本人完成后重试原操作");
-      return tab;
-    },
     async verify(cfg, account) {
       const url = new URL(account.url || cfg.home);
       if (url.protocol !== "https:" || !cfg.hosts.includes(url.hostname)) throw Error("验号页必须位于官方站点");
@@ -148,26 +142,4 @@ export function accountVerifier(context) {
   };
   verifiers.set(context,verifier);
   return verifier;
-}
-
-// Check login before creating any uploads. A headless process can only show
-// a real QR challenge by handing the same profile to a visible Chrome once.
-export async function openForAccounts(targets, check) {
-  let context = await launch();
-  const results = {};
-  const sweep = async () => {
-    for (const target of targets) {
-      try {results[target.platform] = await check(context,target);}
-      catch (e) {if(!e.handoff)throw e;results[target.platform]=e.handoff;}
-    }
-  };
-  try {
-    await sweep();
-    if (Object.values(results).some(v=>v?.requiresVisibleLogin)) {
-      await context.close();
-      context = await launch({visible:true});
-      await sweep();
-    }
-    return {context,results};
-  } catch(e) {await context.close();throw e;}
 }

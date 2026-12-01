@@ -322,6 +322,7 @@ async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background 
 function pageGate() {
     const href = location.href;
     const text = (document.body?.innerText || '').trim();
+    const douyin = /(?:^|\.)douyin\.com$/i.test(location.hostname);
     const visibleBlocking = selector => [...document.querySelectorAll(selector)].some(el => {
         const rect = el.getBoundingClientRect();
         return el.getClientRects().length > 0 && rect.width >= 120 && rect.height >= 80;
@@ -337,8 +338,21 @@ function pageGate() {
         return {gate: 'needs_verification', href};
     }
     if (/(?:^|\/)(?:login|signin|passport)(?:\/|$)/i.test(location.pathname)
-        || visibleBlocking('.login-modal, .login-container, [class*="login-mask"], #login-pannel, [data-e2e="login-modal"]')) {
+        || visibleBlocking('.login-modal, .login-container, [class*="login-mask"], #login-pannel, [data-e2e="login-modal"]')
+        || (douyin && [...document.querySelectorAll('[role="dialog"], [class*="login"], [id*="login"], [class*="modal"]')].some(el => {
+            const rect = el.getBoundingClientRect();
+            return el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible'
+                && rect.width >= 180 && rect.height >= 160
+                && /扫码登录|验证码登录|手机号登录|登录后即可|请先登录|微信扫码/.test(el.innerText || '');
+        }))) {
         return {gate: 'needs_login', href};
+    }
+    const works = douyin && document.querySelector('[data-e2e="user-post-list"], [data-e2e="user-post-list-container"]');
+    const serviceError = '服务异常，重新刷新拉取数据';
+    if (works && !works.querySelector('a[href*="/video/"], a[href*="/note/"]')
+        && [works, ...works.querySelectorAll('div, p, span')].some(el =>
+            el.getClientRects().length && (el.innerText || '').replace(/\s+/g, '') === serviceError)) {
+        return {gate: 'service_error', href, detail: serviceError};
     }
     return {gate: 'none', href};
 }
@@ -406,61 +420,88 @@ function playerEvidence(platform, targetHost, expectedId) {
     const pageNote = xhs && window.__INITIAL_STATE__?.note?.noteDetailMap?.[expectedId]?.note;
     const note = pageNote?.noteId === expectedId ? pageNote : null;
     const imageNote = note?.type === 'normal' && noteScope?.getClientRects().length > 0;
-    const players = [...(noteScope || document).querySelectorAll('video')].filter(video => Number.isFinite(video.duration)
-        && video.duration > 0 && video.getBoundingClientRect().height >= 80);
-    if (!imageNote && players.length !== 1) return {reason: players.length ? 'ambiguous_stream' : 'player_pending'};
-    const player = players[0];
-    let videos = [], bound = [], direct = [], noteStreams = 0;
-    if (!imageNote) {
-        try { player.muted = true; player.volume = 0; } catch {}
-        const duration = player.duration;
-        videos = [{src: player.currentSrc, duration, active: !player.paused,
-            sources: [...player.querySelectorAll('source[src]')].map(source => source.src)}];
-        const host = xhs ? /(?:^|\.)(?:xhscdn\.com|xiaohongshu\.com)$/ : /(?:^|\.)(?:douyinvod\.com|douyin\.com)$/;
-        const mediaUrl = (value, upgrade = false) => {
-            if (typeof value !== 'string') return null;
-            try {
-                const u = new URL(upgrade ? value.replace(/^http:/, 'https:') : value);
-                return u.protocol === 'https:' && host.test(u.hostname) && !u.username && !u.password ? u : null;
-            }
-            catch { return null; }
-        };
-        const variants = Object.values(note?.video?.media?.stream || {}).filter(Array.isArray).flat()
-            .map(v => ({...v, url: mediaUrl(v?.masterUrl, true)?.href}))
-            .filter(v => v.url && (!v.format || v.format === 'mp4') && Number(v.audioBitrate) > 0);
-        const estimate = v => Number(v.size) || Number(v.avgBitrate) * duration / 8 || Infinity;
+    const host = xhs ? /(?:^|\.)(?:xhscdn\.com|xiaohongshu\.com)$/ : /(?:^|\.)(?:douyinvod\.com|douyin\.com)$/;
+    const mediaUrl = (value, upgrade = false) => {
+        if (typeof value !== 'string') return null;
+        try {
+            const u = new URL(upgrade ? value.replace(/^http:/, 'https:') : value);
+            return u.protocol === 'https:' && host.test(u.hostname) && !u.username && !u.password ? u : null;
+        }
+        catch { return null; }
+    };
+    const detail = !xhs && document.querySelector('[data-e2e="video-detail"]');
+    const main = !xhs && (document.querySelector('.video-detail-container.video_' + expectedId)
+        || detail?.querySelector('[data-e2e="player-container"], .video-detail-container'));
+    const otherWork = u => u.searchParams.getAll('__vid').some(id => id !== expectedId);
+    const fullUrl = u => u && !otherWork(u) && !u.searchParams.has('bytestr') && !u.searchParams.has('range');
+    const dyDirect = u => fullUrl(u) && /\/aweme\/v1\/play\/|\/video\/tos\//.test(u.pathname);
+    const playable = v => Number.isFinite(v.duration) && v.duration > 0 && v.getBoundingClientRect().height >= 80;
+    const noteDur = [note?.video?.capa?.duration, note?.video?.media?.video?.duration]
+        .map(Number).find(d => Number.isFinite(d) && d > 0) || null;
+    const variants = Object.values(note?.video?.media?.stream || {}).filter(Array.isArray).flat()
+        .map(v => ({...v, url: mediaUrl(v?.masterUrl, true)?.href}))
+        .filter(v => v.url && (!v.format || v.format === 'mp4') && Number(v.audioBitrate) > 0);
+    let videos = [], bound = [], perfAudio = [], duration = noteDur;
+    if (variants.length) {
+        const estimate = v => Number(v.size) || Number(v.avgBitrate) * (noteDur || 1) / 8 || Infinity;
         const readable = v => Number(Math.min(v.width, v.height) >= 720);
         variants.sort((a, b) => readable(b) - readable(a) || estimate(a) - estimate(b));
-        noteStreams = variants.length;
-        direct = [player.currentSrc, ...videos[0].sources].filter(u => xhs ? mediaUrl(u) : u.startsWith('https:'));
-        bound = [...new Set([...variants.map(v => v.url), ...direct])];
-        if (!bound.length) {
-            const paths = new Map();
-            for (const {name} of performance.getEntriesByType('resource')) {
-                const u = mediaUrl(name);
-                if (u && (xhs ? /\/stream\/|\.mp4(?:$|\?)/.test(u.href) : /media-audio|\/aweme\/v1\/play\//.test(u.href))) {
-                    if (!paths.has(u.pathname)) paths.set(u.pathname, u.href);
-                }
+        bound = [...new Set(variants.map(v => v.url))];
+    } else if (!imageNote) {
+        const sources = v => [v.currentSrc, ...[...v.querySelectorAll('source[src]')].map(s => s.src)].map(u => mediaUrl(u)).filter(Boolean);
+        const players = [...((xhs ? noteScope : main)?.querySelectorAll('video') || [])].filter(v => {
+            if (xhs) return playable(v);
+            if (v.closest('[data-e2e^="ad-"], [data-e2e^="video-ad"], [data-e2e="advertisement"], [data-ad-id], .xgplayer-ad, [class*="ad-container"], [class*="ad-player"]')) return false;
+            const urls = sources(v);
+            return !urls.some(otherWork) && (playable(v) || urls.some(dyDirect));
+        });
+        if (players.length !== 1) return {reason: players.length ? 'ambiguous_stream' : 'player_pending'};
+        const player = players[0];
+        const direct = [...new Set(sources(player).filter(u => xhs || dyDirect(u)).map(u => u.href))];
+        duration = Number.isFinite(player.duration) && player.duration > 0 ? player.duration : noteDur;
+        videos = [{src: direct[0] || (player.currentSrc.startsWith('blob:') ? player.currentSrc : ''),
+            duration, active: !player.paused, sources: direct}];
+        bound = direct;
+        if (!direct.length || !xhs) {
+            const resources = [...new Set(performance.getEntriesByType('resource').map(r => r.name))]
+                .map(u => mediaUrl(u)).filter(fullUrl);
+            if (xhs) {
+                const paths = new Map(resources.filter(u => /\/stream\/|\.mp4(?:$|\?)/.test(u.href)).map(u => [u.pathname, u.href]));
+                if (paths.size !== 1) return {reason: paths.size ? 'ambiguous_stream' : 'player_pending'};
+                bound = [...paths.values()];
+            } else {
+                const audio = resources.filter(u => /media-audio/.test(u.pathname));
+                const directIds = new Set(direct.map(u => new URL(u).searchParams.get('video_id')).filter(Boolean));
+                const linked = u => u.searchParams.get('__vid') === expectedId
+                    || direct.includes(u.href) || directIds.has(u.searchParams.get('video_id'));
+                const attributed = resources.filter(u => (/media-audio|\/aweme\/v1\/play\//).test(u.pathname) && linked(u));
+                perfAudio = (attributed.length ? attributed : duration && audio.length === 1
+                    && !audio[0].searchParams.has('video_id') ? audio : []).map(u => u.href);
+                if (!direct.length && !perfAudio.length) return {reason: audio.length > 1 ? 'ambiguous_stream' : 'player_pending'};
             }
-            if (paths.size !== 1) return {reason: paths.size ? 'ambiguous_stream' : 'player_pending'};
-            bound = [...paths.values()];
         }
     }
-    const textOf = sel => (document.querySelector(sel)?.textContent || '').trim();
-    const metric = v => { const m = /(?:^|\s)(\d+(?:\.\d+)?\s*[万亿wWkK]?)(?:\s|$)/.exec(String(v || '')); return m ? m[1].replace(/\s+/g, '') : ''; };
+    const textOf = (sel, scope = document) => (scope?.querySelector(sel)?.textContent || '').trim();
+    const metric = v => {
+        const value = String(v ?? '').replace(/(?<=\d),(?=\d{3}(?:\D|$))/g, '');
+        const match = /(?:^|\s)(\d+(?:\.\d+)?\s*[万亿wWkK]?)(?:\s|$)/.exec(value);
+        return match ? match[1].replace(/\s+/g, '') : '';
+    };
     const bodyText = document.body?.innerText || '';
     const meta = {};
     if (platform === 'douyin') {
         const rawTitle = textOf('[data-e2e="detail-video-info"] h1, [data-e2e="video-desc"], h1') || document.title.replace(/\s*[-_|｜]\s*抖音\s*$/, '').trim();
         if (rawTitle) meta.title = rawTitle;
-        const authorEl = document.querySelector('[data-e2e="detail-video-author-name"], [data-e2e="user-info"] a[href*="/user/"], [data-e2e="user-info"] [data-e2e="user-nickname"]')
-            || [...document.querySelectorAll('a[href*="/user/"]')].find(a => /粉丝|获赞/.test(a.parentElement?.parentElement?.innerText || '') && a.textContent.trim());
+        const authorText = textOf('[data-e2e="detail-video-author-name"]', detail)
+            || textOf('[data-e2e="detail-video-info"] [data-e2e="user-nickname"]', detail)
+            || [...(detail?.querySelectorAll('[data-e2e="related-video"] > [data-e2e="user-info"] a[href*="/user/"]') || [])]
+                .map(el => el.textContent.trim()).find(Boolean) || '';
         const metaDesc = document.querySelector('meta[name="description"]')?.getAttribute('content') || '';
         const beforePub = /([\s\S]+?)于\d{8}发布在抖音/.exec(metaDesc)?.[1] || '';
         const metaSegs = beforePub.split(/\s+-\s+/).map(s => s.trim()).filter(Boolean);
         const metaTail = metaSegs.length >= 2 ? metaSegs[metaSegs.length - 1] : '';
         const metaAuthor = (metaTail && metaTail.length <= 40 && !/[，。！？!?：:；;、]/.test(metaTail)) ? metaTail : '';
-        const author = ((authorEl?.textContent || '').replace(/^@/, '').trim().split(/\r?\n/)[0].trim()) || metaAuthor;
+        const author = (authorText.replace(/^@/, '').trim().split(/\r?\n/)[0].trim()) || metaAuthor;
         if (author) meta.author = author;
         const pubRaw = textOf('[data-e2e="detail-video-publish-time"], [data-e2e="video-publish-time"]')
             || (/发布时间[：:]\s*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}(?:日)?(?:\s+\d{1,2}:\d{2})?)/.exec(bodyText)?.[1] || '');
@@ -493,7 +534,7 @@ function playerEvidence(platform, targetHost, expectedId) {
             if (dm) meta.published = dm[1];
             meta.date_kind = isEdited ? 'edited' : (dm ? 'published' : 'unknown');
         }
-        const likes = metric(firstText('.engage-bar .like-wrapper .count', '.interact-container .like-wrapper .count', '.engage-bar-container .like-wrapper .count'));
+        const likes = metric(firstText('.engage-bar .like-wrapper .count', '.interact-container .like-wrapper .count', '.engage-bar-container .like-wrapper .count')) || metric(note?.interactInfo?.likedCount);
         if (likes) meta.like_count = likes;
     }
     if (imageNote) {
@@ -502,8 +543,8 @@ function playerEvidence(platform, targetHost, expectedId) {
         const indices = new Set([...slides].map((el, i) => el.getAttribute('data-swiper-slide-index') ?? i));
         return {url: location.href, ...meta, content_type: '图文', expected_image_count: note.imageList?.length || indices.size};
     }
-    return {url: location.href, ...meta, videos, duration: player.duration,
-        ...(xhs ? {content_type: '视频', stream_urls: bound, note_stream_count: noteStreams} : {audioUrls: direct.length ? [] : bound})};
+    return {url: location.href, ...meta, videos, duration,
+        ...(xhs ? {content_type: '视频', stream_urls: bound, note_stream_count: variants.length} : {audioUrls: perfAudio})};
 }
 
 function save(path, result) {
@@ -525,6 +566,14 @@ async function gateReply(tab, gate, extra = {}) {
         message: isLogin ? '请在刚打开的页面完成登录，确认后再带原标签页继续' : '需要你完成平台验证，完成后再带原标签页继续',
         ...extra,
     };
+}
+
+function pageInterruption(tab, gate, rejectRestriction = true) {
+    if (rejectRestriction && gate.gate === 'site_restricted') {
+        throw new Error('页面被平台限制访问：' + (gate.detail || '安全限制'));
+    }
+    if (gate.gate === 'needs_login' || gate.gate === 'needs_verification') return gateReply(tab, gate);
+    return null;
 }
 
 async function verifyBrowser(tab, endpointInfo, output, customUrl) {
@@ -587,13 +636,16 @@ async function collect(tab, address, platform, mode, output, limit) {
                 scriptError = error.message;
             }
             const sameWork = result?.url && workId(new URL(result.url), platform) === workId(address, platform);
-            const ready = sameWork && (platform !== 'xiaohongshu' || result.content_type !== '视频' || result.note_stream_count || attempt >= 5);
-            if (attempt >= 5 || (ready && platform === 'xiaohongshu')) {
-                const gated = await tab.evaluate(pageGate);
-                if (gated.gate === 'site_restricted') throw new Error('页面被平台限制访问：' + (gated.detail || '安全限制'));
-                if (gated.gate === 'needs_login' || gated.gate === 'needs_verification') return gateReply(tab, gated);
+            const mediaReady = sameWork && (platform === 'xiaohongshu'
+                ? (result.content_type !== '视频' || result.note_stream_count || attempt >= 5)
+                : (result.audioUrls?.length || attempt >= 4));
+            const metadataReady = result?.title && result.author && (result.published || result.published_display)
+                && result.like_count != null;
+            if (mediaReady || attempt >= 5) {
+                const blocked = pageInterruption(tab, await tab.evaluate(pageGate));
+                if (blocked) return blocked;
             }
-            if (ready) {
+            if (mediaReady && (metadataReady || result.content_type === '图文' || attempt >= 9)) {
                 save(output, result);
                 return {status: 'ready', browser_connected: true, page_accessible: true, platform_logged_in: null, path: output};
             }
@@ -601,6 +653,8 @@ async function collect(tab, address, platform, mode, output, limit) {
             await wait(500);
         }
         const gated = await tab.evaluate(pageGate);
+        const blocked = pageInterruption(tab, gated);
+        if (blocked) return blocked;
         if (gated.gate === 'blank_page') throw new Error('页面为空白页，未能加载目标作品');
         const failures = {
             page_script_error: scriptError,
@@ -621,9 +675,15 @@ async function collect(tab, address, platform, mode, output, limit) {
         batch = {source: {url: address.href, column: '账号作品', observed_at: new Date().toISOString(), evidence: '主页作品卡片'}, records: []};
     }
     const captured = new Map(batch.records.map(item => [item.id, item]));
+    const checkpoint = complete => {
+        batch.records = [...captured.values()].slice(0, limit || undefined);
+        batch.coverage = {...batch.coverage, complete, observed: batch.records.length};
+        save(output, batch);
+    };
     let stableEnd = 0;
     let stale = 0;
     let reached = false;
+    let retriedServiceError = false;
     for (let step = 0; step < 350; step++) {
         const page = await tab.evaluate(accountStep, platform, {host: address.hostname, path: expectedPath}, true);
         let changed = false;
@@ -640,21 +700,20 @@ async function collect(tab, address, platform, mode, output, limit) {
         reached = Boolean(limit && captured.size >= limit) || stableEnd >= 3 && (
             batch.coverage?.displayed ? captured.size >= batch.coverage.displayed : page.endText
         );
-        if (changed || reached) {
-            batch.records = [...captured.values()].slice(0, limit || undefined);
-            batch.coverage = {...batch.coverage, complete: reached, observed: batch.records.length};
-            save(output, batch);
-        }
+        if (changed || reached) checkpoint(reached);
         if (reached) break;
         if (stale >= 4) {
             const gated = await tab.evaluate(pageGate);
             if (gated.gate === 'site_restricted' && !captured.size) throw new Error('页面被平台限制访问：' + (gated.detail || '安全限制'));
+            if (gated.gate === 'service_error' && !captured.size && !retriedServiceError) {
+                retriedServiceError = true;
+                stale = 0;
+                await tab.call('Page.reload', {ignoreCache: true}).catch(() => {});
+                await wait(1500);
+                continue;
+            }
             if (gated.gate === 'needs_login' || gated.gate === 'needs_verification') {
-                if (captured.size) {
-                    batch.records = [...captured.values()].slice(0, limit || undefined);
-                    batch.coverage = {...batch.coverage, complete: false, observed: batch.records.length};
-                    save(output, batch);
-                }
+                if (captured.size) checkpoint(false);
                 return await gateReply(tab, gated, captured.size ? {partial_count: batch.records.length, path: output} : {});
             }
         }
@@ -663,7 +722,9 @@ async function collect(tab, address, platform, mode, output, limit) {
     }
     if (!captured.size) {
         const finalGate = await tab.evaluate(pageGate);
+        if (finalGate.gate === 'needs_login' || finalGate.gate === 'needs_verification') return await gateReply(tab, finalGate);
         if (finalGate.gate === 'site_restricted') throw new Error('页面被平台限制访问：' + (finalGate.detail || '安全限制'));
+        if (finalGate.gate === 'service_error') throw new Error('页面提示' + finalGate.detail + '，请稍后重试或在专用浏览器刷新确认');
         if (finalGate.gate === 'blank_page') throw new Error('页面为空白页，未能加载目标主页');
         throw new Error('账号作品栏未加载或无法确认主页身份');
     }
@@ -682,7 +743,7 @@ function zhihuPage(input) {
     }
     const ans = /^\/question\/(\d+)\/answer\/(\d+)\/?$/.exec(url.pathname);
     if (/(?:^|\.)zhihu\.com$/.test(url.hostname) && ans) {
-        return {url, kind: 'answer', questionId: ans[1], itemId: ans[2]};
+        return {url, kind: 'answer', itemId: ans[2]};
     }
     const col = /^\/p\/(\d+)\/?$/.exec(url.pathname);
     if (url.hostname === 'zhuanlan.zhihu.com' && col) {
@@ -717,35 +778,30 @@ function zhihuArticleEvidence(kind, expectedId) {
         }
         const blockTags = new Set(['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'ul', 'ol', 'pre', 'figure', 'section', 'article', 'hr', 'table']);
         const blocks = [];
-        let inlineBuf = '';
-        const flushInline = () => {
-            const cleaned = inlineBuf.replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').trim();
-            if (cleaned) blocks.push(cleaned);
-            inlineBuf = '';
+        const textOf = node => node.innerText || node.textContent || '';
+        const add = value => {
+            const paragraph = value.replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').trim();
+            if (paragraph) blocks.push(paragraph);
         };
+        let inline = '';
         for (const node of clone.childNodes) {
-            if (node.nodeType === 3) {
-                inlineBuf += node.nodeValue || '';
-                continue;
-            }
+            if (node.nodeType === 3) inline += node.nodeValue || '';
             if (node.nodeType !== 1) continue;
             const tag = node.tagName.toLowerCase();
             if (!blockTags.has(tag)) {
-                inlineBuf += tag === 'br' ? '\n' : (node.innerText || node.textContent || '');
+                inline += tag === 'br' ? '\n' : textOf(node);
                 continue;
             }
-            flushInline();
+            add(inline);
+            inline = '';
             if (tag === 'ul' || tag === 'ol') {
                 const items = [...node.querySelectorAll(':scope > li')].map((li, idx) =>
-                    (tag === 'ol' ? `${idx + 1}. ` : '- ') + (li.innerText || li.textContent || '').replace(/\s+/g, ' ').trim()
-                ).filter(s => s.length > 2);
+                    (tag === 'ol' ? `${idx + 1}. ` : '- ') + textOf(li).replace(/\s+/g, ' ').trim()
+                ).filter(item => item.length > 2);
                 if (items.length) blocks.push(items.join('\n'));
-            } else {
-                const txt = (node.innerText || node.textContent || '').replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').trim();
-                if (txt) blocks.push(txt);
-            }
+            } else add(textOf(node));
         }
-        flushInline();
+        add(inline);
         return (blocks.length ? blocks.join('\n\n') : (clone.innerText || clone.textContent || '').trim()).replace(/\n{3,}/g, '\n\n').trim();
     };
     const parseDate = (isoMeta, timeText) => {
@@ -762,63 +818,37 @@ function zhihuArticleEvidence(kind, expectedId) {
         const m = /(\d+(?:\.\d+)?\s*[万亿wWkK]?)/.exec((btnText || '').replace(/,/g, ''));
         return m ? m[1].replace(/\s+/g, '') : '';
     };
-    if (kind === 'zhuanlan') {
-        if (!location.pathname.replace(/\/$/, '').endsWith('/p/' + expectedId)) return null;
-        const root = document.querySelector('.Post-Main, article');
-        if (!root) return null;
-        const rich = root.querySelector('.Post-RichTextContainer .RichText, .Post-RichText, .RichText');
-        const body = extractBody(rich);
-        if (!body) return null;
-        const cleanInline = s => String(s || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
-        const title = cleanInline((root.querySelector('h1.Post-Title, h1')?.textContent || '')
-            || document.title.replace(/\s*[-_|｜]\s*知乎\s*$/, ''));
-        const author = cleanInline(root.querySelector('.AuthorInfo-name, .Post-Author .UserLink-link, meta[itemprop="name"]')?.textContent
-            || root.querySelector('meta[itemprop="name"]')?.getAttribute('content') || '');
-        const timeText = (root.querySelector('.ContentItem-time, .Post-NormalSub')?.textContent || '').trim();
-        const dateInfo = parseDate(root.querySelector('meta[itemprop="dateCreated"]')?.getAttribute('content'), timeText);
-        const likeCount = parseVotes(
-            root.querySelector('meta[itemprop="upvoteCount"]')?.getAttribute('content'),
-            root.querySelector('.VoteButton--up, button[aria-label*="赞同"]')?.textContent || '',
-        );
-        return {
-            url: location.href, platform: '知乎', content_type: '图文', item_id: expectedId,
-            title, author, ...dateInfo, like_count: likeCount, body,
-        };
-    }
-    const candidates = [...document.querySelectorAll('.AnswerItem, .ContentItem')];
-    const container = candidates.find(el => {
-        if (el.getAttribute('name') === expectedId) return true;
-        const metaUrl = el.querySelector('meta[itemprop="url"]')?.getAttribute('content') || '';
-        if (metaUrl.replace(/\/$/, '').endsWith('/answer/' + expectedId)) return true;
-        try {
-            const zop = JSON.parse(el.getAttribute('data-zop') || '{}');
-            if (String(zop.itemId || '') === expectedId) return true;
-        } catch {}
-        return false;
-    });
-    if (!container) return null;
-    const expandBtn = [...container.querySelectorAll('button')].find(b => /阅读全文|展开阅读全文/.test((b.textContent || '').trim()));
+    const article = kind === 'zhuanlan';
+    if (article && !location.pathname.replace(/\/$/, '').endsWith('/p/' + expectedId)) return null;
+    const root = article ? document.querySelector('.Post-Main, article')
+        : [...document.querySelectorAll('.AnswerItem, .ContentItem')].find(el => {
+            if (el.getAttribute('name') === expectedId) return true;
+            const metaUrl = el.querySelector('meta[itemprop="url"]')?.getAttribute('content') || '';
+            if (metaUrl.replace(/\/$/, '').endsWith('/answer/' + expectedId)) return true;
+            try { return String(JSON.parse(el.getAttribute('data-zop') || '{}').itemId || '') === expectedId; }
+            catch { return false; }
+        });
+    if (!root) return null;
+    const expandBtn = !article && [...root.querySelectorAll('button')].find(b => /阅读全文|展开阅读全文/.test((b.textContent || '').trim()));
     if (expandBtn) {
         expandBtn.click();
         return {expanding: true};
     }
-    const rich = container.querySelector('.RichContent-inner .RichText, .RichText');
-    const body = extractBody(rich);
+    const body = extractBody(root.querySelector(article ? '.Post-RichTextContainer .RichText, .Post-RichText, .RichText' : '.RichContent-inner .RichText, .RichText'));
     if (!body) return null;
     const cleanInline = s => String(s || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
-    const title = cleanInline((document.querySelector('h1.QuestionHeader-title, .QuestionHeader-title')?.textContent || '')
-        || document.title.replace(/\s*-\s*知乎\s*$/, ''));
-    const authorEl = container.querySelector('.AuthorInfo-name .UserLink-link, .AuthorInfo-name');
-    const author = cleanInline(authorEl?.textContent || container.querySelector('.AuthorInfo meta[itemprop="name"]')?.getAttribute('content') || '');
-    const timeText = (container.querySelector('.ContentItem-time')?.textContent || '').trim();
-    const dateInfo = parseDate(container.querySelector('meta[itemprop="dateCreated"]')?.getAttribute('content'), timeText);
-    const likeCount = parseVotes(
-        container.querySelector('meta[itemprop="upvoteCount"]')?.getAttribute('content'),
-        container.querySelector('.VoteButton--up, button[aria-label*="赞同"]')?.textContent || '',
-    );
+    const heading = article ? root.querySelector('h1.Post-Title, h1') : document.querySelector('h1.QuestionHeader-title, .QuestionHeader-title');
+    const title = cleanInline(heading?.textContent || document.title.replace(article ? /\s*[-_|｜]\s*知乎\s*$/ : /\s*-\s*知乎\s*$/, ''));
+    const authorEl = root.querySelector(article ? '.AuthorInfo-name, .Post-Author .UserLink-link, meta[itemprop="name"]' : '.AuthorInfo-name .UserLink-link, .AuthorInfo-name');
+    const author = cleanInline(authorEl?.textContent || root.querySelector(article ? 'meta[itemprop="name"]' : '.AuthorInfo meta[itemprop="name"]')?.getAttribute('content') || '');
+    const timeText = (root.querySelector(article ? '.ContentItem-time, .Post-NormalSub' : '.ContentItem-time')?.textContent || '').trim();
     return {
-        url: location.href.split(/[?#]/)[0], platform: '知乎', content_type: '图文', item_id: expectedId,
-        title, author, ...dateInfo, like_count: likeCount, body,
+        url: article ? location.href : location.href.split(/[?#]/)[0],
+        platform: '知乎', content_type: '图文', item_id: expectedId, title, author,
+        ...parseDate(root.querySelector('meta[itemprop="dateCreated"]')?.getAttribute('content'), timeText),
+        like_count: parseVotes(root.querySelector('meta[itemprop="upvoteCount"]')?.getAttribute('content'),
+            root.querySelector('.VoteButton--up, button[aria-label*="赞同"]')?.textContent || ''),
+        body,
     };
 }
 
@@ -850,18 +880,14 @@ async function collectZhihuArticle(tab, target, output) {
             };
         }
         if (attempt >= 5) {
-            const gated = await tab.evaluate(pageGate);
-            if (gated.gate === 'site_restricted') throw new Error('页面被平台限制访问：' + (gated.detail || '安全限制'));
-            if (gated.gate === 'needs_login' || gated.gate === 'needs_verification') {
-                return await gateReply(tab, gated);
-            }
+            const blocked = pageInterruption(tab, await tab.evaluate(pageGate));
+            if (blocked) return blocked;
         }
         await wait(500);
     }
     const finalGate = await tab.evaluate(pageGate);
-    if (finalGate.gate === 'needs_login' || finalGate.gate === 'needs_verification') {
-        return await gateReply(tab, finalGate);
-    }
+    const blocked = pageInterruption(tab, finalGate, false);
+    if (blocked) return blocked;
     if (finalGate.gate === 'blank_page') throw new Error('页面为空白页，未能加载目标知乎页面');
     throw new Error('未能锁定目标知乎回答/专栏正文（未匹配指定 ID）');
 }
@@ -909,7 +935,6 @@ async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
                 const finish = (img, ok) => {
                     if (img.dataset.settled) return;
                     img.dataset.settled = '1';
-                    img.dataset.ok = ok ? '1' : '0';
                     if (!ok) img.parentElement.classList.add('failed');
                     if (--left <= 0) window[key] = true;
                 };
@@ -1030,13 +1055,15 @@ async function visitTab(info, tabId, url, background, strictBackground, settle, 
     const tab = await chromeTab(info.origin, tabId, info.wsUrl, background, strictBackground);
     let outcome;
     try {
-        const key = u => u.origin + u.pathname.replace(/\/$/, '');
-        const samePage = tab.reused && await tab.evaluate(() => location.href)
-            .then(href => key(new URL(href)) === key(url)).catch(() => false);
-        if (!samePage) {
-            const result = await tab.call('Page.navigate', {url: url.href});
-            if (result.errorText) throw new Error('指定网页未能在桌面打开：' + result.errorText);
-            await wait(settle);
+        if (url) {
+            const key = u => u.origin + u.pathname.replace(/\/$/, '');
+            const samePage = tab.reused && await tab.evaluate(() => location.href)
+                .then(href => key(new URL(href)) === key(url)).catch(() => false);
+            if (!samePage) {
+                const result = await tab.call('Page.navigate', {url: url.href});
+                if (result.errorText) throw new Error('指定网页未能在桌面打开：' + result.errorText);
+                await wait(settle);
+            }
         }
         outcome = await visit(tab);
         console.log(JSON.stringify(outcome));
@@ -1069,44 +1096,36 @@ async function main() {
     if (mode === 'verify') {
         if (!arg1) throw new Error('用法：browser_collect.js verify <校验凭证.json> [HTTPS校验页]');
         const info = await chromeEndpoint();
-        const tab = await chromeTab(info.origin, '', info.wsUrl, true, strictBackground);
-        try {
-            console.log(JSON.stringify(await verifyBrowser(tab, info, resolve(arg1), arg2 || '')));
-        } finally { await tab.close(); }
-        return;
+        return visitTab(info, '', null, true, strictBackground, 0, tab => verifyBrowser(tab, info, resolve(arg1), arg2 || ''));
     }
-    if (mode === 'covers') {
+    const covers = mode === 'covers';
+    if (covers) {
         if (!arg1 || !arg2 || !ids.length) {
             throw new Error('用法：browser_collect.js covers <批次JSON> <输出目录> --ids <id1,id2,...> [--batch-size 16]');
         }
-        const info = await chromeEndpoint();
-        const releaseLock = strictBackground ? () => {} : await acquireActiveTabLock('covers');
-        try {
-            const tab = await chromeTab(info.origin, tabId, info.wsUrl, strictBackground, strictBackground);
-            try {
-                console.log(JSON.stringify(await renderCoverSheets(tab, arg1, arg2, ids, batchSize)));
-            } finally { await tab.close(); }
-        } finally { releaseLock(); }
-        return;
-    }
-    const article = mode === 'article';
-    if (!['list', 'media', 'article'].includes(mode) || !arg1 || !arg2 || (arg3 && (mode !== 'list' || !/^[1-9]\d*$/.test(arg3)))) {
-        throw new Error('用法：browser_collect.js probe | verify <凭证.json> [URL] | list|media|article <网页链接> <输出 JSON> [条数] [--tab <tabId>] | covers <批次JSON> <输出目录> --ids <id1,id2>');
-    }
-    const notReady = requireMachineReady();
-    if (notReady) {
-        console.log(JSON.stringify(notReady));
-        process.exitCode = 2;
-        return;
+    } else {
+        if (!['list', 'media', 'article'].includes(mode) || !arg1 || !arg2 || (arg3 && (mode !== 'list' || !/^[1-9]\d*$/.test(arg3)))) {
+            throw new Error('用法：browser_collect.js probe | verify <凭证.json> [URL] | list|media|article <网页链接> <输出 JSON> [条数] [--tab <tabId>] | covers <批次JSON> <输出目录> --ids <id1,id2>');
+        }
+        const notReady = requireMachineReady();
+        if (notReady) {
+            console.log(JSON.stringify(notReady));
+            process.exitCode = 2;
+            return;
+        }
     }
     const info = await chromeEndpoint();
-    const target = article ? zhihuPage(arg1) : await webPage(arg1, mode);
-    const background = article || (mode === 'list' && strictBackground);
+    const article = mode === 'article', media = mode === 'media';
+    const target = covers ? null : article ? zhihuPage(arg1) : await webPage(arg1, mode);
+    const background = article || media || strictBackground;
     const releaseLock = background ? () => {} : await acquireActiveTabLock(mode);
     try {
-        const output = resolve(arg2);
-        await visitTab(info, tabId, target.url, background, strictBackground, article ? 750 : 650, tab =>
-            article ? collectZhihuArticle(tab, target, output) : collect(tab, target.url, target.platform, mode, output, Number(arg3) || null));
+        const output = covers ? null : resolve(arg2);
+        await visitTab(info, tabId, target?.url, background, strictBackground || media, article ? 750 : 650, tab => {
+            if (covers) return renderCoverSheets(tab, arg1, arg2, ids, batchSize);
+            if (article) return collectZhihuArticle(tab, target, output);
+            return collect(tab, target.url, target.platform, mode, output, Number(arg3) || null);
+        });
     } finally { releaseLock(); }
 }
 

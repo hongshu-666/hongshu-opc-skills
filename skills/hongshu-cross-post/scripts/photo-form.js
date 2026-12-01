@@ -1,5 +1,6 @@
 import {readFile} from "node:fs/promises";
 import {topics} from "./editor.js";
+import {compareImages} from "./evidence.js";
 import {originalSwitch} from "./original.js";
 import {config} from "./platforms.js";
 import {readText,displayText} from "./page.js";
@@ -46,16 +47,7 @@ export async function checkImages(p,k,m){
     thumbs.push(bytes);crops.push(crop);
   }
   const originals=await Promise.all(m.photos.map(async f=>(await readFile(f.file)).toString("base64")));
-  const scores=await p.evaluate(async ({originals,thumbs,crops})=>{
-    const sample=async (b,crop)=>{
-      const raw=Uint8Array.from(atob(b),c=>c.charCodeAt(0));const im=await createImageBitmap(new Blob([raw]));
-      const c=new OffscreenCanvas(64,80),g=c.getContext("2d");g.fillStyle="white";g.fillRect(0,0,64,80);if(crop){const ratio=crop.width/crop.height,sw=Math.min(im.width,im.height*ratio),sh=sw/ratio;g.drawImage(im,(im.width-sw)/2,(im.height-sh)/2,sw,sh,0,0,64,80);}else g.drawImage(im,0,0,64,80);im.close();
-      return g.getImageData(0,0,64,80).data;
-    };
-    const b=await Promise.all(thumbs.map(s=>sample(s,null))),cache=new Map();
-    for(const crop of crops){const key=JSON.stringify(crop);if(!cache.has(key))cache.set(key,await Promise.all(originals.map(s=>sample(s,crop))));}
-    return b.map((x,i)=>cache.get(JSON.stringify(crops[i])).map(y=>{let sum=0;for(let i=0;i<x.length;i+=4)sum+=Math.abs(x[i]-y[i])+Math.abs(x[i+1]-y[i+1])+Math.abs(x[i+2]-y[i+2]);return sum/(x.length/4*3*255);}));
-  },{originals,thumbs,crops});
+  const scores=await p.evaluate(compareImages,{mode:"batch",originals,thumbs,crops});
   if(scores.some((r,i)=>r[i]>.12||r.some((s,j)=>i!==j&&m.photos[i].sha256!==m.photos[j].sha256&&s<=r[i])))throw Error("官网预览与原图逐页比对失败："+JSON.stringify(scores.map(r=>r.map(s=>+s.toFixed(3)))));
   return {count:scores.length,distances:scores.map((r,i)=>+r[i].toFixed(4))};
 }
@@ -171,20 +163,7 @@ export async function preparePhoto(p,t,m){
   const title=p.locator(f.title),ed=p.locator(f.body);
   if(k!=="douyin"||t.includeTitle)await title.fill(actualTitle(t,m));
   if(k==="mp"||!m.topics.length)await typeParagraphs(p,ed,m.caption);
-  else if(k==="douyin"){
-    await ed.focus();await ed.press("ControlOrMeta+a");await ed.press("Backspace");
-    const tags=m.topics.map(n=>"#"+n).sort((a,b)=>b.length-a.length);
-    for(const [i,line] of m.caption.split("\n").entries()){
-      if(i)await ed.press("Enter");let rest=line;
-      while(rest){const hits=tags.map(tag=>({tag,at:rest.indexOf(tag)})).filter(h=>h.at>=0).sort((a,b)=>a.at-b.at);
-        if(!hits.length){await p.keyboard.insertText(rest);break;}
-        const {tag,at}=hits[0];if(at)await p.keyboard.insertText(rest.slice(0,at));
-        await ed.pressSequentially("#");await p.keyboard.insertText(tag.slice(1));
-        const choice=p.locator(topicSpec(m).choices[m.topics.indexOf(tag.slice(1))].css).filter({visible:true});
-        await choice.click();rest=rest.slice(at+tag.length);
-      }
-    }
-  }else await topics(p,config(k),{...t,topics:m.topics,body:m.caption},topicSpec(m));
+  else await topics(p,config(k),{...t,topics:m.topics,body:m.caption},topicSpec(m));
   const orig=k==="xhs"&&t.original?await photoStep("原创声明",()=>originalSwitch(p,{...t,declaration:{acceptOriginalTerms:true}},true),"小红书图文"):null;
   if(k==="douyin"){
     const request=musicRequest(t.music);
