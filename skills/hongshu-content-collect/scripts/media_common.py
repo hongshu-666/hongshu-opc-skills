@@ -1356,6 +1356,7 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
             raise ValueError("正文单一字符占比异常过高，疑似占位符刷屏坏稿，拒绝写入")
 
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    longest_unpunctuated_han = 0
     if is_transcript:
         for idx, para in enumerate(paragraphs, 1):
             p_len = len(re.sub(r"\s+", "", para))
@@ -1373,6 +1374,14 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
                 commas = s.count("，") + s.count(",")
                 if len(s) > 240 or (len(s) >= 160 and commas >= 16):
                     raise ValueError(f"第 {idx} 段存在连续 {len(s)} 字（{commas} 个逗号）无句末标点（。！？），疑似连写或一逗到底；请补齐句末标点并合理断句")
+            han = r"\u3400-\u9fff\U00020000-\U000323af"
+            # Punctuation inside an inline code span cannot mark a pause in the spoken text.
+            clauses = re.sub(r"\x60+([^\x60\n]+)\x60+", lambda m: re.sub(f"[^{han}]", "", m[1]), spans)
+            longest = max(len(re.findall(f"[{han}]", clause)) for clause in
+                          re.split(r"""[，。！？、；：,.!?;:（）()《》“”"'‘’]""", clauses))
+            if longest > 90:
+                raise ValueError(f"第 {idx} 段连续 {longest} 个汉字无停顿标点，请按语义核对并补齐标点")
+            longest_unpunctuated_han = max(longest_unpunctuated_han, longest)
 
     draft_eff = _effective_chars(draft_text) if draft_text else None
     draft_base_eff = _effective_chars(draft_text, dedupe_loops=True) if draft_text else None
@@ -1400,7 +1409,8 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
                 f"草稿存在长空档（{ga:.1f}–{gb:.1f}s）仅删除提示但未见有效完成且覆盖缺口的补转记录或补齐口播；请先调 retry-excerpt --clip {ga:.1f} {gb:.1f} 核实，若确系纯配乐/静音可在 finalize 加 --verified-silence 登记放行"
             )
 
-    return {"reviewed_chars": len(text), "effective_chars": body_eff, "draft_effective_chars": draft_eff, "paragraphs": len(paragraphs)}
+    return {"reviewed_chars": len(text), "effective_chars": body_eff, "draft_effective_chars": draft_eff,
+            "paragraphs": len(paragraphs), "longest_unpunctuated_han": longest_unpunctuated_han}
 
 
 def normalize_published_date(raw: str | int | float | None, *, allow_edited: bool = False) -> tuple[str, dt.date, bool]:

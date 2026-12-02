@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -16,11 +17,11 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
     media_commands, run_media_cli, source_prepare_args,
-    NoSpeechDetected, acquisition, clean_topic_title, diarize_existing,
+    NoSpeechDetected, acquisition, cancel_pending_acquisition, clean_topic_title, diarize_existing,
     executable, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
-    inspect_draft_quality, media_signature, merge_transcript, normalize_published_date,
+    inspect_draft_quality, is_environment_error, media_signature, merge_transcript, normalize_published_date,
     image_draft_body, probe_media, read_json, record_manifest, retarget_prepared, run_asr, safe_error,
-    transcribe_and_merge, work_dir_with_fallback, write_draft, write_json,
+    transcribe_and_merge, work_dir_with_fallback, work_identity, write_draft, write_json,
 )
 
 ID_RE = re.compile(r"(?:video|note)/(\d+)|\b(\d{15,22})\b")
@@ -41,37 +42,89 @@ def canonical_url(info: dict[str, Any], iid: str) -> str:
     return f"https://www.douyin.com/{kind}/{iid}"
 
 
+def _full_cdn(url: str, iid: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        standard_port = parsed.port in (None, 443)
+    except ValueError:
+        return False
+    hostname = parsed.hostname or ""
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    work_ids = query.get("__vid", [])
+    signed_path = hostname.endswith(".douyinvod.com") and re.match(r"^/[0-9a-fA-F]{32}/[0-9a-fA-F]{8}/", parsed.path)
+    return (
+        parsed.scheme == "https" and parsed.username is None and standard_port
+        and bool(re.search(r"(?:^|\.)douyinvod\.com$", hostname))
+        and ("/video/tos/" in parsed.path or bool(signed_path and work_ids))
+        and all(v == iid for v in work_ids)
+        and not any(k.lower() in ("bytestr", "range") for k in query)
+    )
+
+
 def import_media(payload_path: Path, output: Path) -> dict[str, Any]:
     data = read_json(payload_path)
-    if data.get("status") != 200 or not data.get("base64"):
-        raise RuntimeError(f"浏览器导出载荷不可用: {data.get('status')}")
-    body = base64.b64decode(data["base64"], validate=True)
-    if not body or (data.get("bytes") and len(body) != int(data["bytes"])):
-        raise RuntimeError("浏览器导出字节数不完整")
     output = output.expanduser().resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
     mfile = output.parent / "manifest.json"
     mdata = read_json(mfile) if mfile.is_file() else {}
-    exp_dur = mdata.get("expected_duration") if mdata.get("expected_duration") else mdata.get("duration")
+    budget = mdata.get("acquisition") or {}
+    attempts = budget.get("attempts") or []
+    pending = attempts and attempts[-1].get("outcome") == "pending"
+    dynamic = any(key in data for key in ("work_id", "page_url", "final_url", "player_duration"))
+    if dynamic and (not pending or attempts[-1].get("route") != "B" or budget.get("blocked")
+                    or not mdata.get("import_target") or Path(mdata["import_target"]).resolve() != output):
+        raise RuntimeError("动态媒体凭证须对应当前待完成的 B 路线和指定导入目标")
+    expected = mdata.get("expected_duration") or mdata.get("duration")
     attr_list = mdata.get("attributed_urls")
     used_url = str(data.get("url") or "")
     strict_dur = bool(attr_list is not None and (used_url not in attr_list if used_url else not attr_list))
     part = output.with_suffix(output.suffix + ".part")
-    part.write_bytes(body)
+    wrote_part = False
     try:
-        probed = probe_media(part, require_audio=True, expected_duration=float(exp_dur) if exp_dur else None, strict_duration=strict_dur)
+        if data.get("status") != 200 or not data.get("base64"):
+            raise RuntimeError(f"浏览器导出载荷不可用: {data.get('status')}")
+        body = base64.b64decode(data["base64"], validate=True)
+        expected_bytes = data.get("bytes")
+        if dynamic and (type(expected_bytes) is not int or expected_bytes != len(body)):
+            raise RuntimeError("浏览器导出字节数不完整")
+        if not body or (expected_bytes and len(body) != int(expected_bytes)):
+            raise RuntimeError("浏览器导出字节数不完整")
+        duration = float(expected) if expected else None
+        if dynamic:
+            iid = str(mdata.get("id") or "")
+            page = urlsplit(str(data.get("page_url") or ""))
+            canon = urlsplit(canonical_url(mdata, iid))
+            if (work_identity(mdata["url"]) != ("douyin", iid) or data.get("work_id") != iid
+                    or (page.scheme, page.netloc, page.path.rstrip("/")) != (canon.scheme, canon.netloc, canon.path)
+                    or not _full_cdn(used_url, iid) or not _full_cdn(str(data.get("final_url") or ""), iid)):
+                raise RuntimeError("浏览器动态媒体凭证与当前作品不一致")
+            live = data.get("player_duration")
+            if type(live) not in (int, float) or not math.isfinite(live) or live <= 0:
+                raise RuntimeError("同篇播放器未提供可核实时长")
+            if duration is not None and (not math.isfinite(duration) or abs(live - duration) > 0.6):
+                raise RuntimeError("当前播放器时长与已有可信时长不符")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        wrote_part = True
+        part.write_bytes(body)
+        probed = probe_media(part, require_audio=True, expected_duration=live if dynamic else duration,
+                             strict_duration=dynamic or strict_dur)
+        if dynamic and (not probed["duration"] or not math.isfinite(probed["duration"]) or probed["duration"] <= 0
+                        or (duration is not None and abs(probed["duration"] - duration) > 0.6)):
+            raise RuntimeError("动态媒体文件时长缺失或与已有可信时长不符")
+        part.replace(output)
     except Exception as exc:
-        part.unlink(missing_ok=True)
-        if mfile.is_file():
-            attempts = (mdata.get("acquisition") or {}).get("attempts") or []
-            if attempts and attempts[-1].get("outcome") == "pending":
+        if wrote_part:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if pending:
+            if isinstance(exc, OSError) or is_environment_error(exc):
+                cancel_pending_acquisition(mfile)
+            else:
                 acquisition(mfile, "finish", outcome="failed", detail=safe_error(exc))
         raise
-    part.replace(output)
-    if mfile.is_file():
-        attempts = (read_json(mfile).get("acquisition") or {}).get("attempts") or []
-        if attempts and attempts[-1].get("outcome") == "pending":
-            acquisition(mfile, "finish", outcome="success", media=output)
+    if pending:
+        acquisition(mfile, "finish", outcome="success", media=output)
     return {"status": "imported", "media": str(output), "bytes": len(body), "duration": probed["duration"], "streams": probed["streams"]}
 
 
@@ -139,13 +192,16 @@ def _candidate_urls(info: dict[str, Any], active_video: dict[str, Any] | None = 
     filtered = [u for u in seen if u in attr_set or allow_unattr]
     if out_attributed is not None:
         out_attributed.update(attr_set)
-    return sorted(
-        filtered,
-        key=lambda u: (
-            0 if (not re.search(r"[?&](?:bytestr|range)=", u, re.I) and u in attr_set) else (1 if not re.search(r"[?&](?:bytestr|range)=", u, re.I) else 2),
-            0 if "media-audio-und-mp4a" in u else (1 if "/aweme/v1/play/" in u else 2),
-        ),
-    )
+
+    def priority(u):
+        parsed = urlsplit(u)
+        partial = any(key.lower() in ("bytestr", "range") for key in parse_qs(parsed.query, keep_blank_values=True))
+        group = 2 if partial else int(u not in attr_set)
+        cdn = group == 0 and _full_cdn(u, work_iid)
+        kind = 0 if "media-audio-und-mp4a" in u else 1 if cdn else 2 if "/aweme/v1/play/" in parsed.path else 3
+        return group, kind
+
+    return sorted(filtered, key=priority)
 
 
 def media_script(source: Path, output: Path) -> dict[str, Any]:
@@ -157,22 +213,48 @@ def media_script(source: Path, output: Path) -> dict[str, Any]:
     urls = _candidate_urls(page, active_video=video, iid=iid)
     if not urls:
         raise RuntimeError("未确认可核实的 https 音视频地址，请从 <video><source> 或 performance 资源提取")
-    script = """async () => {
-  if (location.href.split(/[?#]/)[0] !== %s ||
-      !Array.from(document.querySelectorAll('video')).some(v => v.currentSrc === %s))
-    return {status: 'page_mismatch'};
-  let last = 0;
-  for (const u of %s) {
-    const r = await fetch(u, {credentials: 'omit'});
-    last = r.status;
-    if (r.status !== 200) continue;
-    const a = new Uint8Array(await r.arrayBuffer()), parts = [];
-    for (let i = 0; i < a.length; i += 32768)
-      parts.push(String.fromCharCode(...a.subarray(i, i + 32768)));
-    return {status: 200, url: u, bytes: a.byteLength, base64: btoa(parts.join(''))};
+    if work_identity(page["url"]) != ("douyin", iid):
+        raise RuntimeError("浏览器导出需要当前抖音作品链接")
+    script = r"""async () => {
+  const workId = %s, expectedPage = %s;
+  const samePage = () => location.origin + location.pathname.replace(/\/$/, '') === expectedPage;
+  const parse = value => { try { return new URL(value); } catch { return null; } };
+  const foreign = u => u.searchParams.getAll('__vid').some(id => id !== workId);
+  const cdn = u => u && u.protocol === 'https:' && !u.username && !u.password && !u.port &&
+    /(?:^|\.)douyinvod\.com$/.test(u.hostname) && !foreign(u) &&
+    (u.pathname.includes('/video/tos/') || (u.hostname.endsWith('.douyinvod.com')
+      && /^\/[0-9a-f]{32}\/[0-9a-f]{8}\//i.test(u.pathname) && u.searchParams.has('__vid'))) &&
+    ![...u.searchParams.keys()].some(k => /^(bytestr|range)$/i.test(k));
+  const ad = '[data-e2e^="ad-"], [data-e2e^="video-ad"], [data-e2e="advertisement"], [data-ad-id], .xgplayer-ad, [class*="ad-container"], [class*="ad-player"]';
+  for (let attempt = 0; attempt < 6; attempt++) {
+    if (!samePage()) return {status: 'page_mismatch'};
+    const scope = document.querySelector('.video-detail-container.video_' + workId)
+      || document.querySelector('[data-e2e="video-detail"]')?.querySelector('[data-e2e="player-container"], .video-detail-container');
+    const players = [...(scope?.querySelectorAll('video') || [])].filter(v => !v.closest(ad)).map(v => ({
+      duration: v.duration, height: v.getBoundingClientRect().height,
+      urls: [v.currentSrc, ...[...v.querySelectorAll('source[src]')].map(s => s.src)].map(parse).filter(Boolean),
+    })).filter(p => !p.urls.some(foreign) && (p.urls.some(u => cdn(u) || u.hostname === 'www.douyin.com' &&
+      u.pathname === '/aweme/v1/play/') || (Number.isFinite(p.duration) && p.duration > 0 && p.height >= 80)));
+    const player = players.length === 1 ? players[0] : null;
+    const url = player?.urls.find(cdn);
+    if (url && Number.isFinite(player.duration) && player.duration > 0) {
+      try {
+        const r = await fetch(url.href, {credentials: 'omit', signal: AbortSignal.timeout(120000)});
+        if (r.status !== 200 || r.headers.has('content-range') || !cdn(parse(r.url))) return {status: 'invalid_media_response'};
+        const a = new Uint8Array(await r.arrayBuffer()), parts = [];
+        if (!samePage()) return {status: 'page_mismatch'};
+        for (let i = 0; i < a.length; i += 32768)
+          parts.push(String.fromCharCode(...a.subarray(i, i + 32768)));
+        return {status: 200, work_id: workId, page_url: location.href, url: url.href, final_url: r.url,
+          player_duration: player.duration, bytes: a.byteLength, base64: btoa(parts.join(''))};
+      } catch {
+        return {status: 'fetch_failed'};
+      }
+    }
+    if (attempt < 5) await new Promise(resolve => setTimeout(resolve, 500));
   }
-  return {status: last || 'fetch_failed'};
-} """ % (json.dumps(page["url"].split("?")[0].split("#")[0]), json.dumps(video["src"]), json.dumps(urls))
+  return {status: 'player_pending'};
+} """ % (json.dumps(iid), json.dumps(canonical_url(page, iid)))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(script, encoding="utf-8")
     return {"script": str(output), "media_kind": "audio" if any("media-audio" in u for u in urls) else "video", "duration": video.get("duration"), "candidate_count": len(urls)}
@@ -354,16 +436,45 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
 
 def recover(manifest: Path) -> dict[str, Any]:
     started = time.perf_counter()
-    data = read_json(manifest)
+    original_manifest = manifest.read_bytes()
+    data = json.loads(original_manifest)
     work, media = Path(data["work_dir"]), Path(data["media"])
-    if work.resolve() != manifest.parent.resolve() or not media.is_file() or not (work / "asr.json").is_file():
+    asr = work / "asr.json"
+    if work.resolve() != manifest.parent.resolve() or not media.is_file() or not asr.is_file():
         raise RuntimeError("请先将完整过程目录还原原位；恢复所需媒体或原始结果缺失")
     if data.get("recovery_used"):
         raise RuntimeError("本篇整篇恢复已用过一次，停止，不换模型或重新下载")
+
+    def result_stamp():
+        def stamp(p):
+            try:
+                s = p.stat()
+            except FileNotFoundError:
+                return None
+            return s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+        return stamp(asr), stamp(asr.with_suffix(".json.partial"))
+
+    original_asr = asr.read_bytes()
+    (work / "asr-invalid.json").write_bytes(original_asr)
+    before = result_stamp()
     data.update(status="failed", recovery_used=True)
     write_json(manifest, data)
-    (work / "asr-invalid.json").write_bytes((work / "asr.json").read_bytes())
-    asr_path, _ = run_asr(media, work, executable, previous=False)
+    try:
+        asr_path, _ = run_asr(media, work, executable, previous=False)
+    except Exception as exc:
+        detail = str(getattr(exc, "stderr", "") or exc)
+        startup_error = re.search(
+            r"No Metal device|MPS.*not available|No module named|DLL load failed|cannot open shared object"
+            r"|(?:sandbox|exec|spawn|dlopen)[^\n]*(?:Operation not permitted|Permission denied)", detail, re.I,
+        )
+        if is_environment_error(exc) and (startup_error or isinstance(exc, PermissionError)):
+            try:
+                if result_stamp() == before and asr.read_bytes() == original_asr:
+                    manifest.write_bytes(original_manifest)
+            except OSError:
+                pass  # Keep the reservation when the old files cannot be confirmed or restored.
+        raise
     rows = read_json(work / "speakers.json") if (work / "speakers.json").is_file() else None
     body, spk = merge_transcript(read_json(asr_path), rows, data.get("duration"), include_timestamps=False)
     draft = work / "draft.txt"

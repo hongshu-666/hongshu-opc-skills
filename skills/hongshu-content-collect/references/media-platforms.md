@@ -7,7 +7,7 @@
 ## 平台准备
 
 - **抖音**：同篇凭证的 `videos、duration、audioUrls` 与作品字段一起交 `douyin_collect.py prepare --source <source.json> --output-dir <交付目录>`。可信本地输入填 `media`，图文可带 `image_texts`。专用浏览器处理短链，禁对抖音网页裸跑 yt-dlp 或直接下载 blob。独立音轨需严格核对同源及 ≤0.6 秒时长差。
-- **抖音备选**：直链耗尽并返 `needs_media` 且宿主支持结果直写盘时，用 `media_common.py acquisition begin <manifest.json> --route B`，运行生成的 `media.js` 直存 `browser-media.json`，再用 `douyin_collect.py import-media --payload <browser-media.json> --output <import_target>` 续 `prepare`。不能直写时用 `acquisition skip` 记缺口。
+- **抖音备选**：直链耗尽并返 `needs_media` 且宿主支持结果直写盘时，用 `media_common.py acquisition begin <manifest.json> --route B`，在仍可正常播放的同篇任务页运行 `media.js`，直存 `browser-media.json`。用 `douyin_collect.py import-media --payload <browser-media.json> --output <import_target>` 核对本次 B、完整 CDN 证据、同篇播放器时长与音轨，再续 `prepare`。宿主不能在同篇页执行或不能直写时，用 `acquisition skip` 记缺口。
 - **B 站**：`bilibili_collect.py prepare --output-dir <交付目录> <作品链接>`。支持 `--subtitle`、`--media`、`--info-json` 传同篇材料，历史输出目录可用 `--work-dir`。以 BV/av+p 核身份，无 p 为 P1。完整中文字幕优先（人工 zh-CN 优先），需恢复空档或补声纹时取同篇原音。
 - **小红书**：`xiaohongshu_collect.py prepare --source <媒体凭证.json> --output-dir <交付目录>`，可用 `--work-dir` 指定批次缓存根，脚本按作品 ID 隔离，保留获取预算。视频优先已核实的同 ID 小体积有声流，图文先按图序补 `image_texts`（需要 OCR 时），结合 `expected_image_count` 核对。编辑日期按小红书现行口径写入发布日期，无年禁猜补，文件名用上海录入日。
 

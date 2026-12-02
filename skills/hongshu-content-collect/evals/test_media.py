@@ -44,7 +44,8 @@ class MediaCases(unittest.TestCase):
                 "audioUrls": ["https://v26-web.douyinvod.com/x/media-audio-und-mp4a/?a=6383"],
             }
             cands = _candidate_urls(dy_info)
-            self.assertIn("/aweme/v1/play/", cands[0])
+            self.assertIn("/video/tos/", cands[0])
+            self.assertIn("/aweme/v1/play/", cands[1])
             self.assertIn("media-audio-und-mp4a", cands[-1])
             obs_file = root / "obs.json"
             obs_file.write_text(json.dumps(dy_info, ensure_ascii=False), encoding="utf-8")

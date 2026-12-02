@@ -433,15 +433,19 @@ function playerEvidence(platform, targetHost, expectedId) {
     const main = !xhs && (document.querySelector('.video-detail-container.video_' + expectedId)
         || detail?.querySelector('[data-e2e="player-container"], .video-detail-container'));
     const otherWork = u => u.searchParams.getAll('__vid').some(id => id !== expectedId);
-    const fullUrl = u => u && !otherWork(u) && !u.searchParams.has('bytestr') && !u.searchParams.has('range');
-    const dyDirect = u => fullUrl(u) && /\/aweme\/v1\/play\/|\/video\/tos\//.test(u.pathname);
+    const fullUrl = u => u && !otherWork(u) && ![...u.searchParams.keys()]
+        .some(key => /^(?:bytestr|range)$/.test(xhs ? key : key.toLowerCase()));
+    const dyCdn = u => /(?:^|\.)douyinvod\.com$/.test(u.hostname) && (u.pathname.includes('/video/tos/')
+        || (u.hostname.endsWith('.douyinvod.com') && u.protocol === 'https:' && !u.port && !u.username && !u.password
+            && /^\/[0-9a-f]{32}\/[0-9a-f]{8}\//i.test(u.pathname) && u.searchParams.has('__vid') && fullUrl(u)));
+    const dyDirect = u => fullUrl(u) && (dyCdn(u) || u.pathname.includes('/aweme/v1/play/'));
     const playable = v => Number.isFinite(v.duration) && v.duration > 0 && v.getBoundingClientRect().height >= 80;
     const noteDur = [note?.video?.capa?.duration, note?.video?.media?.video?.duration]
         .map(Number).find(d => Number.isFinite(d) && d > 0) || null;
     const variants = Object.values(note?.video?.media?.stream || {}).filter(Array.isArray).flat()
         .map(v => ({...v, url: mediaUrl(v?.masterUrl, true)?.href}))
         .filter(v => v.url && (!v.format || v.format === 'mp4') && Number(v.audioBitrate) > 0);
-    let videos = [], bound = [], perfAudio = [], duration = noteDur;
+    let videos = [], bound = [], perfAudio = [], duration = noteDur, douyinFast = false;
     if (variants.length) {
         const estimate = v => Number(v.size) || Number(v.avgBitrate) * (noteDur || 1) / 8 || Infinity;
         const readable = v => Number(Math.min(v.width, v.height) >= 720);
@@ -470,14 +474,16 @@ function playerEvidence(platform, targetHost, expectedId) {
                 if (paths.size !== 1) return {reason: paths.size ? 'ambiguous_stream' : 'player_pending'};
                 bound = [...paths.values()];
             } else {
-                const audio = resources.filter(u => /media-audio/.test(u.pathname));
+                const isAudio = u => /media-audio/.test(u.pathname);
+                const audio = resources.filter(isAudio);
                 const directIds = new Set(direct.map(u => new URL(u).searchParams.get('video_id')).filter(Boolean));
-                const linked = u => u.searchParams.get('__vid') === expectedId
-                    || direct.includes(u.href) || directIds.has(u.searchParams.get('video_id'));
-                const attributed = resources.filter(u => (/media-audio|\/aweme\/v1\/play\//).test(u.pathname) && linked(u));
+                const linked = u => direct.includes(u.href) || directIds.has(u.searchParams.get('video_id'))
+                    || (u.searchParams.get('__vid') === expectedId && (!directIds.size || !u.searchParams.has('video_id')));
+                const attributed = resources.filter(u => linked(u) && (dyDirect(u) || isAudio(u)));
                 perfAudio = (attributed.length ? attributed : duration && audio.length === 1
                     && !audio[0].searchParams.has('video_id') ? audio : []).map(u => u.href);
                 if (!direct.length && !perfAudio.length) return {reason: audio.length > 1 ? 'ambiguous_stream' : 'player_pending'};
+                douyinFast = [...direct, ...perfAudio].map(u => new URL(u)).some(u => dyCdn(u) || isAudio(u));
             }
         }
     }
@@ -544,7 +550,7 @@ function playerEvidence(platform, targetHost, expectedId) {
         return {url: location.href, ...meta, content_type: '图文', expected_image_count: note.imageList?.length || indices.size};
     }
     return {url: location.href, ...meta, videos, duration,
-        ...(xhs ? {content_type: '视频', stream_urls: bound, note_stream_count: variants.length} : {audioUrls: perfAudio})};
+        ...(xhs ? {content_type: '视频', stream_urls: bound, note_stream_count: variants.length} : {audioUrls: perfAudio, douyinFast})};
 }
 
 function save(path, result) {
@@ -625,8 +631,9 @@ async function verifyBrowser(tab, endpointInfo, output, customUrl) {
 async function collect(tab, address, platform, mode, output, limit) {
     const expectedPath = address.pathname.replace(/\/$/, '');
     if (mode === 'media') {
-        let reason = 'player_pending', scriptError;
-        for (let attempt = 0; attempt < 16; attempt++) {
+        const maxAttempts = 16;
+        let reason = 'player_pending', scriptError, playbackSeen;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
             let result;
             try {
                 result = await tab.evaluate(playerEvidence, platform, address.hostname, workId(address, platform));
@@ -638,7 +645,7 @@ async function collect(tab, address, platform, mode, output, limit) {
             const sameWork = result?.url && workId(new URL(result.url), platform) === workId(address, platform);
             const mediaReady = sameWork && (platform === 'xiaohongshu'
                 ? (result.content_type !== '视频' || result.note_stream_count || attempt >= 5)
-                : (result.audioUrls?.length || attempt >= 4));
+                : (result.douyinFast || attempt - (playbackSeen ??= attempt) >= 5 || attempt + 1 === maxAttempts));
             const metadataReady = result?.title && result.author && (result.published || result.published_display)
                 && result.like_count != null;
             if (mediaReady || attempt >= 5) {
@@ -646,6 +653,7 @@ async function collect(tab, address, platform, mode, output, limit) {
                 if (blocked) return blocked;
             }
             if (mediaReady && (metadataReady || result.content_type === '图文' || attempt >= 9)) {
+                delete result.douyinFast;
                 save(output, result);
                 return {status: 'ready', browser_connected: true, page_accessible: true, platform_logged_in: null, path: output};
             }
