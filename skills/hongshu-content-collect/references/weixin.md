@@ -1,6 +1,6 @@
 # 微信公众号文章
 
-只录指定文章，沿用[共用文章流程](recording.md#文章正文公众号与知乎共用)。桌面打开本篇，明确受登录或验证阻挡时留页续做。将渲染后的 `document.documentElement.outerHTML` 存过程目录，单篇传 `--html`，多篇按序存为 `item-01/article.html` 等。已有 HTML 直接解析，缺失才用命令行拉取，`needs_chrome` 则补存同篇 HTML 后带原 `--work-dir` 重跑。
+只录指定文章，沿用[共用文章流程](recording.md#文章正文公众号)。桌面打开本篇，明确受登录或验证阻挡时留页续做。将渲染后的 `document.documentElement.outerHTML` 存过程目录，单篇传 `--html`，多篇按序存为 `item-01/article.html` 等。已有 HTML 直接解析，缺失才用命令行拉取，`needs_chrome` 则补存同篇 HTML 后带原 `--work-dir` 重跑。
 
 ```sh
 "$PYTHON" "$SKILL_DIR/scripts/weixin_collect.py" prepare '文章链接' --output-dir '正式目录' --work-dir '过程目录' [--html '单篇页面.html'] [--vault-root '授权查重根']

@@ -4,7 +4,11 @@
 
 ## 采集与输出
 
-下方 `$NODE` / `$PYTHON` 复用 `env status` 实测路径（PowerShell 用 `& $NODE` / `& $PYTHON`）。抖音／小红书用专用 Chrome 活动任务页翻页（抖音分享短链由脚本自动落地，禁直接扔给浏览器）。**过程文件与 `run.json`／`batches/` 统一放 `~/.cache/reach-tools/work/lists/<平台-账号标识>`，用户交付目录只放最终 `.md` 清单**；续做可用 `account_data.py status --for-list "<清单.md>" --records`。**采全部作品时不传条数上限**（仅明确说「最近 N 条」才在末尾传 `N`）；连续翻页无新增且页面无总数或见底提示时，核对当前位置一次即如实交付「实收 N 条，全量未确认」（可直接续选高赞，勿加高上限重翻）。B站沿用投稿列表；链接保留访问参数。
+下方 `$NODE` / `$PYTHON` 复用 `env status` 实测路径（PowerShell 用 `& $NODE` / `& $PYTHON`）。抖音／小红书用专用 Chrome 活动任务页翻页（抖音分享短链由脚本自动落地，禁直接扔给浏览器）。**用户交付目录只放最终 `.md`**。过程文件与 `run.json`／`batches/` 放在 `~/.cache/reach-tools/work/lists/` 下，不同账号或采集范围用独立目录，`init` 用本批核实后的 `source.url`。续做可用 `account_data.py status --for-list "<清单.md>" --records`。采全部不传上限，明确「最近 N 条」才在 `list` 末尾传 `N`。B 站从已有获授权的投稿批次开始走 `init / save / export`。链接保留访问参数。
+
+- `limit_reached / count_reached / explicit_end` 直接保存、按要求排序并导出。
+- `bottom_stable` 采集至此结束，严禁重跑整页 `list`、提高上限或自写浏览器／CDP 探查脚本。直接保存并导出，回报「实收 N 条，已到页面底部，平台未提供全量证明」，有总数不足时报告 N/M。
+- `stalled_before_bottom / step_limit` 先交付已有结果、说明停止原因。仅用户明确要求续采时复用该批次。仅当返回 `tab_kept_open` 和 `tab_id` 时，才提示用户处理门禁并带 `--tab` 沿原页续跑。
 
 ```sh
 "$NODE" "$SKILL_DIR/scripts/browser_collect.js" list "<主页 HTTPS 链接>" "<缓存目录/过程批次.json>" [--tab <tabId>]
@@ -14,6 +18,9 @@
 "$PYTHON" "$SKILL_DIR/scripts/account_data.py" export --dir "<缓存目录>" --clean-titles --output "<用户交付目录/博主名称-平台-作品清单.md>"
 ```
 
-通读批次题名，确认后设 `title_reviewed=true` 再 `save` 和 `export`。完整标题直接用。空题、明显截断或长正文用 `covers` 批量按 ID 看封面补题，禁止逐篇开详情。封面无清晰题字时，有文案依据才提炼并标 `〔生成〕`，否则留待补。清单名用 `source.account_name`，缺昵称直接用账号标识，Markdown 清单顶部统一写 `作者／平台／采集日期／原文链接` 四字段 YAML，文件名严禁自动加日期。**同份清单按赞重排直接运行 `source_list.py reorder <清单.md> --work-dir <过程缓存>`，可加 `--min-likes N`，按整行保留修改与进度。另存按指定位置。跨任务重建时，同名异文用 `--replace` 前确认。** 默认按主页顺序，按发布日期或点赞选集、排序用 `--select`、`--sort`。`--with-date` 显示日期，证实发布日才填「发布日期」。日期未证实时可用已确认的 `selected_ids` 保留主页顺序，汇报选集依据。
+通读批次题名，确认后设 `title_reviewed=true` 再 `save` 和 `export`。完整标题直接用。空题、明显截断或长正文用 `covers` 批量按 ID 看封面补题，禁止逐篇开详情。封面无清晰题字时，有文案依据才提炼并标 `〔生成〕`，否则留待补。清单名用 `source.account_name`，缺昵称直接用账号标识，Markdown 清单顶部统一写 `作者／平台／采集日期／原文链接` 四字段 YAML，文件名严禁自动加日期。**同份清单按赞重排直接运行 `source_list.py reorder <清单.md> --work-dir <过程缓存>`，可加 `--min-likes N`，按整行保留修改与进度。另存按指定位置。跨任务重建时，同名异文用 `--replace` 前确认。** 默认按主页顺序。「最近 N 条再按赞排」用 `--select order --sort likes`，「取点赞前 N 条」用 `--select likes --sort likes`。`--with-date` 显示日期，证实发布日才填「发布日期」。日期未证实时可用已确认的 `selected_ids` 保留主页顺序，汇报选集依据。
+
+抖音卡片的播放量不能填点赞。用户明确要按赞选集或排序且有缺值时，运行 `"$NODE" "$SKILL_DIR/scripts/browser_collect.js" likes "<缓存目录/过程批次.json>" [--tab <tabId>]`，补完再 `save` 及导出。已有清单的缺值不会随 `reorder` 补齐，按需另存或确认替换。
+小红书遇「电脑设备登录超限」先确认是否有其他浏览器登录同一账号，在原任务页处理后用 `--tab` 续采。
 
 已有采集通道生成的批次可直接用同一保存入口。批次含 `source`（`url、column、observed_at、evidence`）及 `records`（`id、url、title、title_reviewed`；按需加 `likes_display、evidence.likes、published_display、date_kind`）。`notes` 字符串为普通备注，点赞未显示可记 `notes.likes`。

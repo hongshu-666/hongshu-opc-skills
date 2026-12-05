@@ -6,7 +6,7 @@ import {ledger} from "./batch.js";
 import {boundAccount,accountVerifier} from "./account.js";
 import {config,receiptDate} from "./platforms.js";
 import {listing,locate} from "./scheduled-receipt.js";
-import {openList,rowKey} from "./photo-receipt.js";
+import {openList,rowKey,openXhsDrafts} from "./photo-receipt.js";
 import {photoIdentity} from "./photo-entry.js";
 import {withLease} from "./lease.js";
 
@@ -14,10 +14,11 @@ function argsMap(args){
   const opts={};
   for(let i=0;i<args.length;i++){
     const k=args[i];
-    if(["--local","--login"].includes(k)){opts[k.slice(2)]=true;continue;}
+    if(["--local","--login","--drafts"].includes(k)){opts[k.slice(2)]=true;continue;}
     if(!["--batch","--item","--platform","--type","--date"].includes(k)||!args[i+1]||args[i+1].startsWith("--"))throw Error("query --batch 批次 [--item 键] 或 --platform 平台 [--date 日期] [--local]");
     opts[k.slice(2)]=args[++i];
   }
+  if(opts.drafts && (opts.platform!=="xhs" || opts.batch || (opts.type && opts.type!=="photo")))throw Error("--drafts 用于 query --platform xhs，当前只查图文草稿");
   if(opts.item&&!opts.batch)throw Error("查询单项需要批次号");
   if(opts.date&&!/^\d{4}-\d\d-\d\d$/.test(opts.date))throw Error("日期使用 YYYY-MM-DD");
   return opts;
@@ -30,17 +31,28 @@ async function checkPage(ctx,page,k,rows,opts){
   if(!saved?.display)throw Error("未绑定账号");
   if(k==="mp")await photoIdentity(page,k,saved.display);
   else await accountVerifier(ctx).verify(config(k),await boundAccount(k));
+  const xhsDraft=r=>r.action==="draft";
+  const results=new Array(rows.length), visible=[];
+  let draftCount;
   const views=k==="mp"
     ?[{action:"broadcast",sel:".publish_record_history .weui-desktop-mass__content",tag:"[发表记录] "},{action:"draft",sel:".weui-desktop-card[data-appid]",tag:"[草稿箱] "}]
-    :[{action:null,sel:config(k).listCard,tag:""}];
-  const results=new Array(rows.length), visible=[];
+    :opts.drafts?[{action:"draft",tag:""}]:[{action:null,sel:config(k).listCard,tag:""}];
+  if(k==="xhs" && opts.batch && rows.some(xhsDraft))views.push({action:"draft",tag:""});
   const matchesDate=s=>!opts.date||s.replace(/年|月|[/.]/g,"-").replace(/日/g,"").includes(opts.date);
   for(const v of views){
-    const bucket=rows.map((r,i)=>[r,i]).filter(([r])=>!v.action||mpQueryAction(r)===v.action);
-    if(v.action && !bucket.length && opts.batch)continue;
-    if(v.action)await openList(page,{platform:k,action:v.action});
-    else await listing(page,{platform:k});
-    const cards=page.locator(v.sel).filter({visible:true}), allCards=await cards.all();
+    const bucket=rows.map((r,i)=>[r,i]).filter(([r])=>k==="xhs"
+      ? xhsDraft(r)===(v.action==="draft") : !v.action||mpQueryAction(r)===v.action);
+    if(!bucket.length && opts.batch && (v.action || k==="xhs"))continue;
+    const xhsDraftView=k==="xhs" && v.action==="draft";
+    let cards;
+    if(xhsDraftView){
+      ({count:draftCount,cards}=await openXhsDrafts(page));
+    }else{
+      if(v.action)await openList(page,{platform:k,action:v.action});
+      else await listing(page,{platform:k});
+      cards=page.locator(v.sel).filter({visible:true});
+    }
+    const allCards=await cards.all();
     for(const [r,i] of bucket){
       const row={file:r.file,title:r.title,at:r.scheduleAt,...(v.action?{action:v.action}:{}),ledgerState:r.state};
       try{
@@ -55,10 +67,10 @@ async function checkPage(ctx,page,k,rows,opts){
           const minute=hit.booking?.minute||(k!=="xhs" && date===r.scheduleAt?date:undefined);
           Object.assign(row,{verified:!!minute,status:hit.booking?.status||(minute?"已回读预约时刻":"已定位同稿，预约分钟待核"),observedMinute:minute,key:hit.key.id,display:text.slice(0,180)});
         }else{
-          if(!r.key)throw Error("旧记录缺作品编号，保留原状态");
+          if(!r.key)throw Error(xhsDraftView?"尚无已核实草稿 ID，请续跑原批次只查草稿回执":"旧记录缺作品编号，保留原状态");
           const hits=[];
           for(const card of allCards){
-            const id=v.action==="draft"?await card.getAttribute("data-appid"):await rowKey(card,k,v.action);
+            const id=v.action==="draft"?await card.getAttribute(xhsDraftView?"data-draft-id":"data-appid"):await rowKey(card,k,v.action);
             if(id===r.key)hits.push(card);
           }
           if(hits.length!==1)throw Error("当前列表未唯一核实该稿");
@@ -71,6 +83,7 @@ async function checkPage(ctx,page,k,rows,opts){
       if(matchesDate(s)){const tail=s.split("\n").find(l=>receiptDate.test(l));visible.push(v.tag+(s.length>350&&tail&&!s.slice(0,350).includes(tail)?s.slice(0,300)+" … "+tail.trim():s.slice(0,350)));}
   }
   const output={platform:k,account:saved.display,results:results.filter(Boolean)};
+  if(opts.drafts)return {...output,scope:"当前专用浏览器的图文草稿箱",draftCount,visible};
   return opts.batch?output:{...output,scope:k==="mp"?"当前可见的发表记录与草稿箱":"当前可见的作品或草稿列表",visible};
 }
 export async function query(args) {
@@ -90,9 +103,10 @@ export async function query(args) {
   }else if(!opts.platform)throw Error("请指定批次或平台");
   if(opts.platform && opts.platform!=="mp")config(opts.platform);
   if(opts.platform)rows=rows.filter(r=>r.platform===opts.platform);
+  if(opts.platform==="xhs" && !opts.batch)rows=rows.filter(r=>(r.action==="draft")===!!opts.drafts);
   if(opts.type)rows=rows.filter(r=>r.media===opts.type);
   if(opts.date)rows=rows.filter(r=>r.scheduleAt?.startsWith(opts.date));
-  const local=rows.map(r=>({file:r.file,platform:r.platform,account:r.account,title:r.title,at:r.scheduleAt,state:r.state}));
+  const local=rows.map(r=>({file:r.file,platform:r.platform,account:r.account,title:r.title,at:r.scheduleAt,...(r.platform==="xhs"&&r.action==="draft"?{action:"draft"}:{}),state:r.state}));
   const items=state&&Object.entries(state.items).filter(([key])=>!opts.item||key===opts.item)
     .map(([key,r])=>({key,state:r.state,clicked:rows.some(v=>v.session===r.session && v.state==="receipt")?true:r.clicked??(["submitting","uncertain"].includes(r.state)||rows.some(v=>v.session===r.session)?null:false),reason:r.reason,next:r.next}));
   if(opts.local)return {local,items};

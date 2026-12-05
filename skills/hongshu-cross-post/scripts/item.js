@@ -16,7 +16,7 @@ export async function executeJob(id,job,shared) {
   const dir=path.join(root,"runs",id),out=job.receiptDir||dir;
   if(!path.isAbsolute(out))throw Error("回执目录需要绝对路径");
   await Promise.all([dir,path.join(home,"submissions")].map(d=>mkdir(d,{recursive:true,mode:0o700})));
-  const session={id,job,dir,out,ctx:shared.context};
+  const session={id,job,dir,out,ctx:shared.context,onWarning:shared.onWarning};
   async function act(s,cmd){
     const {t,photo,assets}=s,k=t.platform;
     s.identity=photo && (!scheduled || k==="mp")

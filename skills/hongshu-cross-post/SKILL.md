@@ -1,14 +1,14 @@
 ---
 name: hongshu-cross-post
-description: 立即或定时分发视频和图文，支持公众号发表或存草稿。跨对话问「刚才那批约上了吗」、查批次进度、续跑、查后台排期、草稿、发表记录或发布偏好时使用，即使没提平台名。
+description: 立即或定时分发视频和图文，支持公众号发表或存草稿、小红书图文存草稿和打开草稿箱。跨对话问「刚才那批约上了吗」、查批次进度、续跑、查后台排期、草稿、发表记录或发布偏好时使用，即使没提平台名。
 metadata:
-  version: "0.6.0"
-  short-description: 跨平台分发视频和图文，支持批量预约、公众号发表或草稿和跨对话查回执。
+  version: "0.7.0"
+  short-description: 跨平台分发视频和图文，支持批量预约、小红书图文草稿、公众号发表或草稿和跨对话查回执。
   origin: hongshu
 ---
 # 洪树 · 一键分发
 
-未明体裁、平台或方式先问一次「发视频还是图文，发到哪些平台，立即发、预约还是存草稿？」问清前不读资料、脚本或素材；追问仍未点名平台，视频默认抖音/视频号/小红书/B站，图文默认抖音/小红书/公众号，禁翻旧账本缩平台。按表调命令，不翻 JS，禁用电脑操控。
+未明体裁、平台或方式先问一次「发视频还是图文，发到哪些平台，立即发、预约还是存草稿？」问清前不读资料、脚本或素材；追问仍未点名平台，视频默认抖音/视频号/小红书/B站，图文默认抖音/小红书/公众号，禁翻旧账本缩平台。只说存草稿且没指定平台时，问存小红书图文还是公众号。按表调命令，不翻 JS，禁用电脑操控。
 
 在 Skill 目录执行，命令前缀为 sh scripts/run.sh（Windows 用 ./scripts/run.ps1）。首次用 env status 体检，env bind 绑定本人账号。缺环境才查[启动排错](references/access.md)。复用专用浏览器和账号，仅本人验证时置前。
 
@@ -16,7 +16,8 @@ metadata:
 |---|---|
 | 发布或存草稿 | 读[任务清单](references/run.md)。完整清单或明确指令即授权相应动作。任务 JSON 存素材目录外，执行 `sh scripts/run.sh run 任务.json`。已返回核实分钟就直接报告。 |
 | 看进度或补跑 | run --status 批次号；后台仍在运行就继续等待。提示集中扫码或进程中断时 run --resume 批次号。 |
-| 查旧稿、排期、草稿 | `sh scripts/run.sh query --batch 批次号`，单项加 `--item 任务键`。查整个平台用 `sh scripts/run.sh query --platform 平台`。 |
+| 查旧稿、排期、草稿 | `sh scripts/run.sh query --batch 批次号`，单项加 `--item 任务键`。查小红书图文草稿用 `sh scripts/run.sh query --platform xhs --drafts`，查平台发表或排期用 `sh scripts/run.sh query --platform 平台`。 |
+| 打开小红书草稿箱 | `sh scripts/run.sh open xhs-drafts`。复用专用 Chrome；打开后学员可编辑或发表，关窗释放浏览器。 |
 | 查、记住或清除偏好 | `sh scripts/run.sh pref show` 查偏好；设置时读[偏好键表](references/run.md#偏好)；清除用 `sh scripts/run.sh pref clear 平台-体裁`。亮出生效项，临时要求优先。 |
 | 只预览 | 执行 `sh scripts/run.sh run --preview 任务.json` 核对成稿后关闭，禁用提交。 |
 

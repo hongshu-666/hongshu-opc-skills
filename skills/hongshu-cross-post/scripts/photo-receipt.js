@@ -169,3 +169,91 @@ async function draftCard(title){
  if(await card.count()!==1)throw Error("尚未识别这条草稿卡片");
  return card;
 }
+
+export async function openXhsDrafts(page) {
+  await page.goto(config("xhs").edit,{waitUntil:"domcontentloaded"});
+  const drawer=page.getByText(/^草稿箱\s*\(\d+\)$/).filter({visible:true});
+  await drawer.click({timeout:15000});
+  const photos=page.getByText(/^图文笔记\s*\(\d+\)$/).filter({visible:true});
+  await photos.click();
+  const count=Number((await photos.innerText()).match(/\d+/)[0]);
+  const cards=page.locator(".draft-item[data-draft-id]:visible");
+  if(count)await cards.first().waitFor();
+  return {count,cards};
+}
+
+export async function xhsDraftBaseline(page,m,warn) {
+  const {count,cards}=await openXhsDrafts(page);
+  if(count>=100)throw Error("小红书图文草稿箱已满（"+count+" 篇），请腾出空间后续跑");
+  if(count>=95)await warn?.("小红书图文草稿箱已存 "+count+" 篇，接近 100 篇上限");
+  return cards.evaluateAll((elements,title)=>elements
+    .filter(card=>card.querySelector(".draft-title-text")?.textContent.trim()===title)
+    .map(card=>card.dataset.draftId),m.title);
+}
+
+export async function saveXhsDraft(page,reserve) {
+  const expected=new URL(config("xhs").edit);
+  if(new URL(page.url()).origin!==expected.origin)throw Error("小红书编辑页站点已变化");
+  const host=page.locator("xhs-publish-btn:visible");
+  if(await host.count()!==1)throw Error("小红书暂存离开组件不唯一或不可见");
+  await host.scrollIntoViewIfNeeded();
+  const cdp=await page.context().newCDPSession(page);
+  try{
+    await cdp.send("Accessibility.enable");
+    const {nodes}=await cdp.send("Accessibility.getFullAXTree");
+    const buttons=nodes.filter(n=>!n.ignored && n.role?.value==="button" && n.name?.value==="暂存离开" && n.backendDOMNodeId);
+    if(buttons.length!==1)throw Error("未定位到唯一的「暂存离开」按钮，停止存稿");
+    const {object}=await cdp.send("DOM.resolveNode",{backendNodeId:buttons[0].backendDOMNodeId});
+    if(!object?.objectId)throw Error("「暂存离开」按钮身份或可用状态未核实");
+    const verify=function(origin,activate){
+      const root=this.getRootNode(),host=root.host,box=this.getBoundingClientRect();
+      if(location.origin!==origin || !this.isConnected || this.tagName!=="BUTTON" ||
+        this.innerText.trim()!=="暂存离开" || this.matches(":disabled,[aria-disabled=true]") ||
+        host?.tagName!=="XHS-PUBLISH-BTN" || host.getAttribute("is-save-draft")!=="true" ||
+        host.getAttribute("save-text")!=="暂存离开" || host.getAttribute("save-disabled")!=="false" ||
+        !box.width || !box.height)return false;
+      const hit=root.elementFromPoint(box.x+box.width/2,box.y+box.height/2);
+      if(!hit || !this.contains(hit))return false;
+      if(activate)this.click();
+      return true;
+    };
+    const check=async activate=>{
+      const {result,exceptionDetails}=await cdp.send("Runtime.callFunctionOn",{
+        objectId:object.objectId,functionDeclaration:verify.toString(),returnByValue:true,
+        arguments:[{value:expected.origin},{value:activate}]
+      });
+      if(exceptionDetails || result.value!==true)throw Error("「暂存离开」按钮身份或可用状态未核实");
+    };
+    await check(false);
+    await reserve();
+    await check(true);
+  }finally{await cdp.detach();}
+}
+
+export async function xhsDraftReceipt(page,t,m,record,dir,id) {
+  const end=Date.now()+12000;
+  do{
+    const {cards}=await openXhsDrafts(page);
+    const matches=cards.filter({has:page.locator(".draft-title-text").and(page.getByText(m.title,{exact:true}))});
+    const fresh=[];
+    for(const card of await matches.all()){
+      if((await card.locator(".draft-title-text").textContent()).trim()!==m.title)continue;
+      const key=await card.getAttribute("data-draft-id");
+      if(key && !record.baseline.includes(key))fresh.push({card,key});
+    }
+    if(fresh.length>1)throw Error("有多条同名新草稿，只续查，保留草稿箱");
+    if(fresh.length===1){
+      const {card,key}=fresh[0];
+      const proof=await capture(page,card,path.join(dir,id+"-xhs-draft.png"));
+      await card.getByText("编辑",{exact:true}).filter({visible:true}).click();
+      await page.locator('input[placeholder*="填写标题"]').waitFor({state:"attached"});
+      const imageCheck=await checkImages(page,"xhs",m);
+      await verifyCopy(page,t,m,{skipped:record.note});
+      const editor=await capture(page,page.locator("body"),path.join(dir,id+"-xhs-reopened.png"));
+      return {key,status:"草稿箱已重开核对",verified:true,imageCheck,desktop:[proof,editor],
+        location:"保存在当前电脑的专用浏览器资料，手机 App 和日常 Chrome 不可见。可说「打开小红书草稿箱」查看、编辑或发布"};
+    }
+    await page.waitForTimeout(500);
+  }while(Date.now()<end);
+  throw Error("未核实新增草稿，只续查草稿箱");
+}

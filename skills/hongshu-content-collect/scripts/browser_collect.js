@@ -1,5 +1,6 @@
 const {execFileSync} = require('node:child_process');
-const {mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync} = require('node:fs');
+const {mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync} = require('node:fs');
+const {randomUUID} = require('node:crypto');
 const {homedir, tmpdir} = require('node:os');
 const {dirname, join, resolve} = require('node:path');
 const {setTimeout: wait} = require('node:timers/promises');
@@ -64,10 +65,10 @@ function persistentAppDir() {
 }
 
 function dedicatedChromeProfiles(stamp) {
-    const home = homedir();
-    const persistent = join(persistentAppDir(), 'chrome-profile');
-    const legacy = join(home, '.cache', 'chrome-devtools-mcp', 'chrome-profile');
-    return [...new Set([stamp?.chrome_profile, persistent, legacy].filter(Boolean))];
+    const root = persistentAppDir();
+    let recorded;
+    try { recorded = JSON.parse(readFileSync(join(root, 'launcher-meta.json'), 'utf8'))?.profile; } catch {}
+    return [...new Set([stamp?.chrome_profile, join(root, 'chrome-profile'), recorded].filter(Boolean))];
 }
 
 function browserError(code, message) {
@@ -273,7 +274,7 @@ async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background 
     }
     const call = socketCaller(socket);
     const tabGuard = `(() => {
-        const bad = /^(?:bytedance|snssdk\\d*|aweme|xhsdiscover|bilibili|weixin|zhihu):/i;
+        const bad = /^(?:bytedance|snssdk\\d*|aweme|xhsdiscover|bilibili|weixin):/i;
         const mute = m => { if (m && 'muted' in m) { try { m.muted = true; m.volume = 0; } catch {} } };
         const origPlay = HTMLMediaElement.prototype.play;
         HTMLMediaElement.prototype.play = function(...a) { mute(this); return origPlay.apply(this, a); };
@@ -327,9 +328,6 @@ function pageGate() {
         const rect = el.getBoundingClientRect();
         return el.getClientRects().length > 0 && rect.width >= 120 && rect.height >= 80;
     });
-    if (href === 'about:blank' || (!text && !document.querySelector('img,video,iframe,canvas'))) {
-        return {gate: 'blank_page', href};
-    }
     if (/(?:^|\/)website-login\/error(?:\/|$)/i.test(location.pathname)) {
         return {gate: 'site_restricted', href, detail: text.split(/\r?\n/).filter(Boolean).slice(0, 2).join('：')};
     }
@@ -337,6 +335,28 @@ function pageGate() {
         || visibleBlocking('.captcha_verify_container, #captcha_container, .red-captcha, [id*="captcha"], [class*="captcha"], iframe[src*="captcha"], iframe[src*="verify"], iframe[src*="secsdk"]')) {
         return {gate: 'needs_verification', href};
     }
+    if (/(?:^|\.)xiaohongshu\.com$/i.test(location.hostname)) {
+        const login = window.__INITIAL_STATE__?.user?.loggedIn;
+        const loggedOut = (login?.value ?? login) === false;
+        const profile = /^\/user\/profile\/[a-f0-9]{24}\/?$/i.test(location.pathname);
+        const note = '#noteContainer, .note-container, .note-content, .note-detail-mask';
+        const limit = '电脑设备登录超限';
+        const dialogs = '[role="dialog"], [aria-modal="true"], .login-modal, .login-container, [class*="login-mask"], #login-pannel';
+        const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+        if (text.includes(limit) && [...document.querySelectorAll('h1,h2,h3,[role="heading"],p,span,div')].some(el => !el.closest(note) && !el.querySelector(note) && visible(el)
+            && (el.closest(dialogs) || (profile && loggedOut)) && /^电脑设备登录超限(?:[，,。！!]?请重新登录)?$/.test((el.innerText || '').replace(/\s+/g, '')))) {
+            return {gate: 'needs_login', href, detail: limit + '，可能与其他浏览器同号互挤'};
+        }
+        if (profile && loggedOut) {
+            const root = document.querySelector('#userPostedFeeds, .user-posted-feeds')
+                || document.querySelector('section.note-item a.cover[href]')?.closest('.feeds-container');
+            const cards = [...(root?.querySelectorAll('section.note-item') || [])].filter(visible);
+            if (cards.length && cards.every(card => !card.getAttribute('data-note-id')?.trim())) {
+                return {gate: 'needs_login', href, detail: '小红书主页仅显示未登录预览'};
+            }
+        }
+    }
+    if (href === 'about:blank' || (!text && !document.querySelector('img,video,iframe,canvas'))) return {gate: 'blank_page', href};
     if (/(?:^|\/)(?:login|signin|passport)(?:\/|$)/i.test(location.pathname)
         || visibleBlocking('.login-modal, .login-container, [class*="login-mask"], #login-pannel, [data-e2e="login-modal"]')
         || (douyin && [...document.querySelectorAll('[role="dialog"], [class*="login"], [id*="login"], [class*="modal"]')].some(el => {
@@ -377,6 +397,7 @@ function accountStep(platform, home, advance) {
     const textOf = node => node?.textContent?.trim() || '';
     const metric = value => /^\d+(?:\.\d+)?\s*[万亿wWkK]?$/.test(value) ? value : '';
     const records = [];
+    let playCounts = false;
     for (const link of root.querySelectorAll(postLink)) {
         if (!link.getClientRects().length) continue;
         const url = new URL(link.href, location.href);
@@ -389,6 +410,7 @@ function accountStep(platform, home, advance) {
             || link.innerText.split('\n').map(s => s.trim()).find(s => s && !metric(s)) || '';
         const like = xhs ? card.querySelector('.like-wrapper .count') : card.querySelector('[data-e2e="video-like-count"], [aria-label^="点赞"], .author-card-user-video-like');
         const likes = metric(textOf(like)) || metric(like?.getAttribute('aria-label')?.replace(/^点赞\s*/, '') || '');
+        if (!xhs && !like && card.querySelector('[aria-label^="播放量"], [data-e2e="video-play-count"]')?.getClientRects().length) playCounts = true;
         const coverSrc = xhs ? (card.querySelector('a.cover img[src]')?.src || '') : '';
         const coverUrl = /^https:\/\//.test(coverSrc) ? coverSrc : '';
         records.push({
@@ -408,7 +430,7 @@ function accountStep(platform, home, advance) {
         node.childElementCount === 0 && node.getClientRects().length
         && /^[-—–\s]*(?:你到底啦[！!~～]?|没有更多(?:作品|笔记)?(?:了)?|已经到底了|THE\s+END)[-—–\s]*$/i.test(textOf(node)));
     if (advance && records.length) scroller.scrollTop += Math.max(1, Math.floor(scroller.clientHeight * 0.8));
-    return {records, count, accountName: accountName || null, end, endText};
+    return {records, count, accountName: accountName || null, end, endText, playCounts, scrollHeight: scroller.scrollHeight};
 }
 
 function playerEvidence(platform, targetHost, expectedId) {
@@ -555,7 +577,14 @@ function playerEvidence(platform, targetHost, expectedId) {
 
 function save(path, result) {
     mkdirSync(dirname(path), {recursive: true});
-    writeFileSync(path, JSON.stringify(result, null, 2) + '\n', {mode: 0o600});
+    const temp = join(dirname(path), '.' + randomUUID() + '.tmp');
+    try {
+        writeFileSync(temp, JSON.stringify(result, null, 2) + '\n', {flag: 'wx', mode: 0o600});
+        renameSync(temp, path);
+    } catch (error) {
+        if (error.code !== 'EEXIST') try { unlinkSync(temp); } catch {}
+        throw error;
+    }
 }
 
 async function gateReply(tab, gate, extra = {}) {
@@ -569,7 +598,8 @@ async function gateReply(tab, gate, extra = {}) {
         tab_id: tab.id,
         tab_kept_open: true,
         url: gate.href,
-        message: isLogin ? '请在刚打开的页面完成登录，确认后再带原标签页继续' : '需要你完成平台验证，完成后再带原标签页继续',
+        ...(gate.detail ? {detail: gate.detail} : {}),
+        message: [gate.detail, isLogin ? '请在刚打开的页面完成登录，确认后再带原标签页继续' : '需要你完成平台验证，完成后再带原标签页继续'].filter(Boolean).join('。'),
         ...extra,
     };
 }
@@ -683,17 +713,20 @@ async function collect(tab, address, platform, mode, output, limit) {
         batch = {source: {url: address.href, column: '账号作品', observed_at: new Date().toISOString(), evidence: '主页作品卡片'}, records: []};
     }
     const captured = new Map(batch.records.map(item => [item.id, item]));
-    const checkpoint = complete => {
+    const checkpoint = (complete, reason) => {
         batch.records = [...captured.values()].slice(0, limit || undefined);
-        batch.coverage = {...batch.coverage, complete, observed: batch.records.length};
+        batch.coverage = {...batch.coverage, complete, observed: batch.records.length, reason};
         save(output, batch);
     };
     let stableEnd = 0;
     let stale = 0;
-    let reached = false;
-    let retriedServiceError = false;
+    let reached = false, reason = 'step_limit', scrollHeight = 0;
+    let retriedServiceError = false, observedRecords = false, playCounts = false;
     for (let step = 0; step < 350; step++) {
         const page = await tab.evaluate(accountStep, platform, {host: address.hostname, path: expectedPath}, true);
+        observedRecords ||= Boolean(page.records?.length);
+        playCounts ||= Boolean(page.playCounts);
+        const previousCount = captured.size;
         let changed = false;
         for (const item of page.records || []) {
             const old = captured.get(item.id);
@@ -703,12 +736,20 @@ async function collect(tab, address, platform, mode, output, limit) {
         }
         if (page.accountName && !batch.source.account_name) batch.source.account_name = page.accountName;
         if (page.count) batch.coverage = {...batch.coverage, displayed: Number(page.count)};
-        stableEnd = !changed && page.end && page.records?.length ? stableEnd + 1 : 0;
-        stale = changed ? 0 : stale + 1;
-        reached = Boolean(limit && captured.size >= limit) || stableEnd >= 3 && (
-            batch.coverage?.displayed ? captured.size >= batch.coverage.displayed : page.endText
-        );
-        if (changed || reached) checkpoint(reached);
+        const grew = page.scrollHeight > scrollHeight;
+        scrollHeight = page.scrollHeight ?? scrollHeight;
+        const displayed = batch.coverage?.displayed;
+        stableEnd = captured.size === previousCount && !grew && page.end && page.records?.length ? stableEnd + 1 : 0;
+        stale = changed || grew ? 0 : stale + 1;
+        if (limit && captured.size >= limit) reason = 'limit_reached';
+        else if (stableEnd >= 3 && displayed && captured.size >= displayed) reason = 'count_reached';
+        else if (stableEnd >= 3 && !displayed && page.endText) reason = 'explicit_end';
+        reached = reason !== 'step_limit';
+        if (reached && limit && !observedRecords) {
+            const blocked = pageInterruption(tab, await tab.evaluate(pageGate));
+            if (blocked) { checkpoint(false); return blocked; }
+        }
+        if (changed || reached) checkpoint(reached, reached ? reason : undefined);
         if (reached) break;
         if (stale >= 4) {
             const gated = await tab.evaluate(pageGate);
@@ -725,179 +766,106 @@ async function collect(tab, address, platform, mode, output, limit) {
                 return await gateReply(tab, gated, captured.size ? {partial_count: batch.records.length, path: output} : {});
             }
         }
-        if (stale >= 12) break;
-        await wait(changed ? 550 : 750);
+        if (stableEnd >= 5 && !displayed && !page.endText) { reason = 'bottom_stable'; break; }
+        if (stale >= 12 && (!page.end || !page.records?.length || stableEnd >= 3)) {
+            reason = stableEnd >= 3 ? 'bottom_stable' : 'stalled_before_bottom';
+            break;
+        }
+        await wait(changed && !stableEnd ? 550 : 750);
+    }
+    const finalGate = !reached && await tab.evaluate(pageGate);
+    if (finalGate) {
+        const blocked = pageInterruption(tab, finalGate, !captured.size);
+        if (blocked) {
+            if (captured.size) checkpoint(false);
+            return {...await blocked, ...(captured.size ? {partial_count: batch.records.length, path: output} : {})};
+        }
     }
     if (!captured.size) {
-        const finalGate = await tab.evaluate(pageGate);
-        if (finalGate.gate === 'needs_login' || finalGate.gate === 'needs_verification') return await gateReply(tab, finalGate);
-        if (finalGate.gate === 'site_restricted') throw new Error('页面被平台限制访问：' + (finalGate.detail || '安全限制'));
         if (finalGate.gate === 'service_error') throw new Error('页面提示' + finalGate.detail + '，请稍后重试或在专用浏览器刷新确认');
         if (finalGate.gate === 'blank_page') throw new Error('页面为空白页，未能加载目标主页');
         throw new Error('账号作品栏未加载或无法确认主页身份');
     }
-    batch.coverage = {...batch.coverage, complete: reached, observed: batch.records.length};
+    batch.coverage = {...batch.coverage, complete: reached, observed: batch.records.length, reason};
+    const {displayed} = batch.coverage;
+    const observed = `实收 ${batch.records.length}`;
+    const bottomCount = displayed ? `实收 ${batch.records.length}/${displayed} 条，未达到页面显示总数` : observed + ' 条，平台未提供全量证明';
+    const message = reached ? '已完成本次采集范围，直接保存、按要求排序并导出。'
+        : reason === 'bottom_stable' ? `已到页面底部且连续无新增。${bottomCount}。直接保存并导出，无需重跑或开页探查。`
+        : `${reason === 'step_limit' ? '达到单次扫描上限' : '未确认触底，连续无进展'}。${observed} 条，先保存并交付已有结果。`;
+    const cardLikesAbsent = platform === 'douyin' && batch.records.length > 0 && batch.records.every(missingLikes);
+    if (cardLikesAbsent) batch.notes = {...(typeof batch.notes === 'string' ? {general: batch.notes} : batch.notes),
+        likes: playCounts ? '作品卡片未显示点赞，观察到播放量控件' : '作品卡片未显示点赞'};
     save(output, batch);
     return {
+        ...(cardLikesAbsent ? {card_likes_absent: true} : {}),
         status: reached ? 'complete' : 'partial', browser_connected: true, page_accessible: true, platform_logged_in: null,
-        count: batch.records.length, ...(batch.source.account_name ? {account_name: batch.source.account_name} : {}), path: output,
+        reason, message, coverage: batch.coverage, count: batch.records.length, ...(batch.source.account_name ? {account_name: batch.source.account_name} : {}), path: output,
     };
 }
 
-function zhihuPage(input) {
-    const url = new URL(input);
-    if (url.protocol !== 'https:' || url.username || url.password) {
-        throw new Error('请使用正常桌面网页里的知乎回答或专栏 HTTPS 直链');
-    }
-    const ans = /^\/question\/(\d+)\/answer\/(\d+)\/?$/.exec(url.pathname);
-    if (/(?:^|\.)zhihu\.com$/.test(url.hostname) && ans) {
-        return {url, kind: 'answer', itemId: ans[2]};
-    }
-    const col = /^\/p\/(\d+)\/?$/.exec(url.pathname);
-    if (url.hostname === 'zhuanlan.zhihu.com' && col) {
-        return {url, kind: 'zhuanlan', itemId: col[1]};
-    }
-    throw new Error('知乎仅支持具体回答链接（/question/<问题ID>/answer/<回答ID>）或专栏文章链接（zhuanlan.zhihu.com/p/<ID>）');
+const missingLikes = row => row.likes_display == null || String(row.likes_display).trim() === '';
+
+function likeBatch(path) {
+    const batch = JSON.parse(readFileSync(path, 'utf8'));
+    const home = new URL(batch?.source?.url || 'about:blank');
+    if (!Array.isArray(batch?.records) || Object.hasOwn(batch, 'payload_sha256') || platformOf(home) !== 'douyin'
+        || home.protocol !== 'https:' || home.port || home.username || home.password || !homePattern.douyin.test(home.pathname)
+        || batch.records.some(row => {
+            if (typeof row?.id !== 'string' || !/^\d{15,22}$/.test(row.id)) return true;
+            const url = new URL(row.url);
+            return platformOf(url) !== 'douyin' || url.protocol !== 'https:' || url.port || url.username || url.password
+                || workId(url, 'douyin') !== row.id;
+        })) throw new Error('补点赞只接受普通抖音主页过程批次及同篇作品链接');
+    return {batch, home};
 }
 
-function zhihuArticleEvidence(kind, expectedId) {
-    const bodyText = (document.body?.innerText || '').trim();
-    if (bodyText.startsWith('{') && bodyText.includes('"error"')) {
-        try {
-            const parsed = JSON.parse(bodyText);
-            if (parsed?.error) {
-                return {error_code: String(parsed.error.code || ''), error_message: String(parsed.error.message || '')};
+async function collectLikes(tab, path, deadline) {
+    const {batch, home} = likeBatch(path);
+    const todo = batch.records.filter(missingLikes);
+    const unread = [];
+    let filled = 0, saved = 0;
+    const checkpoint = () => {
+        if (filled !== saved) { save(path, batch); saved = filled; }
+    };
+    const stats = () => ({path, filled, remaining: todo.length - filled, unread_ids: unread,
+        unread_count: unread.length, not_attempted: todo.length - filled - unread.length});
+    const hasTime = () => Date.now() + 20000 < deadline; // 留出两次浏览器调用和关页的时间。
+    try {
+        for (const row of todo) {
+            if (!hasTime()) break;
+            home.searchParams.set('modal_id', row.id);
+            let read = '';
+            try {
+                const nav = await tab.call('Page.navigate', {url: home.href});
+                for (let i = 0; !nav.errorText && i < 16 && hasTime(); i++) {
+                    await wait(180);
+                    read = await tab.evaluate((origin, path, id) => {
+                        if (location.origin !== origin || location.pathname.replace(/\/$/, '') !== path
+                            || new URLSearchParams(location.search).get('modal_id') !== id) return '';
+                        const el = document.querySelector('[data-e2e="feed-active-video"][data-e2e-vid="' + id + '"] [data-e2e="video-player-digg"]');
+                        if (!el?.getClientRects().length) return '';
+                        return [el.innerText, el.getAttribute('aria-label')].map(s => (s || '').trim().replace(/^点赞\s*[：:]?\s*/, ''))
+                            .find(s => /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?\s*[万亿kw]?$/i.test(s)) || '';
+                    }, home.origin, home.pathname.replace(/\/$/, ''), row.id);
+                    if ((read || i >= 4) && hasTime()) {
+                        const blocked = pageInterruption(tab, await tab.evaluate(pageGate));
+                        if (blocked) { checkpoint(); return {...await blocked, ...stats()}; }
+                    }
+                    if (read && hasTime()) break;
+                    read = '';
+                }
+            } catch (error) {
+                if (error.message !== '浏览器动作超时') throw error;
+                read = '';
             }
-        } catch {}
-    }
-    const extractBody = rich => {
-        if (!rich) return '';
-        const clone = rich.cloneNode(true);
-        for (const el of clone.querySelectorAll('script, style, noscript, .LinkCard-backdrop')) el.remove();
-        for (const fig of clone.querySelectorAll('figure')) {
-            const cap = (fig.querySelector('figcaption')?.textContent || '').trim();
-            const p = document.createElement('p');
-            p.textContent = cap ? `[此处原文有图片：${cap}]` : '[此处原文有图片]';
-            fig.replaceWith(p);
+            if (!read) { unread.push(row.id); continue; }
+            row.likes_display = read;
+            row.evidence = {...row.evidence, likes: '主页作品弹层点赞'};
+            if (++filled % 8 === 0) checkpoint();
         }
-        for (const img of clone.querySelectorAll('img')) {
-            const alt = (img.getAttribute('alt') || '').trim();
-            img.replaceWith(document.createTextNode(alt ? `[${alt}]` : '[此处原文有图片]'));
-        }
-        const blockTags = new Set(['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'ul', 'ol', 'pre', 'figure', 'section', 'article', 'hr', 'table']);
-        const blocks = [];
-        const textOf = node => node.innerText || node.textContent || '';
-        const add = value => {
-            const paragraph = value.replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').trim();
-            if (paragraph) blocks.push(paragraph);
-        };
-        let inline = '';
-        for (const node of clone.childNodes) {
-            if (node.nodeType === 3) inline += node.nodeValue || '';
-            if (node.nodeType !== 1) continue;
-            const tag = node.tagName.toLowerCase();
-            if (!blockTags.has(tag)) {
-                inline += tag === 'br' ? '\n' : textOf(node);
-                continue;
-            }
-            add(inline);
-            inline = '';
-            if (tag === 'ul' || tag === 'ol') {
-                const items = [...node.querySelectorAll(':scope > li')].map((li, idx) =>
-                    (tag === 'ol' ? `${idx + 1}. ` : '- ') + textOf(li).replace(/\s+/g, ' ').trim()
-                ).filter(item => item.length > 2);
-                if (items.length) blocks.push(items.join('\n'));
-            } else add(textOf(node));
-        }
-        add(inline);
-        return (blocks.length ? blocks.join('\n\n') : (clone.innerText || clone.textContent || '').trim()).replace(/\n{3,}/g, '\n\n').trim();
-    };
-    const parseDate = (isoMeta, timeText) => {
-        const mIso = /^(\d{4}-\d{2}-\d{2})/.exec(isoMeta || '');
-        const pubMatch = /发布于\s*(\d{4}-\d{2}-\d{2})/.exec(timeText || '');
-        if (pubMatch) return {published: pubMatch[1], date_kind: 'published'};
-        if (mIso) return {published: mIso[1], date_kind: 'published'};
-        const editMatch = /编辑于\s*(\d{4}-\d{2}-\d{2})/.exec(timeText || '');
-        if (editMatch) return {published: '', date_kind: 'edited', edited_display: editMatch[1]};
-        return {published: '', date_kind: 'unknown'};
-    };
-    const parseVotes = (metaVal, btnText) => {
-        if (metaVal && /^\d+$/.test(metaVal.trim())) return metaVal.trim();
-        const m = /(\d+(?:\.\d+)?\s*[万亿wWkK]?)/.exec((btnText || '').replace(/,/g, ''));
-        return m ? m[1].replace(/\s+/g, '') : '';
-    };
-    const article = kind === 'zhuanlan';
-    if (article && !location.pathname.replace(/\/$/, '').endsWith('/p/' + expectedId)) return null;
-    const root = article ? document.querySelector('.Post-Main, article')
-        : [...document.querySelectorAll('.AnswerItem, .ContentItem')].find(el => {
-            if (el.getAttribute('name') === expectedId) return true;
-            const metaUrl = el.querySelector('meta[itemprop="url"]')?.getAttribute('content') || '';
-            if (metaUrl.replace(/\/$/, '').endsWith('/answer/' + expectedId)) return true;
-            try { return String(JSON.parse(el.getAttribute('data-zop') || '{}').itemId || '') === expectedId; }
-            catch { return false; }
-        });
-    if (!root) return null;
-    const expandBtn = !article && [...root.querySelectorAll('button')].find(b => /阅读全文|展开阅读全文/.test((b.textContent || '').trim()));
-    if (expandBtn) {
-        expandBtn.click();
-        return {expanding: true};
-    }
-    const body = extractBody(root.querySelector(article ? '.Post-RichTextContainer .RichText, .Post-RichText, .RichText' : '.RichContent-inner .RichText, .RichText'));
-    if (!body) return null;
-    const cleanInline = s => String(s || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
-    const heading = article ? root.querySelector('h1.Post-Title, h1') : document.querySelector('h1.QuestionHeader-title, .QuestionHeader-title');
-    const title = cleanInline(heading?.textContent || document.title.replace(article ? /\s*[-_|｜]\s*知乎\s*$/ : /\s*-\s*知乎\s*$/, ''));
-    const authorEl = root.querySelector(article ? '.AuthorInfo-name, .Post-Author .UserLink-link, meta[itemprop="name"]' : '.AuthorInfo-name .UserLink-link, .AuthorInfo-name');
-    const author = cleanInline(authorEl?.textContent || root.querySelector(article ? 'meta[itemprop="name"]' : '.AuthorInfo meta[itemprop="name"]')?.getAttribute('content') || '');
-    const timeText = (root.querySelector(article ? '.ContentItem-time, .Post-NormalSub' : '.ContentItem-time')?.textContent || '').trim();
-    return {
-        url: article ? location.href : location.href.split(/[?#]/)[0],
-        platform: '知乎', content_type: '图文', item_id: expectedId, title, author,
-        ...parseDate(root.querySelector('meta[itemprop="dateCreated"]')?.getAttribute('content'), timeText),
-        like_count: parseVotes(root.querySelector('meta[itemprop="upvoteCount"]')?.getAttribute('content'),
-            root.querySelector('.VoteButton--up, button[aria-label*="赞同"]')?.textContent || ''),
-        body,
-    };
-}
-
-async function collectZhihuArticle(tab, target, output) {
-    for (let attempt = 0; attempt < 16; attempt++) {
-        const result = await tab.evaluate(zhihuArticleEvidence, target.kind, target.itemId);
-        if (result?.expanding) {
-            await wait(600);
-            continue;
-        }
-        if (result?.error_code) {
-            return {
-                status: 'site_restricted',
-                browser_connected: true,
-                page_accessible: false,
-                error_code: result.error_code,
-                detail: result.error_message || `知乎返回错误码 ${result.error_code}`,
-                signin_url: 'https://www.zhihu.com/signin?next=' + encodeURIComponent(target.url.pathname),
-                url: target.url.href,
-            };
-        }
-        if (result?.body && result.item_id === target.itemId) {
-            save(output, result);
-            return {
-                status: 'ready', browser_connected: true, page_accessible: true,
-                item_id: result.item_id, title: result.title, author: result.author,
-                published: result.published, like_count: result.like_count, body_length: result.body.length,
-                path: output,
-            };
-        }
-        if (attempt >= 5) {
-            const blocked = pageInterruption(tab, await tab.evaluate(pageGate));
-            if (blocked) return blocked;
-        }
-        await wait(500);
-    }
-    const finalGate = await tab.evaluate(pageGate);
-    const blocked = pageInterruption(tab, finalGate, false);
-    if (blocked) return blocked;
-    if (finalGate.gate === 'blank_page') throw new Error('页面为空白页，未能加载目标知乎页面');
-    throw new Error('未能锁定目标知乎回答/专栏正文（未匹配指定 ID）');
+        return {status: filled === todo.length ? 'complete' : 'partial', ...stats()};
+    } finally { checkpoint(); }
 }
 
 async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
@@ -1106,14 +1074,23 @@ async function main() {
         const info = await chromeEndpoint();
         return visitTab(info, '', null, true, strictBackground, 0, tab => verifyBrowser(tab, info, resolve(arg1), arg2 || ''));
     }
-    const covers = mode === 'covers';
+    const covers = mode === 'covers', likes = mode === 'likes';
+    const deadline = Date.now() + 480000;
+    if (likes) {
+        if (!arg1 || arg2 || ids.length) throw new Error('用法：browser_collect.js likes <过程批次.json> [--tab <tabId>]');
+        const {batch} = likeBatch(resolve(arg1));
+        if (!batch.records.some(missingLikes)) {
+            console.log(JSON.stringify({status: 'complete', path: resolve(arg1), filled: 0, remaining: 0, unread_count: 0, unread_ids: [], not_attempted: 0}));
+            return;
+        }
+    }
     if (covers) {
         if (!arg1 || !arg2 || !ids.length) {
             throw new Error('用法：browser_collect.js covers <批次JSON> <输出目录> --ids <id1,id2,...> [--batch-size 16]');
         }
     } else {
-        if (!['list', 'media', 'article'].includes(mode) || !arg1 || !arg2 || (arg3 && (mode !== 'list' || !/^[1-9]\d*$/.test(arg3)))) {
-            throw new Error('用法：browser_collect.js probe | verify <凭证.json> [URL] | list|media|article <网页链接> <输出 JSON> [条数] [--tab <tabId>] | covers <批次JSON> <输出目录> --ids <id1,id2>');
+        if (!likes && (!['list', 'media'].includes(mode) || !arg1 || !arg2 || (arg3 && (mode !== 'list' || !/^[1-9]\d*$/.test(arg3))))) {
+            throw new Error('用法：browser_collect.js probe | verify <凭证.json> [URL] | list|media <网页链接> <输出 JSON> [条数] [--tab <tabId>] | covers <批次JSON> <输出目录> --ids <id1,id2> | likes <过程批次.json>');
         }
         const notReady = requireMachineReady();
         if (notReady) {
@@ -1123,15 +1100,15 @@ async function main() {
         }
     }
     const info = await chromeEndpoint();
-    const article = mode === 'article', media = mode === 'media';
-    const target = covers ? null : article ? zhihuPage(arg1) : await webPage(arg1, mode);
-    const background = article || media || strictBackground;
+    const media = mode === 'media';
+    const target = covers || likes ? null : await webPage(arg1, mode);
+    const background = !likes && (media || strictBackground);
     const releaseLock = background ? () => {} : await acquireActiveTabLock(mode);
     try {
-        const output = covers ? null : resolve(arg2);
-        await visitTab(info, tabId, target?.url, background, strictBackground || media, article ? 750 : 650, tab => {
+        const output = likes ? resolve(arg1) : covers ? null : resolve(arg2);
+        await visitTab(info, tabId, target?.url, background, strictBackground || media, 650, tab => {
+            if (likes) return collectLikes(tab, output, deadline);
             if (covers) return renderCoverSheets(tab, arg1, arg2, ids, batchSize);
-            if (article) return collectZhihuArticle(tab, target, output);
             return collect(tab, target.url, target.platform, mode, output, Number(arg3) || null);
         });
     } finally { releaseLock(); }

@@ -17,10 +17,10 @@
 | 技能名称 | 目录与说明 | 版本 | 核心用途 | 适用平台 / 输入 |
 |---|---|---|---|---|
 | **洪树 · 口喷式写作** | [skills/hongshu-talk-to-write](skills/hongshu-talk-to-write/SKILL.md) | `0.0.5` | 保住原汁原味口语感，去啰嗦、顺逻辑并单独列核查结果 | 语音转写稿 / 口述文字 |
-| **洪树 · 一键采集** | [skills/hongshu-content-collect](skills/hongshu-content-collect/SKILL.md) | `0.8.1` | 采集作品选题清单，并将视频/图文/文章转为干净 Markdown | 抖音 / B站 / 小红书 / 微信公众号 / 知乎 |
+| **洪树 · 一键采集** | [skills/hongshu-content-collect](skills/hongshu-content-collect/SKILL.md) | `0.9.0` | 采集作品选题清单，并将视频/图文/文章转为干净 Markdown | 抖音 / B站 / 小红书 / 微信公众号 |
 | **洪树 · 一键拆号** | [skills/hongshu-account-analysis](skills/hongshu-account-analysis/SKILL.md) | `0.0.5` | 深度分析单账号内容主题、产品、用户反馈、人群与人设 | 公开自媒体账号（搭配一键采集或已有文稿） |
-| **洪树 · 一键图文** | [skills/hongshu-social-graphics](skills/hongshu-social-graphics/SKILL.md) | `0.12.0` | 自动匹配 5 种版式，先出预览图再导出 2160×2880 高清图文与文案 | 小红书 / 小绿书 / 抖音 |
-| **洪树 · 一键分发** | [skills/hongshu-cross-post](skills/hongshu-cross-post/SKILL.md) | `0.6.0` | 跨平台批量发布视频和图文、定时预约、公众号发表或存草稿 | 抖音 / 视频号 / 小红书 / B站 / 微信公众号 |
+| **洪树 · 一键图文** | [skills/hongshu-social-graphics](skills/hongshu-social-graphics/SKILL.md) | `0.12.2` | 自动匹配 5 种版式，先出预览图再导出 2160×2880 高清图文与文案 | 小红书 / 小绿书 / 抖音 |
+| **洪树 · 一键分发** | [skills/hongshu-cross-post](skills/hongshu-cross-post/SKILL.md) | `0.7.0` | 跨平台批量发布视频和图文、定时预约、公众号发表或存草稿 | 抖音 / 视频号 / 小红书 / B站 / 微信公众号 |
 
 ---
 
@@ -109,11 +109,11 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 📄 完整说明：[skills/hongshu-content-collect/SKILL.md](skills/hongshu-content-collect/SKILL.md)
 
-自动把抖音、B站、小红书、公众号和知乎的视频图文提炼成干净的逐字稿和文稿，顺手打好标签，批量存进你的素材库或知识库，平时攒灵感特别好用。
+自动把抖音、B站、小红书和公众号的视频图文提炼成干净的逐字稿和文稿，顺手打好标签，批量存进你的素材库或知识库，平时攒灵感特别好用。
 
 - **两类任务**：
   - **作品选题清单**：沿账号作品栏采集、去重并导出汇总表（记录标题、点赞、形式与链接）。
-  - **内容录入成稿**：提取视频音频并本地语音转写为完整逐字稿（支持按需开启多人对话声纹识别），或忠实抓取图文、公众号文章与知乎回答，统一输出含 7 项属性的标准化 Markdown 文件。
+  - **内容录入成稿**：提取视频音频并本地语音转写为完整逐字稿（支持按需开启多人对话声纹识别），或忠实抓取图文与微信公众号文章，统一输出含 7 项属性的标准化 Markdown 文件。
 - **去重与增量**：按平台 + 作品 ID 自动判重，支持按批指定最新或新增篇数，也支持维护已有文稿元数据。
 
 **直接对 AI 这样说：**

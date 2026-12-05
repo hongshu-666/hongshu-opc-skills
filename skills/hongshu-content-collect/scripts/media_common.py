@@ -6,6 +6,7 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
+import errno
 import hashlib
 import html
 import json
@@ -26,7 +27,12 @@ from zoneinfo import ZoneInfo
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
 PLATFORM_REFERERS = {"douyin": "https://www.douyin.com/", "xiaohongshu": "https://www.xiaohongshu.com/", "bilibili": "https://www.bilibili.com/"}
 PLATFORM_ORIGINS = {"douyin": "https://www.douyin.com", "xiaohongshu": "https://www.xiaohongshu.com", "bilibili": "https://www.bilibili.com"}
-VALID_PLATFORMS = {"抖音", "B站", "小红书", "微信公众号", "知乎"}
+# Optional rules come from the installed skill tree, never from a job input or the user's environment.
+NOTE_PLATFORMS = tuple(
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted(Path(__file__).resolve().parents[1].glob("*/*/platform.json"))
+)
+VALID_PLATFORMS = {"抖音", "B站", "小红书", "微信公众号"} | {rule["name"] for rule in NOTE_PLATFORMS}
 MULTI_SPEAKER_RE = re.compile(r"对谈|访谈|专访|对话|连麦|采访|问答|街访|帮粉丝|播客|嘉宾|主持人|共创")
 BAD_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 CONTROL_WS_RE = re.compile(r"[\u200b-\u200f\ufeff]")
@@ -37,7 +43,8 @@ ACCOUNT_MENTION = rf"@(?!{PRONOUN_MENTION})([^{MENTION_BOUNDARY}]+)"
 TRAILING_ATTACH_RE = re.compile(rf"(?:[\s，,、|｜\-—]*(?:#[^\s#]+|(?<![A-Za-z0-9._-]){ACCOUNT_MENTION}))+\s*$")
 CJK_BEFORE_INLINE_MENTION_RE = re.compile(rf"(?<=[\u4e00-\u9fff])\s+(?={ACCOUNT_MENTION})")
 INLINE_MENTION_RE = re.compile(rf"(?<![A-Za-z0-9._-]){ACCOUNT_MENTION}(?:\s+(?=[\u4e00-\u9fff，。！？!?；;：:、]))?")
-TRAILING_SITE_RE = re.compile(r"\s*[-_|｜]\s*(?:抖音|小红书|哔哩哔哩|bilibili|知乎)\s*$", re.I)
+SITE_NAMES = ("抖音", "小红书", "哔哩哔哩", "bilibili", *(rule["title_suffix"] for rule in NOTE_PLATFORMS))
+TRAILING_SITE_RE = re.compile(r"\s*[-_|｜]\s*(?:" + "|".join(map(re.escape, SITE_NAMES)) + r")\s*$", re.I)
 LEADING_JUNK_RE = re.compile(r"^[，,、|｜\-—\s:：;；]+")
 TRAILING_JUNK_RE = re.compile(r"[，,、|｜\-—\s:：;；]+$")
 SILENCE_HALLUCINATION_RE = re.compile(
@@ -101,10 +108,15 @@ def dedicated_chrome_profile() -> Path:
     recorded = _recorded_env().get("chrome_profile")
     if recorded and Path(recorded).is_dir():
         return Path(recorded)
-    legacy = Path.home() / ".cache/chrome-devtools-mcp/chrome-profile"
-    if legacy.is_dir():
-        return legacy
-    return persistent_app_dir() / "chrome-profile"
+    app_dir = persistent_app_dir()
+    meta = app_dir / "launcher-meta.json"
+    try:
+        saved_profile = read_json(meta).get("profile")
+    except (OSError, ValueError, AttributeError):
+        saved_profile = None
+    if saved_profile and Path(saved_profile).is_dir():
+        return Path(saved_profile)
+    return app_dir / "chrome-profile"
 
 
 def dedicated_chrome_launcher() -> Path:
@@ -175,11 +187,22 @@ def env_browser_launcher(chrome_path: str = "", launch: bool = False, node_path:
     app_dir = persistent_app_dir()
     profile = dedicated_chrome_profile()
     launcher = dedicated_chrome_launcher()
-    app_dir.mkdir(parents=True, exist_ok=True)
-    profile.mkdir(parents=True, exist_ok=True)
+    base = {"launcher": str(launcher), "profile": str(profile), "chrome": chrome, "port": 0}
+    try:
+        app_dir.mkdir(parents=True, exist_ok=True)
+        profile.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        denial = exc
+        if not isinstance(exc, PermissionError) and exc.errno == errno.EEXIST and exc.filename:
+            try:
+                os.stat(exc.filename)
+            except OSError as probe_error:
+                denial = probe_error
+        if isinstance(denial, PermissionError) or denial.errno in (errno.EACCES, errno.EPERM):
+            return {"status": "needs_permission", **base, "message": "当前会话缺少访问采集浏览器目录的权限"}
+        return {"status": "launcher_build_failed", **base, "message": f"未能准备专用采集浏览器目录：{safe_error(exc)}"}
     meta_path = app_dir / "launcher-meta.json"
     meta = {"chrome": chrome, "profile": str(profile), "port": 0}
-    base = {"launcher": str(launcher), "profile": str(profile), "chrome": chrome, "port": 0}
     system = platform.system()
     existing_meta = read_json(meta_path) if meta_path.is_file() else None
     static_match = isinstance(existing_meta, dict) and all(existing_meta.get(k) == v for k, v in meta.items())
@@ -367,14 +390,10 @@ def work_identity(url: str) -> tuple[str, ...]:
         part = q.get("p", ["1"])
         if m and len(part) == 1 and part[0].isdigit() and int(part[0]) > 0:
             return ("bilibili", m[1], str(int(part[0])))
-    if host in ("zhihu.com", "www.zhihu.com"):
-        m = re.fullmatch(r"/question/\d+/answer/(\d+)/?", path)
-        if m:
-            return ("zhihu-answer", m[1])
-    if host == "zhuanlan.zhihu.com":
-        m = re.fullmatch(r"/p/(\d+)/?", path)
-        if m:
-            return ("zhihu-article", m[1])
+    for rules in NOTE_PLATFORMS:
+        for rule in rules["identities"]:
+            if host in rule["hosts"] and (match := re.fullmatch(rule["path"], path)):
+                return (rule["kind"], match[1])
     if host == "mp.weixin.qq.com":
         keys = ("__biz", "mid", "idx")
         if path.rstrip("/") == "/s" and all(len(q.get(k, [])) == 1 for k in keys):
@@ -1469,7 +1488,7 @@ def yaml_line(key: str, value) -> str:
     return f"{key}:" if value is None or value == "" else f"{key}: {json.dumps(value, ensure_ascii=False)}"
 
 
-def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False) -> dict:
+def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False, filename_suffix: str = "") -> dict:
     """Validate reviewed body and save canonical 7-field Markdown note with readback verification."""
     if platform not in VALID_PLATFORMS:
         raise ValueError(f"平台必须为 {sorted(VALID_PLATFORMS)} 之一")
@@ -1532,7 +1551,8 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
             shutil.copy2(target, backup_dir / "replaced.md")
     else:
         safe_name = BAD_FILENAME_RE.sub("_", final_title).strip(" .") or work_id or "未命名"
-        base = f"{fname_date:%y.%m.%d}-{safe_name}"
+        safe_suffix = BAD_FILENAME_RE.sub("_", filename_suffix).strip(" .")
+        base = f"{fname_date:%y.%m.%d}-{safe_name}" + (f"-{safe_suffix}" if safe_suffix else "")
         target = output_dir / f"{base}.md"
         suffix = 2
         while target.exists():
@@ -1794,6 +1814,7 @@ def _cli_main() -> int:
         parser.add_argument("--verified-silence", action="store_true")
         args = parser.parse_args()
         meta = read_json(args.meta)
+        work_identity(meta["url"])
         draft_text = Path(meta["draft"]).read_text(encoding="utf-8") if meta.get("draft") and Path(meta["draft"]).is_file() else None
         content_type = meta.get("content_type") or "图文"
         result = save_standard_note(
@@ -1803,6 +1824,7 @@ def _cli_main() -> int:
             work_id=str(meta.get("id") or ""), draft_text=draft_text, is_transcript=(content_type == "视频"),
             clean_title_flag=bool(meta.get("clean_title", True)), backup_dir=args.meta.resolve().parent,
             verified_silence=bool(args.verified_silence or meta.get("verified_silence")),
+            filename_suffix=str(meta.get("filename_suffix") or ""),
         )
 
     elif command == "env":

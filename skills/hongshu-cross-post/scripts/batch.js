@@ -45,12 +45,14 @@ function publicView(id,state,plan) {
       result=receipt.verified===true && receipt.scheduledAt
         ? "已核实定时发布 · "+receipt.scheduledAt : "预约分钟待核实";
     }
+    if(receipt?.location)result+=" · "+receipt.location;
     if(receipt?.note)result=(result?result+"；":"")+receipt.note;
-    return {key,account:plan?.rows.find(t=>t.key===key)?.account,state:r.state,result,next:r.next||""};
+    const target=plan?.rows.find(t=>t.key===key);
+    return {key,account:target?.account,action:r.receipt?.action||target?.action,state:r.state,result,next:r.next||""};
   });
   return {batchId:id,status:state.status,active:state.active,reason:state.reason,
     ...(["failed","paused","partial","interrupted"].includes(state.status)?{resumeCommand:"run --resume "+id}:{}),
-    warnings:plan?.warnings||[],preferences:(plan?.rows||[]).filter(t=>Object.keys(t.applied).length).map(t=>({key:t.key,account:t.account,values:t.applied})),results};
+    warnings:[...(plan?.warnings||[]),...(state.warnings||[])],preferences:(plan?.rows||[]).filter(t=>Object.keys(t.applied).length).map(t=>({key:t.key,account:t.account,values:t.applied})),results};
 }
 async function status(id){
   const dir=batchDir(id),input=await read(path.join(dir,"input.json"));
@@ -130,6 +132,11 @@ async function work(id,mode,attempt) {
               if(assets && assetHash(assets)!==t.signature)throw Error("素材已变化，请核对该项");
               const result=await executeJob(r.session,structuredClone(t.job),{
                 execution:t.execution && structuredClone(t.execution),assets,context:ctx,recover:op==="recover",
+                onWarning:async warning=>{
+                  const entry=t.key+" "+warning;
+                  state.warnings??=[];
+                  if(!state.warnings.includes(entry)){state.warnings.push(entry);await checkpoint();}
+                },
                 beforeSubmit:async()=>{
                   r.state="submitting";await checkpoint();
                 }
@@ -195,19 +202,19 @@ async function preview(file){
   const input=JSON.parse(await readFile(file,"utf8"));
   const snap=await preferenceSnapshot(input), plan=await makePlan(input,snap);
   return withLease("profile",async()=>{
-    const ctx=await launch({visible:false}), results=[];
+    const ctx=await launch({visible:false}), results=[], warnings=[...plan.warnings];
     try{
       const keeper=ctx.pages()[0]||await backgroundTab(ctx);
       for(const t of plan.rows){
         try{
           const assets=await readAssets(pair(t.job));
-          const ready=await executeJob(randomUUID(),structuredClone(t.job),{execution:structuredClone(t.execution),assets,context:ctx,preview:true});
+          const ready=await executeJob(randomUUID(),structuredClone(t.job),{execution:structuredClone(t.execution),assets,context:ctx,preview:true,onWarning:w=>warnings.push(t.key+" "+w)});
           results.push({key:t.key,account:t.account,state:"previewed",title:ready.title,scheduledAt:ready.scheduledAt,images:ready.images,proof:ready.proof?.file});
         }catch(e){results.push({key:t.key,account:t.account,state:e.handoff?.status==="needs_user"?"needs_login":"failed",reason:message(e)});}
         finally{for(const tab of ctx.pages())if(tab!==keeper)await tab.close().catch(()=>{});}
       }
     }finally{await ctx.close();}
-    return {preview:true,warnings:plan.warnings,preferences:plan.rows.filter(t=>Object.keys(t.applied).length).map(t=>({key:t.key,account:t.account,values:t.applied})),results};
+    return {preview:true,warnings,preferences:plan.rows.filter(t=>Object.keys(t.applied).length).map(t=>({key:t.key,account:t.account,values:t.applied})),results};
   });
 }
 export async function command(cmd,args){

@@ -4,7 +4,8 @@ import {home,backgroundTab} from "./runtime.js";
 import {save,read,availableSubmission,reserveSubmission} from "./control.js";
 import {photoEntry,photoIdentity} from "./photo-entry.js";
 import {actualTitle,preparePhoto,verifyCopy,checkImages} from "./photo-form.js";
-import {openList,keys,rowKey,newRow,submitButton,socialReceipt,mpReceipt} from "./photo-receipt.js";
+import {openList,keys,rowKey,newRow,submitButton,socialReceipt,mpReceipt,xhsDraftBaseline,saveXhsDraft,xhsDraftReceipt} from "./photo-receipt.js";
+import {assetHash} from "./plan.js";
 import {digest} from "./material.js";
 import {capture} from "./evidence.js";
 
@@ -19,16 +20,19 @@ export async function verifyPhotoHome(ctx,t,s){
   return value;
 }
 
-export async function runPhotoTarget({ctx,id,job,out},s,cmd){
+export async function runPhotoTarget({ctx,id,job,out,onWarning},s,cmd){
   const {key,t,assets:m,approval}=s,k=t.platform;
   s.list??=await backgroundTab(ctx);
-  const marker=path.join(home,"submissions",digest(["photo",k,s.identity,m.signature])+".json");
+  const xhsDraft=k==="xhs" && t.action==="draft";
+  const fingerprint=xhsDraft?["photo-draft",k,s.identity,assetHash(m)]:["photo",k,s.identity,m.signature];
+  const marker=path.join(home,"submissions",digest(fingerprint)+".json");
   let record=await read(marker);
   const eligible=r=>availableSubmission(r,id);
   if(cmd.op==="prepare"){
     if(!eligible(record))throw Error("该素材已有提交记录，先查原回执");
     if(s.edit)await s.edit.close();s.prepared=null;
-    await openList(s.list,t);s.baseline=await keys(s.list,t,m);
+    if(xhsDraft)s.baseline=await xhsDraftBaseline(s.list,m,onWarning);
+    else {await openList(s.list,t);s.baseline=await keys(s.list,t,m);}
     s.edit=await photoEntry(ctx,k,s.identity,s.home);s.home=null;
     const images=await preparePhoto(s.edit,t,m);
     s.images=images;s.previous=record;s.prepared=digest([approval,key,images]);return {prepared:s.prepared,account:s.identity,title:actualTitle(t,m),images};
@@ -36,20 +40,30 @@ export async function runPhotoTarget({ctx,id,job,out},s,cmd){
   if(cmd.op==="submit"){
     if(!s.prepared||cmd.approval!==approval||cmd.seen?.[key]!==s.prepared||!eligible(record))throw Error("成稿核对值不匹配或已经尝试提交");
     await verifyCopy(s.edit,t,m,s.images);await checkImages(s.edit,k,m);
-    const out0=await submitButton(s.edit,t,async(act=t.action)=>{
-      record={state:"uncertain",platform:k,action:act,account:s.identity,title:actualTitle(t,m),media:"photo",session:id,approval,testBatch:job.testBatch,started:Date.now(),baseline:act===t.action?s.baseline:[],...(s.images?.skipped?{note:s.images.skipped}:{})};
+    const reserve=async(act=t.action)=>{
+      const originalNote=s.images?.skipped;
+      const note=xhsDraft?originalNote?.replace("已按普通笔记发出","已按普通笔记存草稿"):originalNote;
+      record={state:"uncertain",platform:k,action:act,account:s.identity,title:actualTitle(t,m),media:"photo",session:id,approval,testBatch:job.testBatch,started:Date.now(),baseline:act===t.action?s.baseline:[],...(note?{note}:{})};
       await reserveSubmission(marker,id,s.previous,record);
-    });
-    if(out0?.needsQr){
-      if(record?.session===id){record={...record,state:"needs_user"};await save(marker,record);}
-      const e=Error(out0.message);e.handoff={status:"needs_user",message:out0.message,requiresVisibleLogin:true,pageKept:false};throw e;
+    };
+    if(xhsDraft)await saveXhsDraft(s.edit,reserve);
+    else {
+      const out0=await submitButton(s.edit,t,reserve);
+      if(out0?.needsQr){
+        if(record?.session===id){record={...record,state:"needs_user"};await save(marker,record);}
+        const e=Error(out0.message);e.handoff={status:"needs_user",message:out0.message,requiresVisibleLogin:true,pageKept:false};throw e;
+      }
+      if(out0?.fallback){record={...record,fallback:out0.fallback,fallbackAppmsgid:out0.appmsgid};await save(marker,record);}
+      await s.edit.waitForTimeout(1200);
     }
-    if(out0?.fallback){record={...record,fallback:out0.fallback,fallbackAppmsgid:out0.appmsgid};await save(marker,record);}
-    await s.edit.waitForTimeout(1200);
   }else if(cmd.op!=="recover")throw Error("未知图文动作");
   if(!record||record.approval!==approval)throw Error("没有本批提交记录");
   if(record.state!=="uncertain" && !(cmd.op==="recover"&&record.state==="receipt"&&cmd.refreshProof===true))return record;
   const action=record.action||t.action, target={...t,action};
+  if(xhsDraft){
+    const proof=await xhsDraftReceipt(s.list,target,m,record,out,id);
+    await save(marker,{...record,...proof,state:"receipt"});return proof;
+  }
   await openList(s.list,target);
   const fb=k==="mp"&&action==="draft"&&record.fallbackAppmsgid?s.list.locator(`.weui-desktop-card[data-appid="${record.fallbackAppmsgid}"]`):null;
   const row=fb&&await fb.waitFor({timeout:15000}).then(()=>true,()=>false)?fb.getByText(actualTitle(t,m),{exact:true}).filter({visible:true}).first():await newRow(s.list,target,m,record);

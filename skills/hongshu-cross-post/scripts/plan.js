@@ -10,13 +10,13 @@ import {validateFields,platformBody} from "./editor.js";
 
 const prefsFile=path.join(home,"preferences.json");
 const supported={photo:["douyin","xhs","mp"], video:["douyin","xhs","channels","bilibili"]};
-const prefKeys={"douyin-photo":["music","declaration","includeTitle"],"xhs-photo":["original"],"mp-photo":["action"]};
+const prefKeys={"douyin-photo":["music","declaration","includeTitle"],"xhs-photo":["original","action"],"mp-photo":["action"]};
 
 function checkedPrefs(scope, values) {
   if (!values || Array.isArray(values) || typeof values!=="object") throw Error("偏好需要 JSON 对象");
   for (const [key,v] of Object.entries(values)) {
     if (!prefKeys[scope]?.includes(key)) throw Error("该平台不支持偏好 "+key);
-    if (key==="action" && v!=="draft") throw Error("公众号偏好只可记住存草稿");
+    if (key==="action" && v!=="draft") throw Error("发布动作偏好只可记住存草稿");
     if (["original","includeTitle"].includes(key) && typeof v!=="boolean") throw Error("偏好需要 true 或 false");
     if (key==="declaration" && (typeof v!=="string" || !v.trim())) throw Error("声明需为平台选项原文");
     if (key==="music" && !(typeof v==="string" && v.trim() || v && typeof v.title==="string" && v.title.trim())) throw Error("配乐缺曲名");
@@ -27,6 +27,11 @@ function applyItemChoices(target,item,scope){
   const t={...target};
   for(const field of prefKeys[scope]||[])if(!Object.hasOwn(t,field) && Object.hasOwn(item,field))t[field]=item[field];
   return t;
+}
+function usablePrefs(choices,saved,scope,scheduled){
+  return Object.fromEntries(Object.entries(saved).filter(([field])=>
+    !Object.hasOwn(choices,field) && !(scope==="xhs-photo" && field==="action" && scheduled)
+  ));
 }
 export async function pref([op="show",scope,json]) {
   if(!["show","set","clear"].includes(op))throw Error("pref show | set | clear");
@@ -75,7 +80,8 @@ export async function preferenceSnapshot(input) {
       const key=JSON.stringify([scope,account]);
       snap.preferences[key]=saved[key]||{};
       const choices=applyItemChoices(t,item,scope);
-      const values=Object.fromEntries(Object.entries(snap.preferences[key]).filter(([field])=>!Object.hasOwn(choices,field)));
+      const scheduled=(choices.scheduleAt??item.scheduleAt??input.scheduleAt)!=null || input.mode==="scheduled";
+      const values=usablePrefs(choices,snap.preferences[key],scope,scheduled);
       if(Object.keys(values).length)snap.effective.push({key:(index+1)+"-"+scope,account,values});
     }
   }
@@ -99,16 +105,19 @@ export async function makePlan(input,snapshot=undefined) {
       if(!supported[type].includes(k)||used.has(k))throw Error(key+" 平台重复或不支持此体裁");used.add(k);
       if([item.scheduleAt,input.scheduleAt,t.scheduleAt].some(v=>v!=null&&typeof v!=="string"))throw Error(key+" 预约时刻无效");
       const inherited=t.scheduleAt??item.scheduleAt??input.scheduleAt;
-      const at=k==="mp"?null:inherited;
+      const xhsDraft=scope==="xhs-photo" && t.action==="draft";
+      const at=k==="mp" || xhsDraft ? null : inherited;
+      if(xhsDraft && t.scheduleAt!=null)throw Error(key+" 同一目标不能同时存草稿和预约");
       if(k==="mp" && (t.scheduleAt!=null || (inherited!=null && t.action!=="draft")))throw Error(key+" 公众号预约未接入，仅可明确挂存草稿");
-      if((input.mode==="scheduled" && k!=="mp" || t.action==="schedule") && !at)throw Error(key+" 缺少预约时间");
+      if((input.mode==="scheduled" && k!=="mp" && !xhsDraft || t.action==="schedule") && !at)throw Error(key+" 缺少预约时间");
       const binding=snapshot ? snapshot.accounts[k] : await read(path.join(home,"accounts",k+".json"));
       const account=t.account?.value||binding?.display;
       if(!account)throw Error(key+" 首次使用请先核对并绑定账号");
       if(t.account && binding?.display && t.account.value!==binding.display)throw Error(key+" 账号与本机绑定不符");
       const accountId=k==="bilibili"?(t.account?.selfPath||"/"+(binding?.uid||"")):account;
-      const saved=checkedPrefs(scope,preferences[JSON.stringify([scope,account])]||{}), applied={};
-      for(const [f,v] of Object.entries(saved))if(!Object.hasOwn(t,f)){t[f]=v;applied[f]=v;}
+      const saved=checkedPrefs(scope,preferences[JSON.stringify([scope,account])]||{});
+      const applied=usablePrefs(t,saved,scope,inherited!=null || input.mode==="scheduled");
+      Object.assign(t,applied);
       if(applied.original===true)t.originalFromPref=true;
       t.account=!photo || at ? await boundAccount(k,t.account||{value:account}) : {value:account};
       if(k==="bilibili"){
@@ -117,7 +126,7 @@ export async function makePlan(input,snapshot=undefined) {
       }
       const rawAction=t.action??(k==="mp"?(input.testBatch?"draft":"broadcast"):at?"schedule":"publish");
       const action=k==="mp"&&rawAction==="publish"?"broadcast":rawAction;
-      if(k==="mp"?!["draft","broadcast"].includes(action):action!==(at?"schedule":"publish"))throw Error(key+" 动作与预约意图冲突");
+      if(k==="mp"?!["draft","broadcast"].includes(action):action!==(at?"schedule":"publish") && !(scope==="xhs-photo" && action==="draft" && !at))throw Error(key+" 动作与预约意图冲突");
       if(action==="broadcast"&&input.testBatch)throw Error("测试批次公众号仅存草稿");
       t.action=action;
       if(!photo){
