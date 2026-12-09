@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import unicodedata
 from pathlib import Path
@@ -495,38 +496,65 @@ class InfographicLayout:
         draw_tracked(draw, self.font(32, 'sans'), name, l, fy+42, 7, p['muted'])
         draw_tracked(draw, self.font(32, 'sans'), f'{physical:02d} / {total:02d}', r, fy+42, 5, p['muted'], right=True)
 
-    def cover_page(self, total):
+    def _cover_layout(self):
         p, spec = self.p, self.spec
         lines = spec['title_lines']
         semantic_lines(lines, '图解封面title_lines须为1至2行非空语义标题。')
-        im = Image.new('RGB', (W, H), p['paper'])
-        d = ImageDraw.Draw(im)
-        self.frame(d, 1, total, cover=True)
         l, r = p['left'], p['right']
+
+        def ink_bounds(text, face):
+            left, top, right, bottom = face.getbbox(text, anchor='ls', **self.lang)
+            # The font box includes advance space, notably before fullwidth opening punctuation.
+            pad = face.size
+            x, baseline = pad-left, pad-top
+            width = max(right, math.ceil(mixed_width(face, text, self.lang)))-left+2*pad
+            mask = Image.new('L', (width, bottom-top+2*pad))
+            draw_mixed(ImageDraw.Draw(mask), x, baseline, text, face, 255, self.lang)
+            box = mask.getbbox()
+            if not box:
+                raise ValueError('图解封面标题或副题须含可见文字。')
+            return box[0]-x, box[1]-baseline, box[2]-x, box[3]-baseline
+
         for size in range(262, 90, -2):
             face = self.font(size, 'bold')
-            if max(mixed_width(face, t, self.lang) for t in lines) <= r-l:
+            boxes = [ink_bounds(t, face) for t in lines]
+            widths = [b[2]-b[0] for b in boxes]
+            if max(widths) <= r-l:
                 break
+        else:
+            raise ValueError('图解封面标题超出版心，请调整断行。')
         step = round(308*size/262)
-        base = 340-face.getbbox(lines[0], anchor='ls', **self.lang)[1]
-        bottom = base
-        for i, text in enumerate(lines):
-            b = base+i*step
-            draw_mixed(d, l, b, text, face, p['ink'] if i == 0 else p['accent'], self.lang)
-            bottom = b+face.getbbox(text, anchor='ls', **self.lang)[3]
+        base = 340-boxes[0][1]
+        rows = [(text, l-box[0], base+i*step) for i, (text, box) in enumerate(zip(lines, boxes))]
+        bottom = max(y+box[3] for (_, _, y), box in zip(rows, boxes))
         subtitle = spec.get('cover_subtitle', '')
         if not isinstance(subtitle, str):
             raise ValueError('cover_subtitle须为文字；空字符串关闭副题。')
-        if subtitle:
+        sub_row, pt = None, bottom+92
+        if subtitle.strip():
             sub_face = self.fit_font(subtitle, 'regular', 46, r-l, 30)
-            d.text((l, bottom+58), subtitle, font=sub_face, fill='#68645C', anchor='lt', **self.lang)
-            pt = max(1060, bottom+168)
-        else:
-            pt = max(960, bottom+96)
-        pb = 2644
+            sl, st, sr, sb = ink_bounds(subtitle, sub_face)
+            if sr-sl > r-l:
+                raise ValueError('图解封面副题超出版心。')
+            sub_base = bottom+58-st
+            sub_row = (subtitle, l-sl, sub_base, sub_face)
+            pt = sub_base+sb+76
+        return face, rows, widths, sub_row, (l, pt, r, 2644)
+
+    def cover_page(self, total):
+        p, spec = self.p, self.spec
+        face, rows, _, sub_row, (l, pt, r, pb) = self._cover_layout()
+        im = Image.new('RGB', (W, H), p['paper'])
+        d = ImageDraw.Draw(im)
+        self.frame(d, 1, total, cover=True)
+        for i, (text, x, y) in enumerate(rows):
+            draw_mixed(d, x, y, text, face, p['ink'] if i == 0 else p['accent'], self.lang)
+        if sub_row:
+            text, x, y, sub_face = sub_row
+            draw_mixed(d, x, y, text, sub_face, '#68645C', self.lang)
         im.paste(fit_image(spec['cover'], (r-l, pb-pt), spec.get('cover_crop')), (l, pt))
         d.rectangle((l, pt, r-1, pb-1), outline='#DFD9CE', width=2)
-        return im, dict(kind='cover', physical_page=1, title_size=size, photo_box=[l, pt, r, pb], photo_source=spec['cover'])
+        return im, dict(kind='cover', physical_page=1, title_size=face.size, photo_box=[l, pt, r, pb], photo_source=spec['cover'])
 
     def wrap_paragraphs(self, paragraphs, width, size, step, p_gap):
         face = self.font(size, 'regular')
@@ -1724,7 +1752,8 @@ _BAR_VAL_RE = re.compile(
 _ARABIC_MENTION_RE = re.compile(
     r'(¥|￥|\$)?[ \t]*(' + _NUM_TOK + r')(?:[ \t]*([百千万亿kKwW])(\d)?)?\+?[ \t]*(' + _UNIT_PAT + r')?'
 )
-_CN_PCT_RE = re.compile(r'百分之([零〇一二两三四五六七八九十百千万点]+)')
+_CN_PCT_NUM = r'[零〇一二两三四五六七八九十百千万点]+'
+_CN_PCT_RE = re.compile(rf'百分之({_CN_PCT_NUM})(?:[ \t]*[到至~～-][ \t]*(?:百分之)?({_CN_PCT_NUM}))?')
 _CN_NUM_RE = re.compile(r'([一二两三四五六七八九十百千万亿]{1,8})[ \t]*(' + _UNIT_PAT + r')?')
 _HEADER_UNIT_RE = re.compile(r'[（(]\s*(' + _UNIT_PAT + r')\s*[）)]')
 
@@ -1818,20 +1847,31 @@ def cn_to_num(text):
 def extract_numeric_mentions(text):
     mentions = []
     s = str(text or '')
+    percent_spans = []
     for m in _CN_PCT_RE.finditer(s):
-        v = cn_to_num(m.group(1))
-        if v is not None:
-            mentions.append((m.group(0), v, '%', m.start(), m.end()))
+        percent_spans.append(m.span())
+        for group, start in ((1, m.start()), (2, m.start(2))):
+            v = cn_to_num(m.group(group))
+            if v is not None:
+                end = m.end(group)
+                mentions.append((s[start:end], v, '%', start, end))
+    previous_percent_end = None
     for m in _ARABIC_MENTION_RE.finditer(s):
         sym, num_s, scale, tail_digit, unit_s = m.groups()
+        unit, start = _norm_unit(sym, unit_s), m.start()
+        if (unit == '%' and num_s.startswith('-') and previous_percent_end is not None
+                and not s[previous_percent_end:start].strip()):
+            # A hyphen between adjacent percentages separates the endpoints.
+            num_s, start = num_s[1:], m.start(2)+1
         val = float(num_s.replace(',', ''))
         if scale:
             mult = _SCALE_MAP[scale]
             val = (val + int(tail_digit) / 10.0) * mult if (tail_digit and '.' not in num_s) else val * mult
-        mentions.append((m.group(0), val, _norm_unit(sym, unit_s), m.start(), m.end()))
+        mentions.append((s[start:m.end()], val, unit, start, m.end()))
+        previous_percent_end = m.end() if unit == '%' else None
     for m in _CN_NUM_RE.finditer(s):
         raw_cn, unit_s = m.group(1), m.group(2)
-        if m.start() > 0 and s[max(0, m.start()-3):m.start()].endswith('百分之'):
+        if any(start <= m.start() < end for start, end in percent_spans):
             continue
         if len(raw_cn) == 1 and not unit_s and raw_cn in ('十', '百', '千', '万', '亿'):
             continue
@@ -1965,6 +2005,8 @@ def prepare_spec(spec_file, apply_gallery=True, commit_gallery=True):
     reuse = spec.get('reuse_body', [])
     if reuse and mode == '备忘录':
         raise ValueError('备忘录不支持reuse_body，须按当前原文整套重排。')
+    if reuse and mode == '图解' and spec.get('pages'):
+        raise ValueError('图解仅支持换封面时用reuse_body复用全部正文，不能同时传入pages。')
     if reuse:
         record = Path(spec.get('reuse_record', Path(reuse[0]).parent/'制作记录.json'))
         if record.is_file():
@@ -1983,6 +2025,8 @@ def prepare_spec(spec_file, apply_gallery=True, commit_gallery=True):
             spec['reuse_record'] = str(record.resolve())
         elif mode == '长文' and not spec.get('blocks'):
             raise ValueError('复用正文请提供原制作记录reuse_record。')
+        if mode == '图解' and 'cover' not in spec and not spec.get('gallery_request'):
+            raise ValueError('图解使用reuse_body换封面时须提供封面照片。')
     config, personal = load_personal(spec, spec_file.parent)
     apply_personal(spec, mode, config, personal)
     if apply_gallery:
@@ -1994,13 +2038,20 @@ def prepare_spec(spec_file, apply_gallery=True, commit_gallery=True):
 def _validate_diagram_spec(spec):
     errors, warnings = [], []
     pages = spec.get('pages', [])
+    cover_offset = int('cover' in spec or bool(spec.get('gallery_request')))
     prev_kind = None
     for idx, page in enumerate(pages, 1):
         upper = page.get('upper', [])
         lower = page.get('lower', [])
+        paragraphs = upper+lower
+        matched = False
         for phrase in page.get('marks', []):
-            if not any(phrase in para for para in upper+lower):
+            if phrase and any(phrase in para for para in paragraphs):
+                matched = True
+            else:
                 errors.append(f'图解第{idx}页强调短语不存在: {phrase!r}')
+        if not matched and any(para.strip() for para in paragraphs):
+            warnings.append(f'第{idx+cover_offset}页图解正文漏标：未命中高亮。')
         diag = page.get('diagram')
         if diag is None and page.get('image'):
             diag = {'kind': 'image', 'image': page['image']}
@@ -2017,7 +2068,7 @@ def _validate_diagram_spec(spec):
         else:
             prev_kind = None
     expected = str(spec.get('image_text') or spec.get('source_text') or '').strip()
-    if pages and expected and not spec.get('reuse_body'):
+    if pages and expected:
         actual = ''.join(p for page in pages for p in (page.get('upper', []) + page.get('lower', [])))
         exp_n, act_n = re.sub(r'\s+', '', expected), re.sub(r'\s+', '', actual)
         if act_n != exp_n:
@@ -2047,6 +2098,12 @@ def check_spec(spec_file):
             d_errs, d_warns = _validate_diagram_spec(spec)
             errors.extend(d_errs)
             warnings.extend(d_warns)
+            if has_cover:
+                face, _, widths, _, _ = info._cover_layout()
+                if face.size < 180:
+                    warnings.append(f'图解封面字号偏小（{face.size}px），建议按语义调整断行。')
+                if len(widths) == 2 and widths[0] > widths[1]*1.45:
+                    warnings.append('图解封面两行视觉宽度失衡（首行明显偏长），建议按语义调整断行。')
             h_map = {'versus': 390, 'columns': 390, 'timeline': 380, 'branch': 430,
                      'funnel': 470, 'cycle': 510, 'venn': 520, 'bars': 520, 'image': 460}
             width, usable = (W - 144) - 144, 2690 - 404
@@ -2171,8 +2228,12 @@ def render(spec_file, output, preview=False):
         result.update(paragraph_separator=text.separator,
                       body_size=text.p['size'], profile=mode, parameters=text.p, title=text.title_record,
                       font_engine='RAQM' if RAQM else 'BASIC')
+    reused_images = []
+    for path in reuse:
+        with Image.open(path, formats=['PNG']) as source:
+            reused_images.append(ImageOps.exif_transpose(source).convert('RGB'))
     if preview:
-        images = [im for _, im, _ in produced] + [load_image(path) for path in reuse]
+        images = [im for _, im, _ in produced] + reused_images
         if len(images) > 18:
             warnings.append(f'共 {len(images)} 页，已超过小红书单篇 18 张上限，发布小红书建议精简或拆分。')
         preview_im = build_overview_image(images, mode)
@@ -2194,11 +2255,17 @@ def render(spec_file, output, preview=False):
         im.save(target)
         result['pages'].append(dict(actual, file=str(target), pixels=list(im.size)))
         images.append(im)
-    for path in reuse:
-        im = load_image(path)
-        result['pages'].append(dict(kind='body', file=path, pixels=list(im.size), reused=True,
+    reused_files = []
+    for physical, (path, im) in enumerate(zip(reuse, reused_images), len(produced)+1):
+        target = output/f'{theme}-{mode}-{version}-{physical:02d}.png'
+        shutil.copyfile(path, target)
+        reused_files.append(str(target))
+        result['pages'].append(dict(kind='body', physical_page=physical, file=str(target), pixels=list(im.size), reused=True,
                                     source_record=spec.get('reuse_record')))
         images.append(im)
+    if reused_files:
+        spec['reuse_body'] = reused_files
+        spec.pop('reuse_record', None)
     if len(images) > 1:
         build_overview_image(images, mode).save(output/'总览.png')
     copy_body = str(spec.get('publish_copy') or spec.get('source_text') or '').strip()
@@ -2219,7 +2286,7 @@ def render(spec_file, output, preview=False):
     spec['result'] = result
     (output/'制作记录.json').write_text(json.dumps(spec, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
     return dict(
-        output=str(output), mode=mode, images_written=len(produced), total_pages=len(images),
+        output=str(output), mode=mode, images_written=len(images), total_pages=len(images),
         body_size=result.get('body_size'), copy_file=result.get('copy_file'), warnings=warnings,
     )
 
