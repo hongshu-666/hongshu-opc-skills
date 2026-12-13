@@ -17,9 +17,9 @@
 | 技能名称 | 目录与说明 | 版本 | 核心用途 | 适用平台 / 输入 |
 |---|---|---|---|---|
 | **洪树 · 口喷式写作** | [skills/hongshu-talk-to-write](skills/hongshu-talk-to-write/SKILL.md) | `0.0.6` | 保住原汁原味口语感，去啰嗦、顺逻辑并单独列核查结果 | 语音转写稿 / 口述文字 |
-| **洪树 · 一键采集** | [skills/hongshu-content-collect](skills/hongshu-content-collect/SKILL.md) | `0.9.0` | 采集作品选题清单，并将视频/图文/文章转为干净 Markdown | 抖音 / B站 / 小红书 / 微信公众号 |
+| **洪树 · 一键采集** | [skills/hongshu-content-collect](skills/hongshu-content-collect/SKILL.md) | `0.12.0` | 采集作品选题清单，并将视频/图文/文章转为干净 Markdown | 抖音 / B站 / 小红书 / 微信公众号 |
 | **洪树 · 一键拆号** | [skills/hongshu-account-analysis](skills/hongshu-account-analysis/SKILL.md) | `0.0.5` | 深度分析单账号内容主题、产品、用户反馈、人群与人设 | 公开自媒体账号（搭配一键采集或已有文稿） |
-| **洪树 · 一键图文** | [skills/hongshu-social-graphics](skills/hongshu-social-graphics/SKILL.md) | `0.13.0` | 自动匹配 5 种版式，先出预览图再导出 2160×2880 高清图文与文案 | 小红书 / 小绿书 / 抖音 |
+| **洪树 · 一键图文** | [skills/hongshu-social-graphics](skills/hongshu-social-graphics/SKILL.md) | `0.17.0` | 自动匹配 6 种版式，先出预览图再导出高清图文与文案 | 小红书 / 小绿书 / 抖音 |
 | **洪树 · 一键分发** | [skills/hongshu-cross-post](skills/hongshu-cross-post/SKILL.md) | `0.8.0` | 跨平台批量发布视频和图文、定时预约、公众号发表或存草稿 | 抖音 / 视频号 / 小红书 / B站 / 微信公众号 |
 
 ---
@@ -147,7 +147,7 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 把文案发给它，会自动看懂内容帮你匹配合适的图文风格，也能展示多种风格样图让你挑。先出预览图确认，再导高清图并配好发布文案，非常适合搭配「一键分发」一起用。
 
-- **5 种实用版式自动匹配**：朋友圈截图风、电影字幕风、对比/流程/数值图解风、手机备忘录纯文字风、深度长文分页风。
+- **6 种实用版式自动匹配**：朋友圈截图风、电影字幕风、对比/流程/数值图解风、手机备忘录纯文字风、深度长文分页风、刊物排版风。
 - **先预览、再出高清**：首轮先生成轻量总览预览图确认版式、封面照和文案，确认后再导出 2160×2880 高清 PNG 与配套发布文案，且全程不改动你原本的核心文字语感。
 - **免浏览器纯本地渲染**：不依赖 Chrome，发来文字、文档或清晰截图即可开始。
 

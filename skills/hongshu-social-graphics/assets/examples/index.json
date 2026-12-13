@@ -30,6 +30,12 @@
       "label": "长文",
       "preview": "article/overview.webp",
       "materials": "完整文章；标题可提供或拟定后确认；封面照片用图库或指定"
+    },
+    {
+      "id": "刊物",
+      "label": "刊物",
+      "preview": "journal/overview.webp",
+      "materials": "完整文章（默认纯中文，明确要求中英对照可双语）；标题可提供或拟定后确认；封面优先 AI 叙事插画，亦兼容干净的横幅风景/人景照"
     }
   ]
 }

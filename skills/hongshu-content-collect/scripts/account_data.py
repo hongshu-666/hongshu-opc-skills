@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Local batches, checkpoints, and clean work-list export (Markdown/CSV); no browser/network."""
+"""Local batches, checkpoints, and clean work-list export (Markdown); no browser/network."""
 from __future__ import annotations
 
 import argparse
-import csv
 import datetime as dt
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -15,7 +13,7 @@ import sys
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from media_common import clean_topic_title, work_identity, yaml_line
+from media_common import clean_topic_title, read_json as load, yaml_line
 
 FIELDS = {"title": "title", "likes": "likes_display"}
 PLATFORMS = {"douyin": "抖音", "bilibili": "B站", "xiaohongshu": "小红书"}
@@ -27,10 +25,6 @@ def raw(value) -> bytes:
 
 def sha(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
-
-
-def load(path: Path | str):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 def write_file(path: Path, content: bytes, *, replace: bool = False) -> dict:
@@ -77,11 +71,11 @@ def date(row: dict, normalized: bool = True) -> str:
 
 
 def likes(value) -> tuple[float | None, bool]:
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([万亿kKwW]?)", str(value if value is not None else "").replace(",", "").strip())
+    match = re.fullmatch(r"((?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?)\s*([万亿kKwW]?)(\+?)", str(value if value is not None else "").strip())
     if not match:
         return (None, False)
     scale = {"": 1, "万": 10000, "亿": 100000000, "k": 1000, "w": 10000}[match[2].lower()]
-    return (float(match[1]) * scale, bool(match[2]))
+    return (float(match[1].replace(",", "")) * scale, bool(match[2] or match[3]))
 
 
 def merge(old: dict, update: dict) -> dict:
@@ -159,9 +153,22 @@ def has_published_date(row: dict) -> bool:
     return row.get("date_kind") == "published" and bool(date(row))
 
 
-def likes_key(row: dict) -> tuple[int, float]:
-    val = likes(row.get("likes_display"))[0]
-    return (1, val) if val is not None else (0, 0.0)
+def likes_key(row):
+    value = row.get("likes_display") if isinstance(row, dict) else row
+    count = likes(value)[0]
+    return (count if count is not None else -1, count is not None and str(value).rstrip().endswith("+"))
+
+
+def title_issue(title):
+    raw_title = str(title or "").strip()
+    text = clean_topic_title(raw_title)
+    if text in ("", "未知", "待补"):
+        return "空题"
+    if re.fullmatch(r".+于\d{8}发布的作品", text):
+        return "平台占位"
+    if len(text) >= 50 and (len(re.findall(r"[。！？!?；;]+", text)) >= 2 or raw_title.count("#") >= 3):
+        return "疑似长正文"
+    return ""
 
 
 def ordered(rows) -> list[dict]:
@@ -183,7 +190,7 @@ def ordered(rows) -> list[dict]:
     return result
 
 
-def choose(meta: dict, rows: dict, explicit: list[str] | None, sort_mode: str = "order", select_mode: str | None = None) -> list[dict]:
+def choose(meta: dict, rows: dict, explicit: list[str] | None, sort_mode: str = "likes", select_mode: str | None = None) -> list[dict]:
     count = meta.get("count")
     if meta.get("since") or meta.get("until"):
         if any(not has_published_date(r) for r in rows.values()):
@@ -198,10 +205,12 @@ def choose(meta: dict, rows: dict, explicit: list[str] | None, sort_mode: str = 
     else:
         items = list(rows.values())
         mode = select_mode or sort_mode
+        if not select_mode and mode == "likes" and not any(likes(r.get("likes_display"))[0] is not None for r in items):
+            mode = "order"
         if mode == "likes":
             if count and len(items) > count and any(likes(r.get("likes_display"))[0] is None for r in items):
                 raise ValueError("candidate likes unproven: confirm the ranking or explicitly select verified IDs")
-            chosen = sorted(ordered(items), key=likes_key, reverse=True)[:count]
+            chosen = sorted(items, key=likes_key, reverse=True)[:count]
         elif mode == "order":
             chosen = items[:count]
         else:
@@ -209,7 +218,7 @@ def choose(meta: dict, rows: dict, explicit: list[str] | None, sort_mode: str = 
                 raise ValueError("candidate publication dates unproven: use --select order or provide evidence-based selected_ids")
             chosen = ordered(items)[:count]
     if sort_mode == "likes":
-        return sorted(ordered(chosen), key=likes_key, reverse=True)
+        return sorted(chosen, key=likes_key, reverse=True)
     if sort_mode == "date":
         if any(not has_published_date(r) for r in chosen):
             raise ValueError("selected publication dates unproven for date sort: use --sort order or --sort likes")
@@ -217,7 +226,7 @@ def choose(meta: dict, rows: dict, explicit: list[str] | None, sort_mode: str = 
     return chosen
 
 
-def summary(meta: dict, rows: dict, config: dict, sort_mode: str = "order", select_mode: str | None = None) -> dict:
+def summary(meta: dict, rows: dict, config: dict, sort_mode: str = "likes", select_mode: str | None = None) -> dict:
     effective_sort = config.get("sort") or sort_mode
     effective_select = config.get("select") or select_mode
     selected = choose(meta, rows, config.get("selected_ids"), sort_mode=effective_sort, select_mode=effective_select)
@@ -254,14 +263,12 @@ def _first_collected_day(batches: list) -> str:
     return min(days).isoformat() if days else ""
 
 
-def render_list(result: dict, config: dict, fmt: str = "md", with_date: bool = False, clean_titles: bool = False, *, meta: dict | None = None, batches: list | None = None) -> tuple[bytes, list[dict]]:
+def render_list(result: dict, config: dict, with_date: bool = False, clean_titles: bool = False, *, meta: dict | None = None, batches: list | None = None) -> tuple[bytes, list[dict]]:
     rows = result["selected_records"]
     default_fields = ["序号", "选题"]
     if with_date:
         default_fields.append("日期")
-    if any(likes(row.get("likes_display"))[0] is not None for row in rows):
-        default_fields.append("点赞数")
-    fields = config.get("works_fields") or [*default_fields, "链接"]
+    fields = config.get("works_fields") or [*default_fields, "点赞数", "链接", "录入状态"]
     title_warnings, prepared_rows = [], []
     for i, row in enumerate(rows, 1):
         raw_title = str(row.get("title") or "未知")
@@ -272,19 +279,12 @@ def render_list(result: dict, config: dict, fmt: str = "md", with_date: bool = F
         source = "〔生成〕" if row.get("title_generated") else ""
         display_date = date(row, False) or "未知"
         cells = {
-            "序号": str(i), "选题": display_title + source,
+            "序号": str(i), "选题": display_title + source, "录入状态": "",
             "日期": display_date, "发布日期": display_date if row.get("date_kind") == "published" else "未知",
             "点赞数": str(row.get("likes_display") if row.get("likes_display") not in (None, "") else "未知"),
-            "链接": row["url"] if fmt == "csv" else f'[链接](<{row["url"]}>)',
+            "链接": f'[链接](<{row["url"]}>)',
         }
         prepared_rows.append({f: str(cells.get(f, row.get(f, "未知"))) for f in fields})
-
-    if fmt == "csv":
-        buf = io.StringIO()
-        writer = csv.DictWriter(buf, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(prepared_rows)
-        return buf.getvalue().encode("utf-8"), title_warnings
 
     lines: list[str] = []
     if meta:
@@ -299,128 +299,33 @@ def render_list(result: dict, config: dict, fmt: str = "md", with_date: bool = F
             yaml_line("采集日期", _first_collected_day(same_home)), yaml_line("原文链接", homepage),
             "---", "",
         ])
+        if author:
+            lines.extend([f"# {' '.join(author.split())}｜{PLATFORMS[meta['platform']]}作品清单", ""])
     lines.extend(["## 作品清单", "", "|" + "|".join(map(md_cell, fields)) + "|", "|" + "|".join("---" for _ in fields) + "|"])
-    lines.extend("|" + "|".join(md_cell(item[f]) for f in fields) + "|" for item in prepared_rows)
+    lines.extend("|" + "|".join("" if f == "录入状态" else md_cell(item[f]) for f in fields) + "|" for item in prepared_rows)
     return ("\n".join(lines) + "\n\n").encode("utf-8"), title_warnings
-
-
-def _list_index_path() -> Path:
-    return Path.home() / ".cache/reach-tools/work/list-index.json"
-
-
-def _record_list_index(list_path: Path, work_dir: Path, meta: dict, exported_ids: list[str] | None = None) -> None:
-    try:
-        idx_path = _list_index_path()
-        idx_path.parent.mkdir(parents=True, exist_ok=True)
-        data = json.loads(idx_path.read_text(encoding="utf-8")) if idx_path.is_file() else {}
-        if not isinstance(data, dict):
-            data = {}
-        data[str(list_path.resolve())] = {
-            "work_dir": str(work_dir.resolve()),
-            "platform": meta.get("platform", ""),
-            "homepage": meta.get("homepage", ""),
-            **({"exported_ids": exported_ids} if exported_ids is not None else {}),
-            "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        }
-        idx_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    except Exception:
-        pass
-
-
-def _platform_identity(url: str, platform: str) -> tuple[str, ...] | None:
-    try:
-        identity = work_identity(url)
-    except ValueError:
-        return None
-    return identity if identity[0] == platform else None
-
-
-def _list_cells(path: Path):
-    if path.suffix.lower() == ".csv":
-        with path.open("r", encoding="utf-8-sig", newline="") as fh:
-            for row in csv.DictReader(fh):
-                yield [str(row.get("链接") or row.get("原文链接") or "").strip()], str(row.get("选题") or row.get("标题") or "")
-        return
-    import source_list
-    lines = path.read_bytes().decode("utf-8-sig").splitlines(keepends=True)
-    first, last, labels, link_col = source_list.table(lines)
-    title_col = next((idx for idx, label in enumerate(labels) if label in ("选题", "标题")), None)
-    for line in lines[first + 2:last]:
-        parts, a, b = source_list.cells(line)
-        cells = parts[a:b]
-        yield re.findall(r"https?://[^\s<>\[\])]+", cells[link_col]), cells[title_col].replace("\\|", "|") if title_col is not None else ""
-
-
-def _extract_list_entries(list_path: Path, platform: str) -> list[tuple[tuple[str, ...], str, str]]:
-    path = list_path.resolve()
-    if not path.is_file():
-        raise ValueError(f"指定的清单文件不存在：{path}")
-    entries, seen = [], set()
-    for links, title in _list_cells(path):
-        candidates = [(identity, url) for url in links if (identity := _platform_identity(url, platform))]
-        if len(candidates) != 1:
-            continue
-        identity, url = candidates[0]
-        if identity not in seen:
-            clean = title.strip().removesuffix("〔生成〕").strip()
-            entries.append((identity, url, "" if clean == "未知" else clean))
-            seen.add(identity)
-    return entries
-
-
-def _lookup_list_work_dir(list_path: Path) -> Path:
-    idx_path = _list_index_path()
-    if idx_path.is_file():
-        try:
-            data = json.loads(idx_path.read_text(encoding="utf-8"))
-            entry = data.get(str(list_path.resolve())) if isinstance(data, dict) else None
-            if isinstance(entry, dict) and entry.get("work_dir"):
-                wd = Path(entry["work_dir"]).resolve()
-                if (wd / "run.json").is_file():
-                    return wd
-        except Exception:
-            pass
-    if (list_path.resolve().parent / "run.json").is_file():
-        return list_path.resolve().parent
-    raise ValueError("未找到该清单对应的过程缓存目录，请显式传入 --dir")
 
 
 def main() -> dict:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("init", "save", "status", "export", "write-report"))
+    parser.add_argument("command", choices=("init", "save", "status", "export"))
     parser.add_argument("--dir")
-    for option in ("homepage", "input", "config", "output", "for-list"):
+    for option in ("homepage", "input", "config", "output"):
         parser.add_argument("--" + option)
     parser.add_argument("--count", type=int)
     parser.add_argument("--platform", choices=tuple(PLATFORMS))
-    parser.add_argument("--task", choices=("list",), default="list")
     parser.add_argument("--since")
     parser.add_argument("--until")
-    parser.add_argument("--format", choices=("md", "csv"), default="md")
     parser.add_argument("--select", choices=("date", "likes", "order"))
-    parser.add_argument("--sort", choices=("likes", "date", "order"), default="order")
+    parser.add_argument("--sort", choices=("likes", "date", "order"), default="likes")
     parser.add_argument("--with-date", action="store_true")
     parser.add_argument("--clean-titles", action="store_true")
     parser.add_argument("--records", action="store_true")
     parser.add_argument("--replace", action="store_true", help="替换已获确认的同名清单")
     args = parser.parse_args()
-    if args.dir:
-        directory = Path(args.dir).expanduser().resolve()
-    elif args.for_list:
-        directory = _lookup_list_work_dir(Path(args.for_list).expanduser())
-    else:
-        raise ValueError("请提供 --dir（或用 --for-list 指定已导出的清单路径）")
-
-    if args.command == "write-report":
-        content = Path(args.input).read_bytes()
-        if not content.decode("utf-8").strip():
-            raise ValueError("nonempty UTF-8 report required")
-        path = Path(args.output).resolve()
-        if path.exists():
-            if path.read_bytes() != content:
-                raise ValueError("report exists with different content; choose a new name")
-            return {"path": str(path), "bytes": len(content), "sha256": sha(content), "already_saved": True}
-        return write_file(path, content)
+    if not args.dir:
+        parser.error("请提供 --dir")
+    directory = Path(args.dir).expanduser().resolve()
 
     if args.command == "init":
         if not args.platform:
@@ -448,6 +353,8 @@ def main() -> dict:
         if not isinstance(records, list) or not records or not all(source.get(k) for k in ("url", "column", "evidence")) or "observed_at" not in source:
             raise ValueError("source metadata and records required")
         url_check(source["url"], meta["platform"])
+        if homepage_key(source["url"]) != homepage_key(meta["homepage"]):
+            raise ValueError("批次主页与任务主页不符")
         if any(b["payload"] == payload for _p, b in batches):
             return {"already_saved": True, "durable_unique": len(rows)}
         proposed = dict(rows)
@@ -478,7 +385,7 @@ def main() -> dict:
         result.update(summary(meta, rows, config, sort_mode=args.sort, select_mode=args.select))
         if not args.output:
             raise ValueError("--output explicit destination required")
-        content, title_warnings = render_list(result, config, fmt=args.format, with_date=args.with_date, clean_titles=args.clean_titles, meta=meta, batches=batches)
+        content, title_warnings = render_list(result, config, with_date=args.with_date, clean_titles=args.clean_titles, meta=meta, batches=batches)
         path = Path(args.output).resolve()
         original = path.read_bytes() if path.exists() else None
         if original is None:
@@ -495,30 +402,15 @@ def main() -> dict:
             if path.read_bytes() != original:
                 raise ValueError("清单已被其他窗口修改，请重新确认替换")
             result["report"] = {**write_file(path, content, replace=True), "backup": str(backup), "replaced": True}
-        _record_list_index(path, directory, meta, exported_ids=[str(r["id"]) for r in result.get("selected_records", [])])
         result["work_dir"] = str(directory)
         result["title_warnings"] = title_warnings
         result["source_times"] = times(batches)
     else:
         result.update(requested_count=meta.get("count"), work_dir=str(directory), source_times=times(batches))
-        if args.for_list:
-            list_file = Path(args.for_list).expanduser().resolve()
-            entries = _extract_list_entries(list_file, meta["platform"])
-            cached = {identity: row for row in rows.values()
-                      if (identity := _platform_identity(row["url"], meta["platform"]))}
-            scoped_rows = [
-                {**cached.get(identity, {"id": identity[1], "notes": {"cache": "清单该项未在当前缓存批次命中"}}),
-                 "url": url, **({"list_title": title} if title else {})}
-                for identity, url, title in entries
-            ]
-            scoped_ids = {str(cached[identity]["id"]) for identity, _, _ in entries if identity in cached}
-            result["list_path"] = str(list_file)
-            result["list_count"] = len(scoped_rows)
-            result["unresolved"] = [u for u in unresolved if u["id"] in scoped_ids]
-            if args.records:
-                result["records"] = scoped_rows
-        elif args.records:
+        if args.records:
             result["records"] = list(rows.values())
+    review = result.get("selected_records", rows.values())
+    result["title_review_needed"] = [{"id": row["id"], "reason": issue} for row in review if (issue := title_issue(row.get("title")))]
     return result
 
 

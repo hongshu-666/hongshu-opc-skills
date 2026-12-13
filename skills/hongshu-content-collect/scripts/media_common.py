@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from urllib.parse import parse_qs, unquote, urlsplit
 import wave
 from zoneinfo import ZoneInfo
@@ -84,9 +85,6 @@ def run(argv: list) -> subprocess.CompletedProcess[str]:
 
 
 SMOKE_KEYWORDS = ("环境", "测试", "通过")
-MLX_WEIGHT_SUFFIXES = (".npz", ".bin", ".safetensors", ".pt", ".ckpt")
-CT2_MODEL_FILES = ("config.json", "model.bin", "preprocessor_config.json", "tokenizer.json", "vocabulary.json")
-CT2_WEIGHT_BYTES = 1617884929
 TOOL_PROBES = {"ffmpeg": ["-version"], "ffprobe": ["-version"], "curl": ["--fail-with-body", "--version"], "yt-dlp": ["--version"]}
 
 
@@ -329,17 +327,55 @@ def _recorded_tool(name: str) -> str | None:
     return str(recorded) if recorded and Path(recorded).is_file() else None
 
 
-def _model_weights_present(path: Path, backend: str) -> bool:
-    if not path.is_dir():
+MLX_FILES = ("config.json", "generation_config.json", "chat_template.json", "merges.txt", "vocab.json",
+             "model.safetensors", "model.safetensors.index.json", "preprocessor_config.json", "tokenizer_config.json")
+ONNX_FILES = ("conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx",
+              "tokenizer/merges.txt", "tokenizer/vocab.json", "tokenizer/tokenizer_config.json")
+VAD_SHA256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+ASR_VERSIONS = {"mlx-audio": "0.6.10", "sherpa-onnx": "2.0.4"}
+
+
+def _sha256(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def asr_identity(runtime, *, full=False):
+    model, aux, backend = runtime["model"], runtime["aux"], runtime["backend"]
+    if backend == "mlx-audio":
+        files = [root / name for root in (model, aux) for name in MLX_FILES]
+        for root, size, digest in (
+            (model, 2463307541, "bf304b009cc7eca79283056f787b44c952d24ac22cec787b39732bba3c23c13c"),
+            (aux, 1271924386, "be19ef8ac4326d032e7673342930b14c2df30bd68c1632493b0f563e30829f91"),
+        ):
+            weight = root / "model.safetensors"
+            if weight.stat().st_size != size or (full and _sha256(weight) != digest):
+                raise EnvironmentBlocked(f"权重大小或散列不符：{root.name}")
+    else:
+        files = [model / name for name in ONNX_FILES] + [aux]
+        if full and _sha256(aux) != VAD_SHA256:
+            raise EnvironmentBlocked("Silero VAD 模型 SHA-256 不符")
+    python = Path(runtime["asr_python"])
+    signature = [ASR_VERSIONS[backend]]
+    lib = "lib/python*/site-packages" if backend == "mlx-audio" else "Lib/site-packages"
+    for pkg in (("mlx_audio", "mlx") if backend == "mlx-audio" else ("sherpa_onnx", "sherpa_onnx_core")):
+        files.extend(sorted(python.parent.parent.glob(f"{lib}/{pkg}-*.dist-info/METADATA")))
+    for file in [python, *files]:
+        stat = file.stat()
+        if not file.is_file() or not stat.st_size:
+            raise EnvironmentBlocked(f"缺少完整运行文件：{file.name}")
+        if full:
+            readable_model_file(file)
+        signature.append((str(file), stat.st_size, stat.st_mtime_ns))
+    return {**{k: runtime[k] for k in ("os", "arch", "backend")}, "model_path": str(model),
+            "aligner_or_vad_path": str(aux), "runtime_fingerprint": hashlib.sha256(json.dumps(signature).encode()).hexdigest()}
+
+
+def same_asr(proof, runtime):
+    try:
+        return all(proof.get(k) == v for k, v in asr_identity(runtime).items())
+    except (OSError, EnvironmentBlocked):
         return False
-    if backend == "mlx":
-        cfg = path / "config.json"
-        if not cfg.is_file() or cfg.stat().st_size == 0:
-            return False
-        return any(p.is_file() and p.stat().st_size > 0 and p.suffix in MLX_WEIGHT_SUFFIXES for p in path.iterdir())
-    if any(not (path / n).is_file() or (path / n).stat().st_size == 0 for n in CT2_MODEL_FILES):
-        return False
-    return (path / "model.bin").stat().st_size == CT2_WEIGHT_BYTES
 
 
 def executable(name: str) -> str:
@@ -349,9 +385,9 @@ def executable(name: str) -> str:
     is_win = platform.system() == "Windows"
     suffixes = (".exe", ".cmd", "") if is_win else ("",)
     search_dirs = (
-        [home / ".cache/reach-tools/faster-whisper/Scripts", home / ".local/bin", *([Path(local_app) / "Microsoft/WinGet/Links"] if (local_app := os.environ.get("LOCALAPPDATA")) else [])]
+        [home / ".cache/reach-tools/sherpa-onnx/Scripts", home / ".local/bin", *([Path(local_app) / "Microsoft/WinGet/Links"] if (local_app := os.environ.get("LOCALAPPDATA")) else [])]
         if is_win
-        else [home / ".cache/reach-tools/mlx-whisper/bin", home / ".cache/reach-tools/faster-whisper/bin", home / ".local/bin", Path("/opt/homebrew/bin")]
+        else [home / ".cache/reach-tools/mlx-audio/bin", home / ".local/bin", Path("/opt/homebrew/bin")]
     )
     for directory in search_dirs:
         for suffix in suffixes:
@@ -423,27 +459,23 @@ def reach_runtime() -> dict:
         raise EnvironmentBlocked(f"未配置支持的系统/运行架构：{system}/{arch}；不自动换后端或启用模拟层")
     home = Path.home() / ".cache"
     python_tail = Path("Scripts/python.exe" if system == "Windows" else "bin/python")
-    asr_default = home / "reach-tools/faster-whisper" / python_tail
-    backend = "mlx" if apple else "faster-whisper"
+    backend = "mlx-audio" if apple else "sherpa-onnx"
     recorded = _recorded_env()
-    same_host = (recorded.get("os"), recorded.get("arch"), recorded.get("backend")) == (system, arch, backend)
-    rec_model = recorded.get("model_path") if same_host else None
-    rec_asr_py = (recorded.get("tools") or {}).get("asr_runtime") if (same_host and not apple) else None
-    chosen_model = (
-        os.environ.get("REACH_ASR_MODEL")
-        or (rec_model if rec_model and Path(rec_model).is_dir() else None)
-        or (home / ("reach-models/whisper-large-v3-turbo" if apple else "reach-models/faster-whisper-large-v3-turbo"))
-    )
-    chosen_asr_py = (
-        os.environ.get("REACH_ASR_PYTHON")
-        or (rec_asr_py if rec_asr_py and Path(rec_asr_py).is_file() else None)
-        or (str(asr_default) if asr_default.is_file() else sys.executable)
-    )
+    if (recorded.get("os"), recorded.get("arch"), recorded.get("backend")) != (system, arch, backend):
+        recorded = {}
+    models = home / "reach-models"
+    main = "qwen3-asr-1.7b-8bit" if apple else "qwen3-asr-0.6b-int8"
+    aux = "qwen3-forced-aligner-0.6b-8bit" if apple else "silero-vad/silero_vad.onnx"
+    chosen_asr_py = (os.getenv("REACH_ASR_PYTHON") or (recorded.get("tools") or {}).get("asr_runtime")
+                     or home / "reach-tools" / backend / python_tail)
+    chosen_model = os.getenv("REACH_ASR_MODEL") or recorded.get("model_path") or models / main
+    chosen_aux = os.getenv("REACH_ALIGNER_MODEL" if apple else "REACH_VAD_MODEL") or recorded.get("aligner_or_vad_path") or models / aux
     return {
         "os": system, "arch": arch, "processor": processor,
         "cpu_class": "Apple Silicon" if apple else "x86-64（按运行架构）" if arch in ("x86_64", "amd64") else "ARM64（按运行架构）",
         "backend": backend,
         "asr_python": str(Path(chosen_asr_py).expanduser()),
+        "aux": Path(chosen_aux).expanduser().resolve(),
         "model": Path(chosen_model).expanduser().resolve(),
         "speaker_python": str(Path(os.environ.get("REACH_DIARIZATION_PYTHON") or home / "reach-tools/pyannote-community-1" / python_tail).expanduser()),
         "speaker_model": Path(os.environ.get("REACH_DIARIZATION_MODEL") or home / "reach-models/pyannote-community-1").expanduser().resolve(),
@@ -503,13 +535,6 @@ def speaker_ready_hint(runtime: dict) -> bool:
         return False
 
 
-FASTER_RUNTIME_PROBE = (
-    "import json,sys,platform,importlib.metadata as m; import faster_whisper,ctranslate2,av,onnxruntime,tokenizers; "
-    "assert m.version('faster-whisper') == '1.2.1' and m.version('ctranslate2') == '4.6.0', '需要已指定的 faster-whisper 1.2.1 / CTranslate2 4.6.0；先说明并获准配置，不自动改版本'; "
-    "assert 'float32' in ctranslate2.get_supported_compute_types('cpu'); "
-    "print(json.dumps({'python':sys.executable,'os':platform.system(),'arch':platform.machine(),'versions':{n:m.version(n) for n in ('faster-whisper','ctranslate2','av','onnxruntime','tokenizers')}}))"
-)
-
 def probe_tool(name, tools, lookup, *, check_version=True):
     path = lookup(name)
     result = run([path, *TOOL_PROBES[name]])
@@ -518,16 +543,26 @@ def probe_tool(name, tools, lookup, *, check_version=True):
     return {"path": path, "version": version}
 
 
-def probe_asr_runtime(runtime, tools, lookup, *, full=True):
-    if runtime["backend"] == "mlx":
-        cli = lookup("mlx_whisper")
-        tools["mlx_whisper"] = tools["asr_runtime"] = cli
-        return {"cli": cli, "help": bool(run([cli, "--help"]).stdout)}
-    python = runtime["asr_python"]
-    result = run([python, "-c", FASTER_RUNTIME_PROBE if full else "import faster_whisper, ctranslate2"])
-    info = json.loads(result.stdout) if full else {"python": python}
-    tools["asr_runtime"] = info["python"]
-    return info
+def probe_asr_runtime(runtime, tools):
+    python, backend = runtime["asr_python"], runtime["backend"]
+    probe = """
+import json, sys, platform, importlib.metadata as meta
+from zoneinfo import ZoneInfo
+backend = sys.argv[1]
+if backend == 'mlx-audio':
+    import mlx, mlx_audio
+    ok = sys.version_info >= (3,12)
+else:
+    import sherpa_onnx
+    ok = sys.version_info[:2] == (3,12) and meta.version('sherpa-onnx-core') == sys.argv[2]
+if not (ok and meta.version(backend) == sys.argv[2] and platform.system() == sys.argv[3]
+        and platform.machine().lower() == sys.argv[4] and sys.maxsize > 2**32):
+    raise RuntimeError('请核对转写环境的系统架构、Python 和依赖版本')
+print(json.dumps(dict(version=meta.version(backend),timezone=str(ZoneInfo('Asia/Shanghai')))))
+"""
+    result = run([python, "-B", "-c", probe, backend, ASR_VERSIONS[backend], runtime["os"], runtime["arch"]])
+    tools["asr_runtime"] = python
+    return json.loads(result.stdout)
 
 
 def check_runtime(directories: list, lookup=executable, speakers: bool = False, downloader: bool = False, require_downloader: bool = False, smoke: bool = False) -> dict:
@@ -563,26 +598,6 @@ def check_runtime(directories: list, lookup=executable, speakers: bool = False, 
                 probe_path.unlink(missing_ok=True)
         return str(target)
 
-    def model_files(path: Path, mlx: bool = False) -> dict:
-        names = ("config.json",) if mlx else CT2_MODEL_FILES
-        files = [path / name for name in names]
-        if mlx:
-            weights = [p for p in path.iterdir() if p.is_file() and p.suffix in MLX_WEIGHT_SUFFIXES]
-            if not weights:
-                raise EnvironmentBlocked(f"缺少本地模型权重：{path}")
-            files.extend(weights)
-        for file in files:
-            readable_model_file(file)
-        if not mlx:
-            weight = path / "model.bin"
-            if weight.stat().st_size != CT2_WEIGHT_BYTES:
-                raise EnvironmentBlocked("CT2 权重大小不符；需要已指定 revision 的完整 FP16 large-v3-turbo，不换小模型或量化权重")
-            with weight.open("rb") as handle:
-                digest = hashlib.file_digest(handle, "sha256").hexdigest()
-            if digest != "e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da":
-                raise EnvironmentBlocked("CT2 权重 SHA256 不符；请按指定模型 revision 核对获准配置，不自动重新下载")
-        return {"path": str(path), "files_readable": len(files), "model_load": "not_run"}
-
     if sys.version_info < (3, 11):
         errors.append("主脚本需要 Python 3.11+，请使用已配置解释器")
     inspect("timezone", lambda: str(ZoneInfo("Asia/Shanghai")))
@@ -593,8 +608,8 @@ def check_runtime(directories: list, lookup=executable, speakers: bool = False, 
         inspect(name, lambda name=name: probe_tool(name, resolved_tools, lookup))
     if require_downloader or downloader:
         inspect("yt_dlp", lambda: probe_tool("yt-dlp", resolved_tools, lookup), optional=not require_downloader)
-    inspect("asr_model", lambda: model_files(runtime["model"], mlx=runtime["backend"] == "mlx"))
-    inspect("asr_runtime", lambda: probe_asr_runtime(runtime, resolved_tools, lookup))
+    inspect("asr_model", lambda: asr_identity(runtime, full=True))
+    inspect("asr_runtime", lambda: probe_asr_runtime(runtime, resolved_tools))
     if speakers:
         inspect("speaker_model", lambda: check_speaker_files(runtime))
         probe = (
@@ -611,9 +626,8 @@ def check_runtime(directories: list, lookup=executable, speakers: bool = False, 
             audio = smoke_audio_path()
             if not audio.is_file():
                 raise EnvironmentBlocked(f"缺少固定中文验收音频：{audio}")
-            with tempfile.TemporaryDirectory(prefix="reach-smoke-") as td:
-                out_json, elapsed = run_asr(audio, Path(td), lookup=lookup)
-                text = str(read_json(out_json).get("text") or "").strip()
+            sample, elapsed = infer_asr(audio, lookup)
+            text = sample["text"].strip()
             compact = re.sub(r"[\s，。！？!?、,.：:；;\"'“”‘’]", "", text)
             if not all(keyword in compact for keyword in SMOKE_KEYWORDS):
                 raise EnvironmentBlocked(f"固定短音频转写未包含预期关键词（{''.join(SMOKE_KEYWORDS)}），实得：{text!r}")
@@ -623,41 +637,39 @@ def check_runtime(directories: list, lookup=executable, speakers: bool = False, 
     if errors:
         raise EnvironmentBlocked("完整后端检查未通过；先说明用途和拟配置并取得授权，不自动安装或下载：\n" + "\n".join(errors))
     return {
-        "status": "ready", "backend": runtime["backend"], "os": runtime["os"], "arch": runtime["arch"],
+        "status": "ready", **asr_identity(runtime),
         "processor": runtime["processor"], "cpu_class": runtime["cpu_class"], "speakers_checked": speakers,
-        "model_path": str(runtime["model"]), "resolved_tools": resolved_tools, "checks": details,
+        "resolved_tools": resolved_tools, "checks": details,
         "desktop_browser_note": "抖音／小红书批量清单与媒体取源通过 browser_collect.js 连接本机已运行的专用桌面 Chrome；浏览器连接与读写需另由 browser_collect.js verify 独立验证",
         "scope": "已完成本地依赖与固定中文短音频真实转写校验；需待 browser_collect.js verify 通过后方可统一写入本机就绪记录" if smoke else "仅后端依赖和本地文件检查；浏览器、来源网络、模型加载和完整业务运行不由此证明",
     }
 
 
 SHARED_TOOL_KEYS = ("chrome", *TOOL_PROBES, "asr_runtime")
-RUNTIME_IDENTITY = ("os", "arch", "backend")
+
+
+def same_browser(data, runtime):
+    return (data.get("browser_verified") is True and all(data.get(k) == runtime[k] for k in ("os", "arch"))
+            and Path((data.get("tools") or {}).get("chrome") or "").is_file())
 
 
 def env_status(agent: str | None = None) -> dict:
     path = env_ready_path()
-    if not path.is_file():
-        return {"status": "not_ready", "reason": "未找到本机就绪记录", "path": str(path)}
     try:
-        data = read_json(path)
+        data = _recorded_env()
         runtime = reach_runtime()
     except Exception as exc:
         return {"status": "not_ready", "reason": safe_error(exc), "path": str(path)}
-    if data.get("browser_verified") is not True or data.get("asr_smoke_verified") is not True:
-        return {"status": "not_ready", "reason": "浏览器或短音频转写验收尚未同时通过", "path": str(path)}
-    if any(data.get(key) != runtime[key] for key in RUNTIME_IDENTITY):
-        return {"status": "not_ready", "reason": "系统或架构与就绪记录不匹配", "path": str(path)}
-    tools = data.get("tools") or {}
+    if not same_browser(data, runtime):
+        return {"status": "not_ready", "reason": "未找到本机有效浏览器验收记录", "path": str(path)}
+    tools = data["tools"]
+    if data.get("asr_smoke_verified") is not True or not same_asr(data, runtime):
+        return {"status": "asr_upgrade_required", "reason": "保留浏览器验收，仅升级转写组件并验证中文短音频",
+                "tools": {k: tools.get(k) for k in ("chrome", "node", "python")}, "agents": list(data.get("agents") or {})}
     check_keys = SHARED_TOOL_KEYS if agent else (*SHARED_TOOL_KEYS, "node", "python")
     missing = [key for key in check_keys if not tools.get(key) or not Path(tools[key]).is_file()]
-    model_path = data.get("model_path") or ""
-    if not model_path or not _model_weights_present(Path(model_path), runtime["backend"]):
-        missing.append("model_weights")
-    elif Path(model_path).resolve() != runtime["model"]:
-        return {"status": "not_ready", "reason": f"当前模型配置（{runtime['model']}）与已验收记录不一致", "path": str(path)}
     if missing:
-        return {"status": "not_ready", "reason": f"登记路径或关键权重无效：{', '.join(missing)}", "missing": missing, "path": str(path)}
+        return {"status": "not_ready", "reason": f"登记路径无效：{', '.join(missing)}", "missing": missing}
     status, effective_tools = "ready", dict(tools)
     if agent:
         entry = (data.get("agents") or {}).get(agent) or {}
@@ -666,80 +678,80 @@ def env_status(agent: str | None = None) -> dict:
             effective_tools.update(agent_tools)
         else:
             status = "needs_agent_verify"
-            effective_tools = {key: tools[key] for key in SHARED_TOOL_KEYS if tools.get(key)}
+            effective_tools = {key: tools[key] for key in SHARED_TOOL_KEYS}
     return {
-        "status": status, "machine_ready": True, "agent": agent, "tools": effective_tools, "model_path": model_path,
+        "status": status, "machine_ready": True, "agent": agent, "tools": effective_tools, "model_path": data["model_path"],
         "chrome_profile": data.get("chrome_profile") or str(dedicated_chrome_profile()),
         "chrome_launcher": data.get("chrome_launcher") or str(dedicated_chrome_launcher()), "path": str(path),
     }
 
 
-def env_mark_ready(browser_proof_path: Path, asr_proof_path: Path | None, reuse_machine_asr: bool, agent: str, chrome_path: str, node_path: str) -> dict:
-    browser = read_json(browser_proof_path)
-    channel = str(browser.get("channel") or "cdp-script")
-    if channel not in ("cdp-script", "host-browser"):
-        raise EnvironmentBlocked(f"不支持的浏览器验收通道：{channel}")
-    if not (
-        browser.get("status") == "verified"
-        and browser.get("browser_connected") is True
-        and browser.get("page_read_ok") is True
-        and browser.get("file_write_ok") is True
-        and str(browser.get("page_title") or "").strip()
-        and str(browser.get("url_checked") or "").strip()
-    ):
-        raise EnvironmentBlocked("浏览器读写验收凭证未通过，拒绝写入就绪记录")
-    if not Path(chrome_path).is_file():
-        raise EnvironmentBlocked(f"指定的 Chrome 路径不存在：{chrome_path}")
-    if not Path(node_path).is_file():
-        raise EnvironmentBlocked(f"指定的 Node 路径不存在：{node_path}")
-    runtime = reach_runtime()
-    stamp_path = env_ready_path()
-    existing = read_json(stamp_path) if stamp_path.is_file() else {}
-    if asr_proof_path is not None:
-        asr = read_json(asr_proof_path)
-        smoke_info = (asr.get("checks") or {}).get("asr_smoke") or {}
-        if not (asr.get("status") == "ready" and smoke_info.get("passed") is True):
-            raise EnvironmentBlocked("固定中文短音频转写验收未通过，拒绝写入就绪记录")
-        resolved = asr.get("resolved_tools") or {}
-        model_path = asr.get("model_path") or str(runtime["model"])
-    elif reuse_machine_asr:
-        rec_model = existing.get("model_path") or ""
-        if not (existing.get("asr_smoke_verified") is True and all(existing.get(key) == runtime[key] for key in RUNTIME_IDENTITY) and _model_weights_present(Path(rec_model), runtime["backend"])):
-            raise EnvironmentBlocked("本机尚无有效的短音频转写就绪记录或权重已失效，无法跳过首次转写验收")
+def env_mark_ready(browser_proof_path, asr_proof_path, reuse_machine_asr, agent, chrome_path, node_path, reuse_machine_browser=False):
+    runtime, stamp_path, existing = reach_runtime(), env_ready_path(), _recorded_env()
+    known = same_browser(existing, runtime)
+    agents = dict(existing.get("agents") or {}) if known else {}
+    if reuse_machine_browser:
+        if not known or browser_proof_path or not asr_proof_path:
+            raise EnvironmentBlocked("轻升级须有本机浏览器验收记录和新转写凭证")
+        chrome_path, node_path = (existing["tools"].get(key) or "" for key in ("chrome", "node"))
+    else:
+        browser = read_json(browser_proof_path)
+        channel = str(browser.get("channel") or "cdp-script")
+        if not (channel in ("cdp-script", "host-browser") and browser.get("status") == "verified"
+                and all(browser.get(k) is True for k in ("browser_connected", "page_read_ok", "file_write_ok"))
+                and all(str(browser.get(k) or "").strip() for k in ("page_title", "url_checked"))):
+            raise EnvironmentBlocked("浏览器读写验收凭证未通过，拒绝写入就绪记录")
+        if known and Path(chrome_path).resolve() != Path(existing["tools"]["chrome"]).resolve():
+            agents = {}
+    if bool(asr_proof_path) == bool(reuse_machine_asr):
+        raise ValueError("请提供 --asr-proof 或 --reuse-machine-asr，二选一")
+    if reuse_machine_asr:
+        if existing.get("asr_smoke_verified") is not True or not same_asr(existing, runtime):
+            raise EnvironmentBlocked("缺少本机新引擎的有效验收记录，无法跳过转写验收")
         ZoneInfo("Asia/Shanghai")
         resolved = {"python": sys.executable}
         for name in TOOL_PROBES:
             probe_tool(name, resolved, executable, check_version=False)
-        probe_asr_runtime(runtime, resolved, executable, full=False)
-        model_path = str(Path(rec_model).resolve())
-        smoke_info = existing.get("asr_smoke") or {"passed": True}
+        probe_asr_runtime(runtime, resolved)
+        smoke_info = existing["asr_smoke"]
     else:
-        raise EnvironmentBlocked("必须提供 --asr-proof 或在已就绪机器上使用 --reuse-machine-asr")
-    tools = {**resolved, "chrome": str(Path(chrome_path).resolve()), "node": str(Path(node_path).resolve())}
+        asr = read_json(asr_proof_path)
+        smoke_info = (asr.get("checks") or {}).get("asr_smoke") or {}
+        resolved = asr.get("resolved_tools") or {}
+        if not (asr.get("status") == "ready" and smoke_info.get("passed") is True and same_asr(asr, runtime)
+                and resolved.get("asr_runtime") == runtime["asr_python"]):
+            raise EnvironmentBlocked("中文短音频验收未通过或引擎、模型、运行环境与凭证不符")
+    tools = {**resolved, "chrome": chrome_path if reuse_machine_browser else str(Path(chrome_path).resolve()),
+             "node": node_path if reuse_machine_browser else str(Path(node_path).resolve())}
     missing = [k for k in (*SHARED_TOOL_KEYS, "node", "python") if not tools.get(k) or not Path(tools[k]).is_file()]
     if missing:
         raise EnvironmentBlocked(f"就绪登记缺少有效可执行路径：{', '.join(missing)}")
-    prev_tools = existing.get("tools") or {}
-    shared_unchanged = (
-        existing.get("model_path") == model_path
-        and all(prev_tools.get(k) == tools.get(k) for k in SHARED_TOOL_KEYS)
-    )
-    agents = dict(existing.get("agents") or {}) if shared_unchanged else {}
     now = dt.datetime.now(dt.timezone.utc).isoformat()
-    agents[agent] = {
-        "browser_verified": True, "tools_verified": True, "channel": channel,
-        "node": tools["node"], "python": tools["python"],
-        "verified_at": now, "endpoint": browser.get("endpoint"), "browser": browser.get("browser"),
-    }
+    if reuse_machine_browser:
+        old_tools = existing["tools"]
+        for entry in agents.values():
+            old = entry.get("python")
+            if old and (runtime["os"] == "Windows" or old == old_tools.get("python") or not Path(old).is_file()
+                        or Path(old).parent == Path(old_tools.get("asr_runtime") or "").parent):
+                entry["python"] = tools["python"]
+    else:
+        agents[agent] = {
+            "browser_verified": True, "tools_verified": True, "channel": channel,
+            "node": tools["node"], "python": tools["python"],
+            "verified_at": now, "endpoint": browser.get("endpoint"), "browser": browser.get("browser"),
+        }
     record = {
-        "schema_version": 1, "os": runtime["os"], "arch": runtime["arch"], "backend": runtime["backend"],
+        "schema_version": 2, **asr_identity(runtime),
         "browser_verified": True, "asr_smoke_verified": True, "asr_smoke": smoke_info,
-        "chrome_profile": str(dedicated_chrome_profile()),
-        "chrome_launcher": str(dedicated_chrome_launcher()),
-        "model_path": model_path, "tools": tools, "agents": agents, "updated_at": now,
+        "chrome_profile": existing.get("chrome_profile") if reuse_machine_browser else str(dedicated_chrome_profile()),
+        "chrome_launcher": existing.get("chrome_launcher") if reuse_machine_browser else str(dedicated_chrome_launcher()),
+        "tools": tools, "agents": agents, "updated_at": now,
     }
     stamp_path.parent.mkdir(parents=True, exist_ok=True)
-    write_json(stamp_path, record)
+    with tempfile.TemporaryDirectory(dir=stamp_path.parent) as td:
+        staged = Path(td) / stamp_path.name
+        write_json(staged, record)
+        staged.replace(stamp_path)
     return {"status": "ready", "path": str(stamp_path), "agent": agent, "tools": tools}
 
 
@@ -750,77 +762,181 @@ def is_environment_error(exc: Exception) -> bool:
     )
 
 
-def faster_transcribe(media: Path | str, work: Path, runtime: dict, previous: bool = False, clip: str = "0", prompt: str | None = None) -> None:
-    """Run faster-whisper in the isolated ASR environment without context loop traps."""
-    code = r"""import dataclasses,json,os,sys
-from pathlib import Path
-os.environ['HF_HUB_OFFLINE']='1'
-p=json.loads(sys.argv[1])
-import onnxruntime
-onnxruntime.disable_telemetry_events()
-from faster_whisper import WhisperModel
-model=WhisperModel(p['model'],device='cpu',compute_type='float32',cpu_threads=4,local_files_only=True)
-segments,info=model.transcribe(p['media'],language='zh',task='transcribe',word_timestamps=True,beam_size=5,vad_filter=False,condition_on_previous_text=p['previous'],clip_timestamps=p['clip'],initial_prompt=p['prompt'])
-rows=[dataclasses.asdict(s) for s in segments]
-for row in rows:
-    row['words']=row.get('words') or []
-text=''.join(row['text'] for row in rows).strip()
-data={'text':text,'segments':rows,'language':info.language,'backend':'faster-whisper','device':'cpu','compute_type':'float32','model_path':p['model']}
-output=Path(p['output']); temporary=output.with_suffix('.json.partial')
-temporary.write_text(json.dumps(data,ensure_ascii=False,indent=2,default=lambda x:x.item())+'\n',encoding='utf-8')
-os.replace(temporary,output)
-"""
-    for name in CT2_MODEL_FILES:
-        readable_model_file(runtime["model"] / name)
-    run([runtime["asr_python"], "-c", code, json.dumps({"media": str(media), "model": str(runtime["model"]), "output": str(work / "asr.json"), "previous": previous, "clip": clip, "prompt": prompt})])
+SR = 16000
 
 
-def run_asr(media: Path, work: Path, lookup=executable, previous: bool = False, clip: str = "0") -> tuple[Path, float]:
-    """Run offline large-v3-turbo ASR cleanly (default condition_on_previous_text=False, no initial prompt)."""
-    started = time.perf_counter()
-    output = work / "asr.json"
-    previous_mtime = output.stat().st_mtime_ns if output.exists() else None
+def _mlx_segments(samples, runtime, recovery, bypass_vad):
+    import numpy as np
+    from mlx_audio.stt import load
+
+    model, aligner = load(str(runtime["model"])), load(str(runtime["aux"]))
+    low, high, tail = (60, 80, 90) if recovery else (105, 130, 145)
+    chunks, words, start = [], [], 0
+    while start < len(samples):
+        end = len(samples)
+        if end - start > tail * SR:
+            a = start + low * SR
+            power = np.square(samples[a:start + high * SR].reshape(-1, 320)).mean(axis=1)
+            end = a + (int(np.argmin(np.convolve(power, np.ones(10), "valid"))) + 5) * 320
+        clip = samples[start:end]
+        rms = float(np.sqrt(np.mean(clip ** 2)))
+        cap = 256 if len(clip) <= 16 * SR else 8192
+        result = model.generate(clip, language=None, temperature=0.0, max_tokens=cap)
+        if result.generation_tokens >= cap:
+            raise RuntimeError(f"转写触及生成上限，疑似截断（{start/SR:.2f}s）")
+        chunks.append(dict(sample_start=start, sample_end=end, rms=rms, tokens=result.generation_tokens, language=result.language))
+        text = result.text
+        empty = not text.strip()
+        if empty and result.language != [None]:
+            raise RuntimeError(f"检出语种但转写为空，请复核 {start/SR:.2f}–{end/SR:.2f}s")
+        if empty or (not bypass_vad and rms < 0.002 and len(text) <= 32 and SILENCE_HALLUCINATION_RE.fullmatch(text)):
+            start = end
+            continue
+        # Align the original text without normalizing away punctuation, spaces or zero-length units.
+        items = aligner.generate(clip, text=text, language="Chinese").items
+        pos, first = 0, len(words)
+        for item in items:
+            i = text.find(item.text, pos)
+            if not item.text or i < 0 or re.search(r"[^\W_]", text[pos:i]):
+                raise RuntimeError("对齐词与转写原文不一致")
+            if len(words) > first:
+                words[-1]["word"] += text[pos:i]
+            left, right = item.start_time, item.end_time
+            if not 0 <= left <= right <= len(clip)/SR + 0.1 or (words and start/SR+left < words[-1]["start"]):
+                raise RuntimeError("词级时间轴倒退或越界")
+            pos = i + len(item.text)
+            words.append(dict(word=text[:pos] if len(words) == first else item.text,
+                              start=min(start/SR+left, end/SR), end=min(start/SR+right, end/SR)))
+        if first == len(words) or re.search(r"[^\W_]", text[pos:]):
+            raise RuntimeError("非空转写未完整对齐")
+        words[-1]["word"] += text[pos:]
+        start = end
+    segments, group = [], []
+    for word in words + [None]:
+        if group and (word is None or word["start"] - group[-1]["end"] >= 1.5
+                      or word["end"] - group[0]["start"] > 20 or re.search(r"[。！？!?]", group[-1]["word"])):
+            segments.append(dict(start=group[0]["start"], end=group[-1]["end"],
+                                 text="".join(w["word"] for w in group), words=group))
+            group = []
+        if word is not None:
+            group.append(word)
+    return segments, chunks
+
+
+def _sherpa_segments(samples, runtime, recovery, bypass_vad):
+    import sherpa_onnx as so
+
+    root = runtime["model"]
+    cap, limit = 512, (12 if recovery else 24) * SR
+    recognizer = so.OfflineRecognizer.from_qwen3_asr(
+        conv_frontend=str(root / "conv_frontend.onnx"), encoder=str(root / "encoder.int8.onnx"),
+        decoder=str(root / "decoder.int8.onnx"), tokenizer=str(root / "tokenizer"),
+        provider="cpu", num_threads=4, max_total_len=1024, max_new_tokens=cap)
+
+    def regions():
+        if bypass_vad:
+            yield 0, len(samples)
+            return
+        config = so.VadModelConfig()
+        config.sample_rate = SR
+        config.silero_vad.model = str(runtime["aux"])
+        config.silero_vad.max_speech_duration = limit / SR
+        config.silero_vad.min_silence_duration = 0.5
+        vad = so.VoiceActivityDetector(config, buffer_size_in_seconds=60)
+        size = config.silero_vad.window_size
+        for i in range(0, len(samples), size):
+            vad.accept_waveform(samples[i:i+size])
+            if i + size >= len(samples):
+                vad.flush()
+            while not vad.empty():
+                row = vad.front
+                yield row.start, min(len(samples), row.start + len(row.samples))
+                vad.pop()
+
+    segments, chunks = [], []
+    prev_end = empty_samples = 0
+    for a, b in regions():
+        a = max(a, prev_end)
+        if a >= b:
+            continue
+        prev_end = b
+        for start in range(a, b, limit):
+            end = min(start+limit, b)
+            stream = recognizer.create_stream()
+            stream.accept_waveform(SR, samples[start:end])
+            recognizer.decode_stream(stream)
+            result = stream.result
+            if len(result.tokens) >= cap:
+                raise RuntimeError(f"语音区间 {start/SR:.2f}–{end/SR:.2f}s 转写触及上限")
+            empty = not result.text.strip()
+            chunks.append(dict(sample_start=start, sample_end=end, tokens=len(result.tokens), empty=empty))
+            if empty:
+                empty_samples += end - start
+                continue
+            segments.append(dict(start=start/SR, end=end/SR, text=result.text, words=[]))
+    if not bypass_vad and not segments and empty_samples >= 8 * SR:
+        raise RuntimeError(f"语音区间累计 {empty_samples/SR:.2f}s，转写全部为空，请复核")
+    return segments, chunks
+
+
+def _asr(media, ffmpeg, mode):
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
+    import numpy as np
     runtime = reach_runtime()
-    proc_diag = ""
-    if runtime["backend"] == "faster-whisper":
-        faster_transcribe(media, work, runtime, previous=previous, clip=clip, prompt=None)
-    else:
-        argv = [
-            lookup("mlx_whisper"), str(media), "--model", str(runtime["model"]), "--language", "zh",
-            "--output-dir", str(work), "--output-name", "asr", "--output-format", "json",
-            "--word-timestamps", "True", "--condition-on-previous-text", str(previous), "--verbose", "False",
-        ]
-        if clip != "0":
-            argv.extend(["--clip-timestamps", clip])
-        proc = run(argv)
-        proc_diag = (proc.stdout + "\n" + proc.stderr).strip()[-400:]
-    if not output.is_file() or (previous_mtime is not None and output.stat().st_mtime_ns <= previous_mtime):
-        suffix = f"（{proc_diag}）" if proc_diag else ""
-        raise RuntimeError(f"本次转写未生成新结果{suffix}")
-    data = read_json(output)
-    segments = data.get("segments")
-    if not isinstance(data, dict) or not isinstance(segments, list):
+    pcm = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-i", media, "-vn", "-ac", "1",
+                          "-ar", str(SR), "-f", "s16le", "-"], check=True, stdout=subprocess.PIPE).stdout
+    if not pcm:
+        raise RuntimeError("未解码到音频")
+    samples = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768
+    infer = _mlx_segments if runtime["backend"] == "mlx-audio" else _sherpa_segments
+    segments, chunks = infer(samples, runtime, mode == "recover", mode == "clip")
+    return dict(text="".join(s["text"] for s in segments), segments=segments, no_speech=not segments,
+                backend=runtime["backend"], audio_duration=len(samples)/SR, chunks=chunks)
+
+
+def validate_asr(data):
+    duration, segments, text = data["audio_duration"], data["segments"], data["text"]
+    if not isinstance(segments, list) or not isinstance(text, str) or not isinstance(duration, (float, int)) or not 0 < duration < float("inf"):
         raise RuntimeError("本次转写结果结构损坏")
-    text = str(data.get("text") or "").strip()
-    compact_text = re.sub(r"[\s，。！？!?、,.]", "", text)
-    if (
-        not text
-        or not segments
-        or any(not isinstance(s, dict) or not isinstance(s.get("words"), list) for s in segments)
-        or not any(s["words"] for s in segments)
-        or SILENCE_HALLUCINATION_RE.fullmatch(text)
-        or (len(compact_text) <= 3 and all(float(s.get("avg_logprob") or 0) < -0.9 for s in segments))
-        or all(float(s.get("no_speech_prob") or 0) > 0.75 and float(s.get("avg_logprob") or 0) < -0.8 for s in segments)
-    ):
-        raise NoSpeechDetected("未检测到有效口播；若为纯配乐／画面文字视频，请按可见画面原字录入并注明无口播")
-    return output, time.perf_counter() - started
+    if not segments and not text.strip() and data.get("no_speech") is True:
+        raise NoSpeechDetected("未检测到有效口播，请核实原音及画面文字")
+    last = 0
+    for s in segments:
+        if not (isinstance(s, dict) and isinstance(s.get("text"), str) and s["text"].strip()
+                and all(isinstance(s.get(k), (int, float)) for k in ("start", "end"))
+                and last <= s["start"] <= s["end"] <= duration):
+            raise RuntimeError("转写段落为空或时间轴无效")
+        last = s["end"]
+    if not segments or not text.strip() or text != "".join(s["text"] for s in segments):
+        raise RuntimeError("转写全文与分段不一致")
+
+
+def infer_asr(media, lookup, mode="normal"):
+    started = time.perf_counter()
+    runtime = reach_runtime()
+    result = run([runtime["asr_python"], "-B", Path(__file__).resolve(), "_asr", media, lookup("ffmpeg"), mode])
+    if re.search(r"Result is truncated|Truncating .*audio|exceeds max_total_len", result.stderr, re.I):
+        raise RuntimeError("转写触及上下文或生成上限，请复核该音频")
+    data = json.loads(result.stdout)
+    validate_asr(data)
+    return data, time.perf_counter() - started
+
+
+def run_asr(media: Path, work: Path, lookup=executable, *, recovery=False, bypass_vad=False) -> tuple[Path, float]:
+    data, elapsed = infer_asr(media, lookup, "clip" if bypass_vad else "recover" if recovery else "normal")
+    output = work / "asr.json"
+    with tempfile.TemporaryDirectory(dir=work, prefix=".asr-") as temp:
+        staged = Path(temp) / "asr.json"
+        write_json(staged, data)
+        staged.replace(output)
+    return output, elapsed
 
 
 def run_clip_asr(media: Path, work: Path, start: float, end: float, lookup=executable) -> tuple[Path, Path, float]:
     """Slice [start, end] to 16kHz wav, transcribe, shift timestamps to absolute media seconds, and write draft.txt."""
     clip = work / "clip.wav"
     run([lookup("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", "-ss", str(start), "-i", str(media), "-t", str(end - start), "-vn", "-ac", "1", "-ar", "16000", str(clip)])
-    asr_path, seconds = run_asr(clip, work, lookup, previous=False)
+    asr_path, seconds = run_asr(clip, work, lookup, bypass_vad=True)
     asr = read_json(asr_path)
     for seg in asr.get("segments", []):
         seg["start"] = round(float(seg["start"]) + start, 3)
@@ -870,25 +986,13 @@ def diarize(media: Path | str, work: Path | str) -> dict:
     }
 
 
-def merge_transcript(asr: dict, rows: list | None = None, duration: float | None = None, include_timestamps: bool = False) -> tuple[str, int]:
-    """Merge ASR segments with optional diarization turns; clean text by default."""
+def merge_transcript(asr: dict, rows: list | None = None, duration: float | None = None) -> tuple[str, int]:
+    """Merge ASR segments with optional diarization turns."""
     if not str(asr.get("text") or "").strip() or not asr.get("segments"):
         raise NoSpeechDetected("没有可用口播；若为无口播画面视频，请按画面原字录入并注明无口播")
 
     speakers = {row["speaker"] for row in (rows or []) if row.get("speaker") is not None}
     if not rows or len(speakers) <= 1:
-        if include_timestamps:
-            segments, covered = [], 0.0
-            for segment in asr["segments"]:
-                start, end = round(segment["start"], 2), round(segment["end"], 2)
-                if start > covered + 0.5:
-                    segments.append(dict(start=covered, end=start, text="【未覆盖】", uncovered=True))
-                segments.append(segment)
-                covered = max(covered, end)
-            if duration is not None and round(duration, 2) > covered + 0.5:
-                segments.append(dict(start=covered, end=round(duration, 2), text="【未覆盖】", uncovered=True))
-            return format_segments(segments), 1
-
         paragraphs, current, prev_end = [], [], 0.0
         for segment in asr["segments"]:
             text = str(segment.get("text") or "")
@@ -915,24 +1019,29 @@ def merge_transcript(asr: dict, rows: list | None = None, duration: float | None
     segments, covered = [], 0.0
     for segment in asr["segments"]:
         start, end = round(segment["start"], 2), round(segment["end"], 2)
-        gap_limit = 0.5 if include_timestamps else (10.0 if covered == 0.0 else 8.0)
+        gap_limit = 10.0 if covered == 0.0 else 8.0
         if start >= covered + gap_limit:
-            tag = "【未覆盖】" if include_timestamps else f"【未覆盖 {covered:.1f}–{start:.1f}s】"
+            tag = f"【未覆盖 {covered:.1f}–{start:.1f}s】"
             segments.append(dict(start=covered, end=start, text=tag, uncovered=True))
         segments.append(segment)
         covered = max(covered, end)
-    tail_limit = 0.5 if include_timestamps else 10.0
-    if duration is not None and round(duration, 2) >= covered + tail_limit:
+    if duration is not None and round(duration, 2) >= covered + 10.0:
         end_d = round(duration, 2)
-        tag = "【未覆盖】" if include_timestamps else f"【未覆盖 {covered:.1f}–{end_d:.1f}s】"
+        tag = f"【未覆盖 {covered:.1f}–{end_d:.1f}s】"
         segments.append(dict(start=covered, end=end_d, text=tag, uncovered=True))
 
     utterances = []
     for segment in segments:
         if segment.get("uncovered") or not str(segment.get("text") or "").strip():
-            utterances.append([None, str(segment.get("text") or "").strip() or "【空文本】", segment["start"], segment["end"]])
+            utterances.append([None, str(segment.get("text") or "").strip() or "【空文本】"])
             continue
-        words = segment.get("words") or [{"start": segment["start"], "end": segment["end"], "word": segment["text"]}]
+        words = segment.get("words") if asr.get("source") != "bilibili_subtitle" else None
+        if not words:
+            active = {r["speaker"] for r in rows if r["start"] < segment["end"] and r["end"] > segment["start"]}
+            if len(active) != 1:
+                utterances.append([None, f"【跨说话人待复核 {segment['start']:.1f}–{segment['end']:.1f}s】" + segment["text"]])
+                continue
+            words = [dict(segment, word=segment["text"])]
         for word in words:
             overlap = defaultdict(float)
             for row in rows:
@@ -944,18 +1053,12 @@ def merge_transcript(asr: dict, rows: list | None = None, duration: float | None
                 speaker = min(rows, key=lambda row: min(abs(center - row["start"]), abs(center - row["end"])))["speaker"]
             if utterances and utterances[-1][0] == speaker:
                 utterances[-1][1] += word["word"]
-                utterances[-1][3] = word["end"]
             else:
-                utterances.append([speaker, word["word"], word["start"], word["end"]])
+                utterances.append([speaker, word["word"]])
 
     labels = {speaker: f"说话人{i}" for i, speaker in enumerate(dict.fromkeys(u[0] for u in utterances if u[0] is not None), 1)}
-    if not labels:
-        raise RuntimeError("多人转写缺少有效词级对齐")
-    if include_timestamps:
-        body = "\n\n".join(f"[{start:.2f}–{end:.2f}s] {(labels[speaker] + '：') if speaker is not None else ''}{text.strip()}" for speaker, text, start, end in utterances)
-    else:
-        body = "\n\n".join(f"{(labels[speaker] + '：') if speaker is not None else ''}{text.strip()}" for speaker, text, _start, _end in utterances)
-    return body, len(labels)
+    body = "\n\n".join(f"{(labels[speaker] + '：') if speaker is not None else ''}{text.strip()}" for speaker, text in utterances)
+    return body, len(speakers) if "【跨说话人待复核" in body else len(labels)
 
 
 def _next_acquisition_route(attempts: list[dict], default_first: str = "A") -> str | None:
@@ -1010,7 +1113,7 @@ def diarize_existing(manifest_path: Path) -> dict:
     manifest_path = manifest_path.resolve()
     data = read_json(manifest_path)
     work = manifest_path.parent
-    media = Path(data.get("media") or "") if data.get("media") else Path()
+    media = Path(data.get("media") or "")
     asr_path = Path(data.get("asr") or (work / "asr.json"))
     if not asr_path.is_file():
         raise RuntimeError("缺少已保存的 asr.json，无法就地补跑声纹")
@@ -1035,8 +1138,8 @@ def diarize_existing(manifest_path: Path) -> dict:
     if draft_path.is_file() and not single_backup.exists():
         shutil.copy2(draft_path, single_backup)
 
-    body, speaker_count = merge_transcript(asr, rows, speech["duration"], include_timestamps=False)
-    quality = write_draft(draft_path, body)
+    body, speaker_count = merge_transcript(asr, rows, speech["duration"])
+    quality = write_draft(draft_path, body, speech["duration"])
     data.update(speaker_count=speaker_count, speaker_limit=3, diarized=True, duration=speech["duration"], draft=str(draft_path), draft_quality=quality)
     timings = data.setdefault("timings", {})
     timings["diarization_followup"] = round(time.perf_counter() - started, 3)
@@ -1225,9 +1328,15 @@ def fetch_verified_media(urls: str | list[str], platform: str, output: Path, sta
         raise
 
 
+# 只折叠部首。补充区里缺乏确定对应字的异体部件原样保留。
+_RADICALS = {n: unicodedata.normalize("NFKC", chr(n)) for n in range(0x2E80, 0x2FE0)}
+_RADICALS.update(str.maketrans("⺅⺉⺊⺖⺘⺜⺝⺡⺣⺦⺨⺫⺭⺰⺲⺹⺾⻂⻄⻅⻆⻈⻉⻋⻌⻏⻐⻓⻔⻖⻗⻘⻙⻚⻛⻜⻝⻠⻢⻣⻤⻥⻦⻧⻨⻩⻬⻮⻰",
+                                 "亻刂卜忄扌日月氵灬丬犭目礻纟罒耂艹衤西见角讠贝车辶阝钅长门阝雨青韦页风飞食饣马骨鬼鱼鸟卤麦黄齐齿龙"))
+
+
 def clean_topic_title(raw: str) -> str:
     """Strip trailing hashtags/@mentions and platform bots while keeping inline @person names."""
-    text = re.sub(r"\s+", " ", CONTROL_WS_RE.sub("", html.unescape(str(raw or "")))).strip()
+    text = re.sub(r"\s+", " ", CONTROL_WS_RE.sub("", html.unescape(str(raw or "")))).strip().translate(_RADICALS)
     if not text:
         return ""
     for _ in range(3):
@@ -1291,9 +1400,9 @@ def image_draft_body(text, images: list, *, heading: bool) -> str:
     return "\n\n".join(block.strip() for block in blocks)
 
 
-def write_draft(path: Path, body: str) -> dict:
+def write_draft(path: Path, body: str, duration: float | None = None) -> dict:
     path.write_text(body + "\n", encoding="utf-8")
-    return inspect_draft_quality(body)
+    return inspect_draft_quality(body, duration)
 
 
 def record_manifest(path: Path, data: dict, **fields) -> dict:
@@ -1311,12 +1420,20 @@ def _has_repetition_loop(text: str) -> str | None:
     return match.group(1) if match and len(set(match.group(1))) >= 2 else None
 
 
-def inspect_draft_quality(text: str) -> dict:
+def _low_text_ratio(effective: int, duration: float | None) -> str | None:
+    seconds = float(duration or 0)
+    if seconds >= 8.0 and effective / seconds < 1.0:
+        return f"low_text_ratio({effective}字/{seconds:.2f}s)"
+    return None
+
+
+def inspect_draft_quality(text: str, duration: float | None = None) -> dict:
     body = str(text or "").strip()
     issues: list[str] = []
+    effective = _effective_chars(body)
     if not body:
         issues.append("empty_draft")
-    elif _effective_chars(body) == 0:
+    elif effective == 0:
         issues.append("no_effective_text")
     bad_repl = body.count("\ufffd")
     if bad_repl > 3 or (body and bad_repl * 20 > len(body)):
@@ -1328,7 +1445,9 @@ def inspect_draft_quality(text: str) -> dict:
     if loop:
         issues.append(f"repetition_loop({loop[:12]})")
     gaps = re.findall(r"【未覆盖[^】]*】", body)
-    return {"usable": not issues, "has_loop": bool(loop), "uncovered_gaps": gaps, "issues": issues}
+    warning = _low_text_ratio(effective, duration)
+    return {"usable": not issues, "has_loop": bool(loop), "uncovered_gaps": gaps, "issues": issues,
+            "warnings": [warning] if warning else []}
 
 
 def _effective_chars(text: str, *, dedupe_loops: bool = False) -> int:
@@ -1342,13 +1461,13 @@ def _effective_chars(text: str, *, dedupe_loops: bool = False) -> int:
     return len(re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", cleaned))
 
 
-def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcript: bool = True, *, verified_gaps: list[tuple[float, float]] | None = None, verified_silence: bool = False) -> dict:
+def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcript: bool = True, *, verified_gaps: list[tuple[float, float]] | None = None, verified_silence: bool = False, duration: float | None = None) -> dict:
     """Hard quality gate blocking garbled noise, unresolved gaps, loops, walls of text, and severe truncation."""
     text = str(body or "").strip()
     if not text:
         raise ValueError("复核正文为空，拒绝写入")
     gap_marker = re.search(
-        r"[【〔\[（(][^】〕\]）)\n]{0,40}(?:未覆盖|空文本|原音(?:缺失|损坏|不清)|大段缺失|音频(?:缺失|损坏)|漏转|未转出)[^】〕\]）)\n]{0,40}[】〕\]）)]",
+        r"[【〔\[（(][^】〕\]）)\n]{0,40}(?:跨说话人待复核|未覆盖|空文本|原音(?:缺失|损坏|不清)|大段缺失|音频(?:缺失|损坏)|漏转|未转出)[^】〕\]）)\n]{0,40}[】〕\]）)]",
         text,
     )
     if gap_marker:
@@ -1428,6 +1547,9 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
                 f"草稿存在长空档（{ga:.1f}–{gb:.1f}s）仅删除提示但未见有效完成且覆盖缺口的补转记录或补齐口播；请先调 retry-excerpt --clip {ga:.1f} {gb:.1f} 核实，若确系纯配乐/静音可在 finalize 加 --verified-silence 登记放行"
             )
 
+    if is_transcript and not verified_silence and (warning := _low_text_ratio(body_eff, duration)):
+        raise ValueError(f"{warning}：请复核原音或画面并补齐口播，确认所有空档及全篇均无遗漏口播后，才可带 --verified-silence 保存")
+
     return {"reviewed_chars": len(text), "effective_chars": body_eff, "draft_effective_chars": draft_eff,
             "paragraphs": len(paragraphs), "longest_unpunctuated_han": longest_unpunctuated_han}
 
@@ -1488,7 +1610,7 @@ def yaml_line(key: str, value) -> str:
     return f"{key}:" if value is None or value == "" else f"{key}: {json.dumps(value, ensure_ascii=False)}"
 
 
-def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False, filename_suffix: str = "") -> dict:
+def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False, filename_suffix: str = "", duration: float | None = None) -> dict:
     """Validate reviewed body and save canonical 7-field Markdown note with readback verification."""
     if platform not in VALID_PLATFORMS:
         raise ValueError(f"平台必须为 {sorted(VALID_PLATFORMS)} 之一")
@@ -1526,7 +1648,7 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
             if retry_states.get(span) == "completed" and (sub_d / "asr.json").is_file() and (sub_d / "draft.txt").is_file():
                 checked_gaps.append(span)
 
-    stats = validate_reviewed_body(body, draft_text=draft_text, is_transcript=is_transcript, verified_gaps=checked_gaps, verified_silence=verified_silence)
+    stats = validate_reviewed_body(body, draft_text=draft_text, is_transcript=is_transcript, verified_gaps=checked_gaps, verified_silence=verified_silence, duration=duration)
     output_dir = Path(output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     final_title = clean_topic_title(title) if clean_title_flag else re.sub(r"\s+", " ", str(title or "")).strip()
@@ -1540,8 +1662,11 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
 
     existing = find_existing_work(output_dir, url)
     if existing and (not replace_path or existing.resolve() != Path(replace_path).resolve()):
-        if existing.read_text(encoding="utf-8") == content:
-            return {"status": "saved", "output": str(existing), "title": final_title, "published": pub_value, "used_entry_date": used_entry_date, "review_stats": stats}
+        raw = existing.read_bytes()
+        if raw.decode("utf-8").replace("\r\n", "\n") == content:
+            return {"status": "saved", "output": str(existing), "title": final_title, "published": pub_value,
+                    "tags": clean_tags, "output_sha256": hashlib.sha256(raw).hexdigest(),
+                    "used_entry_date": used_entry_date, "review_stats": stats}
         return {"status": "existing_needs_format_review", "output": str(existing)}
 
     if replace_path:
@@ -1563,18 +1688,19 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
         handle.flush()
         os.fsync(handle.fileno())
 
-    if target.read_text(encoding="utf-8") != content:
+    raw = target.read_bytes()
+    if raw.decode("utf-8").replace("\r\n", "\n") != content:
         raise RuntimeError("保存回读不一致，保留现场")
     return {
         "status": "saved", "output": str(target), "title": final_title, "published": pub_value,
         "tags": clean_tags, "used_entry_date": used_entry_date, "review_stats": stats,
-        "output_written": True, "output_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        "output_written": True, "output_sha256": hashlib.sha256(raw).hexdigest(),
     }
 
 
 def transcribe_and_merge(
     media: Path, work: Path, *, speakers: bool = False, expected_duration: float | None = None,
-    replacing: bool = False, reuse_asr: Path | None = None, runner=run_asr,
+    replacing: bool = False, reuse_asr: Path | None = None,
 ) -> dict:
     """Shared ASR + optional parallel diarization + quality-gated atomic staging across video platforms."""
     asr_work = (work / ".replace-staging") if replacing else work
@@ -1592,7 +1718,7 @@ def transcribe_and_merge(
                 timings.update(asr=0.0, diarization=round(speech["total"], 3))
             else:
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    asr_task = pool.submit(runner, media, asr_work, executable, False)
+                    asr_task = pool.submit(run_asr, media, asr_work, executable)
                     diar_task = pool.submit(run, [reach_runtime()["speaker_python"], script_self, "_diarize", str(media), str(asr_work)])
                     asr_path, asr_sec = asr_task.result()
                     speech = json.loads(diar_task.result().stdout)
@@ -1600,18 +1726,22 @@ def transcribe_and_merge(
             duration = speech.get("duration") or expected_duration
             rows = read_json(asr_work / "speakers.json")
         else:
-            asr_path, asr_sec = runner(media, asr_work, executable, False)
+            asr_path, asr_sec = run_asr(media, asr_work, executable)
             timings["asr"] = round(asr_sec, 3)
             duration, rows = expected_duration, None
-    except Exception:
+    except Exception as exc:
         if replacing:
             shutil.rmtree(asr_work, ignore_errors=True)
+            if isinstance(exc, NoSpeechDetected):
+                raise RuntimeError("替换媒体未检出有效口播，保留原稿待核") from exc
         raise
 
     merge_tick = time.perf_counter()
-    body, speaker_count = merge_transcript(read_json(asr_path), rows, duration, include_timestamps=False)
+    asr = read_json(asr_path)
+    duration = duration or asr.get("audio_duration")
+    body, speaker_count = merge_transcript(asr, rows, duration)
     timings["merge"] = round(time.perf_counter() - merge_tick, 3)
-    quality = inspect_draft_quality(body)
+    quality = inspect_draft_quality(body, duration)
     if replacing:
         if not quality["usable"]:
             bad = work / "draft-replace-invalid.txt"
@@ -1640,7 +1770,7 @@ def shared_retry_excerpt(manifest_path: Path, start: float, end: float) -> dict:
     started = time.perf_counter()
     manifest_path = manifest_path.resolve()
     data = read_json(manifest_path)
-    media = Path(data.get("media") or "") if data.get("media") else Path()
+    media = Path(data.get("media") or "")
     if not (media.name and media.is_file()):
         media_res, pending_resp = _ensure_subtitle_audio(manifest_path, data, manifest_path.parent, "retry-excerpt")
         if pending_resp is not None:
@@ -1660,7 +1790,12 @@ def shared_retry_excerpt(manifest_path: Path, start: float, end: float) -> dict:
     attempt = {"start": start, "end": end, "status": "started", "media_sig": cur_sig}
     data.setdefault("excerpt_retries", []).append(attempt)
     write_json(manifest_path, data)
-    asr, draft, seconds = run_clip_asr(media, work, start, end, executable)
+    try:
+        asr, draft, seconds = run_clip_asr(media, work, start, end, executable)
+    except NoSpeechDetected as exc:
+        attempt["status"] = "no_speech"
+        write_json(manifest_path, data)
+        return {"status": "no_speech", "range": [start, end], "note": str(exc)}
     attempt["status"] = "completed"
     write_json(manifest_path, data)
     return {
@@ -1678,6 +1813,8 @@ def finalize_manifest_note(
     """Shared finalize wrapper across Douyin, Bilibili, and Xiaohongshu."""
     started = time.perf_counter()
     data = read_json(manifest_path)
+    if data.get("status") == "needs_image_ocr":
+        raise ValueError("图文尚未核齐，按原图序补齐 image_texts 后重跑 prepare")
     body = sys.stdin.buffer.read().decode("utf-8") if str(reviewed_path) == "-" else reviewed_path.read_text(encoding="utf-8")
     final_tags = tags if tags is not None else data.get("tags")
     raw_dir = output_dir or data.get("process_root") or data.get("output_dir") or ""
@@ -1711,6 +1848,7 @@ def finalize_manifest_note(
         tags=final_tags, body=body, output_dir=target_dir, work_id=str(data.get("id") or data.get("key") or ""),
         draft_text=draft_text, is_transcript=(content_type == "视频"), replace_path=effective_replace,
         clean_title_flag=(title_override is None), backup_dir=manifest_path.parent, verified_silence=allow_silence,
+        duration=data.get("duration"),
     )
     if saved["status"] != "saved":
         return saved
@@ -1718,8 +1856,7 @@ def finalize_manifest_note(
         data["verified_silence"] = True
         data["verified_silence_sig"] = cur_sig
     data.update(status="saved", output=saved["output"], title=saved["title"], published=saved["published"], tags=saved.get("tags", final_tags), output_dir=str(target_dir))
-    if saved.get("output_written") and saved.get("output_sha256"):
-        data["output_sha256"] = saved["output_sha256"]
+    data["output_sha256"] = saved["output_sha256"]
     timings = data.setdefault("timings", {})
     timings["finalize"] = round(time.perf_counter() - started, 3)
     if "started_at_epoch" in data:
@@ -1752,7 +1889,7 @@ def media_commands(sub, finish, *, downloader=False, published=False):
     retry.add_argument("--clip", type=float, nargs=2, required=True, metavar=("START", "END"))
     retry.set_defaults(run_action=lambda a: shared_retry_excerpt(a.manifest, *a.clip))
     finalize.add_argument("--reviewed", type=Path, required=True)
-    finalize.add_argument("--output-dir", type=Path)
+    finalize.add_argument("--output-dir")
     finalize.add_argument("--tags", nargs="+")
     finalize.add_argument("--title")
     finalize.add_argument("--verified-silence", action="store_true")
@@ -1774,7 +1911,99 @@ def run_media_cli(parser, *, partial_error=False, compact_errors=False):
     status = result.get("status")
     if partial_error and status == "environment_blocked":
         return 2
-    return int(status in ("needs_media", "invalid_draft", "failed") or (partial_error and status == "partial"))
+    return int(status in ("needs_media", "needs_image_ocr", "invalid_draft", "failed") or (partial_error and status == "partial"))
+
+
+def audit_batch(directory: Path, source_list=None, selection=None) -> dict:
+    """Read existing per-work receipts only. Parallel stage durations are not a batch clock."""
+    from source_list import load_table, note_url
+    if not directory.is_dir():
+        raise ValueError("请指定本批过程目录")
+    rows = load_table(source_list)[-1] if source_list else None
+    plan = selection or directory / "selection.json"
+    planned = [work_identity(item["url"]) for item in read_json(plan)["records"]] if selection or plan.exists() else None
+    if planned is not None and len(planned) != len(set(planned)):
+        raise ValueError("选集作品重复")
+    paths = sorted(directory.rglob("manifest.json"))
+    counts = dict(saved=0, failed=0, prepared=0, no_speech=0)
+    issues, seen = defaultdict(list), set()
+    stages = dict(download=0.0, asr=0.0, prepare_total=0.0)
+    starts, ends = [], []
+    fields = ["发布日期", "平台", "原文链接", "作者", "点赞数", "内容类型", "标签"]
+    complete = matched = marked = 0
+    for path in paths:
+        item = str(path.relative_to(directory))
+        try:
+            data = read_json(path)
+            timing = data.get("timings", {})
+            start = data.get("started_at_epoch")
+            duration = timing.get("through_save_wall", timing.get("total_observed"))
+            if start is not None and duration is not None and float(duration) >= 0:
+                starts.append(float(start))
+                ends.append(float(start) + float(duration))
+            else:
+                issues["timing_missing"].append(item)
+            for name in stages:
+                value = timing.get(name, timing.get("prepare_wall") if name == "prepare_total" else None)
+                if value is not None:
+                    stages[name] += float(value)
+            key = work_identity(data["url"])
+            if key in seen:
+                issues["duplicates"].append(item)
+            seen.add(key)
+            if data.get("status") != "saved":
+                state = data.get("status")
+                counts[state if state in counts else "failed"] += 1
+                issues["unfinished"].append(item)
+                continue
+            output = Path(data["output"])
+            raw = output.read_bytes()
+            text = raw.decode("utf-8-sig").replace("\r\n", "\n")
+            if work_identity(note_url(output, text)) != key:
+                raise ValueError("成稿身份不符")
+            _, header, body = text.split("---\n", 2)
+            if (data.get("content_type") not in ("图文", "纯文字")
+                    and _low_text_ratio(_effective_chars(body), data.get("duration"))
+                    and not recorded_media_evidence(data)[1]):
+                issues["low_text_ratio"].append(item)
+        except (KeyError, TypeError, ValueError, AttributeError, OSError):
+            counts["failed"] += 1
+            issues["invalid"].append(item)
+            continue
+        counts["saved"] += 1
+        if re.findall(r"^([^\s:]+):", header, re.M) == fields and re.search(r"^  - \S", header, re.M):
+            complete += 1
+        else:
+            issues["fields"].append(item)
+        if hashlib.sha256(raw).hexdigest() == data.get("output_sha256"):
+            matched += 1
+        else:
+            issues["sha256"].append(item)
+        if rows is not None:
+            if rows.get(key, {}).get("录入状态", "").strip() == "已录入":
+                marked += 1
+            else:
+                issues["unmarked"].append(item)
+        for token, name in (("【未覆盖", "uncovered"), ("（此处转写存疑）", "doubtful")):
+            if token in body:
+                issues[name].append({"manifest": item, "count": body.count(token)})
+    if planned is not None:
+        for name, keys in (("missing", set(planned) - seen), ("unexpected", seen - set(planned))):
+            if keys:
+                issues[name] = sorted(keys)
+    hold = defaultdict(list)
+    for reason in ("unfinished", "invalid", "doubtful", "uncovered", "low_text_ratio"):
+        for entry in issues.get(reason, []):
+            hold[entry if isinstance(entry, str) else entry["manifest"]].append(reason)
+    stamp = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat(timespec="milliseconds")
+    span = ({"start": stamp(min(starts)), "end": stamp(max(ends)), "seconds": round(max(ends) - min(starts), 3)}
+            if starts else {})
+    return {"status": "ok" if paths and not issues else "review", "planned": len(planned) if planned is not None else None,
+            "media_hold": [{"manifest": item, "reasons": hold[item]} for item in sorted(hold)],
+            "discovered": len(paths), **counts, "seven_fields": complete, "sha256_matched": matched,
+            "marked": marked if rows is not None else None, "wall": {**span, "timed": len(starts)},
+            "stage_seconds": {k: round(v, 3) for k, v in stages.items()},
+            **{k: sum(e["count"] for e in issues.get(k, [])) for k in ("doubtful", "uncovered")}, "issues": dict(issues)}
 
 
 def _cli_main() -> int:
@@ -1807,6 +2036,13 @@ def _cli_main() -> int:
         args = parser.parse_args()
         result = fetch_verified_media(args.url, args.platform, args.output, args.state, args.route, args.timeout, require_audio=args.require_audio, expected_duration=args.expected_duration, info_json=args.info_json)
 
+    elif command == "audit-batch":
+        parser.add_argument("--dir", type=Path, required=True)
+        parser.add_argument("--source-list", type=Path)
+        parser.add_argument("--selection", type=Path)
+        args = parser.parse_args()
+        result = audit_batch(args.dir, args.source_list, args.selection)
+
     elif command == "save-note":
         parser.add_argument("--meta", type=Path, required=True)
         parser.add_argument("--body", type=Path, required=True)
@@ -1823,7 +2059,7 @@ def _cli_main() -> int:
             tags=meta.get("tags") or [], body=args.body.read_text(encoding="utf-8"), output_dir=args.output_dir,
             work_id=str(meta.get("id") or ""), draft_text=draft_text, is_transcript=(content_type == "视频"),
             clean_title_flag=bool(meta.get("clean_title", True)), backup_dir=args.meta.resolve().parent,
-            verified_silence=bool(args.verified_silence or meta.get("verified_silence")),
+            verified_silence=args.verified_silence or recorded_media_evidence(meta)[1], duration=meta.get("duration"),
             filename_suffix=str(meta.get("filename_suffix") or ""),
         )
 
@@ -1836,6 +2072,7 @@ def _cli_main() -> int:
         parser.add_argument("--browser-proof", type=Path)
         parser.add_argument("--asr-proof", type=Path)
         parser.add_argument("--reuse-machine-asr", action="store_true")
+        parser.add_argument("--reuse-machine-browser", action="store_true")
         parser.add_argument("--chrome", default="")
         parser.add_argument("--node", default="")
         parser.add_argument("--launch", action="store_true")
@@ -1851,14 +2088,16 @@ def _cli_main() -> int:
                 args.asr_proof.parent.mkdir(parents=True, exist_ok=True)
                 write_json(args.asr_proof, result)
         else:
-            if not (args.browser_proof and args.agent and args.chrome and args.node):
+            if not args.reuse_machine_browser and not (args.browser_proof and args.agent and args.chrome and args.node):
                 raise ValueError("mark-ready 需要 --browser-proof、--agent、--chrome、--node")
-            result = env_mark_ready(args.browser_proof, args.asr_proof, args.reuse_machine_asr, args.agent, args.chrome, args.node)
+            result = env_mark_ready(args.browser_proof, args.asr_proof, args.reuse_machine_asr, args.agent, args.chrome, args.node, args.reuse_machine_browser)
+    elif command == "_asr":
+        result = _asr(*sys.argv[2:])
     elif command == "_diarize" and len(sys.argv) >= 3:
         result = diarize(Path(sys.argv[2]), Path(sys.argv[3]))
     else:
         raise ValueError("未知 media_common 子命令")
-    print(json.dumps(result, ensure_ascii=False, indent=None if command in ("acquisition", "_diarize") else 2))
+    print(json.dumps(result, ensure_ascii=False, indent=None if command in ("acquisition", "_diarize", "_asr") else 2))
     return exit_code
 
 
@@ -1866,5 +2105,7 @@ if __name__ == "__main__":
     try:
         raise SystemExit(_cli_main())
     except Exception as exc:
+        if sys.argv[1:2] == ["_asr"]:
+            raise
         print(json.dumps({"status": "failed", "error": safe_error(exc)}, ensure_ascii=False))
         raise SystemExit(1)

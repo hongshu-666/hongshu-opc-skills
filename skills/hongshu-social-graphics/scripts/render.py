@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Render social graphics."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import sys
@@ -13,11 +15,11 @@ import unicodedata
 from pathlib import Path
 
 try:
-    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, features
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps, features
     PIL_OK = True
     RAQM = features.check('raqm')
 except ImportError:
-    Image = ImageDraw = ImageFilter = ImageFont = ImageOps = features = None
+    Image = ImageChops = ImageDraw = ImageFilter = ImageFont = ImageOps = features = None
     PIL_OK = False
     RAQM = False
 
@@ -46,73 +48,51 @@ def find_font(candidates, globs=()):
 def discover_fonts(win_fonts=WIN_FONTS, linux_dirs=LINUX_FONT_DIRS, mac_root=Path('/System/Library'),
                    user_fonts=USER_FONTS):
     mac_pf = find_font([(mac_root/'Fonts/PingFang.ttc', 0)], [(mac_root/'AssetsV2', 'PingFang.ttc', 0)])[0]
-    sans_reg = find_font(
-        [(mac_pf, 3),
-         (user_fonts/'SourceHanSansCN-Regular.otf', 0), (user_fonts/'SourceHanSansSC-Regular.otf', 0),
-         (win_fonts/'msyh.ttc', 0), (win_fonts/'msyh.ttf', 0), (win_fonts/'simhei.ttf', 0)],
-        [(d, pat, idx) for d in linux_dirs for pat, idx in (
-            ('NotoSansCJK-Regular.ttc', 2), ('NotoSansCJKsc-Regular.otf', 0),
-            ('SourceHanSansSC-Regular*.otf', 0), ('SourceHanSansCN-Regular*.otf', 0),
-            ('wqy-microhei.ttc', 0), ('wqy-zenhei.ttc', 0))],
+    supp = mac_root/'Fonts/Supplemental'
+    songti = supp/'Songti.ttc'
+    specs = (
+        ('sans_reg', [(mac_pf, 3), (user_fonts/'SourceHanSansCN-Regular.otf', 0), (user_fonts/'SourceHanSansSC-Regular.otf', 0),
+                      (win_fonts/'msyh.ttc', 0), (win_fonts/'msyh.ttf', 0), (win_fonts/'simhei.ttf', 0)],
+         (('NotoSansCJK-Regular.ttc', 2), ('NotoSansCJKsc-Regular.otf', 0), ('SourceHanSansSC-Regular*.otf', 0),
+          ('SourceHanSansCN-Regular*.otf', 0), ('wqy-microhei.ttc', 0), ('wqy-zenhei.ttc', 0))),
+        ('sans_med', [(mac_pf, 7), (user_fonts/'SourceHanSansCN-Medium.otf', 0), (user_fonts/'SourceHanSansSC-Medium.otf', 0),
+                      (win_fonts/'msyh.ttc', 0), (win_fonts/'msyh.ttf', 0)], ()),
+        ('sans_bold', [(mac_pf, 11), (user_fonts/'SourceHanSansCN-Bold.otf', 0), (user_fonts/'SourceHanSansSC-Bold.otf', 0),
+                       (user_fonts/'SourceHanSansSC-Heavy.otf', 0), (win_fonts/'msyhbd.ttc', 0), (win_fonts/'msyhbd.ttf', 0),
+                       (win_fonts/'simhei.ttf', 0)],
+         (('NotoSansCJK-Bold.ttc', 2), ('NotoSansCJKsc-Bold.otf', 0), ('SourceHanSansSC-Heavy*.otf', 0),
+          ('SourceHanSansSC-Bold*.otf', 0), ('SourceHanSansCN-Bold*.otf', 0), ('wqy-microhei.ttc', 0), ('wqy-zenhei.ttc', 0))),
+        ('serif_reg', [(songti, 6), (user_fonts/'SourceHanSerifCN-Regular.otf', 0), (user_fonts/'SourceHanSerifSC-Regular.otf', 0),
+                       (win_fonts/'simsun.ttc', 0), (win_fonts/'simsun.ttf', 0)],
+         (('NotoSerifCJK-Regular.ttc', 2), ('NotoSerifCJKsc-Regular.otf', 0),
+          ('SourceHanSerifSC-Regular*.otf', 0), ('SourceHanSerifCN-Regular*.otf', 0))),
+        ('serif_bold', [(songti, 1), (user_fonts/'SourceHanSerifCN-Bold.otf', 0), (user_fonts/'SourceHanSerifSC-Bold.otf', 0),
+                        (win_fonts/'stzhongs.ttf', 0)],
+         (('NotoSerifCJK-Bold.ttc', 2), ('NotoSerifCJKsc-Bold.otf', 0),
+          ('SourceHanSerifSC-Bold*.otf', 0), ('SourceHanSerifCN-Bold*.otf', 0))),
+        ('italic_num', [(supp/'Times New Roman Italic.ttf', 0), (win_fonts/'timesi.ttf', 0), (win_fonts/'georgiai.ttf', 0)],
+         (('LiberationSerif-Italic.ttf', 0), ('DejaVuSerif-Italic.ttf', 0), ('FreeSerifItalic.ttf', 0))),
+        ('num_bold', [(mac_root/'Fonts/Avenir Next.ttc', 2), (mac_pf, 11), (win_fonts/'segoeuib.ttf', 0), (win_fonts/'arialbd.ttf', 0)], ()),
+        ('latin_reg', [(supp/'Georgia.ttf', 0), (supp/'Times New Roman.ttf', 0), (supp/'Baskerville.ttc', 0),
+                       (win_fonts/'georgia.ttf', 0), (win_fonts/'times.ttf', 0)],
+         (('LiberationSerif-Regular.ttf', 0), ('DejaVuSerif.ttf', 0), ('FreeSerif.ttf', 0))),
     )
-    sans_med = find_font(
-        [(mac_pf, 7),
-         (user_fonts/'SourceHanSansCN-Medium.otf', 0), (user_fonts/'SourceHanSansSC-Medium.otf', 0),
-         (win_fonts/'msyh.ttc', 0), (win_fonts/'msyh.ttf', 0)],
-    )
-    if not sans_med[0]:
-        sans_med = sans_reg
-    sans_bold = find_font(
-        [(mac_pf, 11),
-         (user_fonts/'SourceHanSansCN-Bold.otf', 0), (user_fonts/'SourceHanSansSC-Bold.otf', 0),
-         (user_fonts/'SourceHanSansSC-Heavy.otf', 0),
-         (win_fonts/'msyhbd.ttc', 0), (win_fonts/'msyhbd.ttf', 0), (win_fonts/'simhei.ttf', 0)],
-        [(d, pat, idx) for d in linux_dirs for pat, idx in (
-            ('NotoSansCJK-Bold.ttc', 2), ('NotoSansCJKsc-Bold.otf', 0),
-            ('SourceHanSansSC-Heavy*.otf', 0), ('SourceHanSansSC-Bold*.otf', 0),
-            ('SourceHanSansCN-Bold*.otf', 0), ('wqy-microhei.ttc', 0), ('wqy-zenhei.ttc', 0))],
-    )
-    serif_reg = find_font(
-        [(mac_root/'Fonts/Supplemental/Songti.ttc', 6),
-         (user_fonts/'SourceHanSerifCN-Regular.otf', 0), (user_fonts/'SourceHanSerifSC-Regular.otf', 0),
-         (win_fonts/'simsun.ttc', 0), (win_fonts/'simsun.ttf', 0)],
-        [(d, pat, idx) for d in linux_dirs for pat, idx in (
-            ('NotoSerifCJK-Regular.ttc', 2), ('NotoSerifCJKsc-Regular.otf', 0),
-            ('SourceHanSerifSC-Regular*.otf', 0), ('SourceHanSerifCN-Regular*.otf', 0))],
-    )
-    serif_bold = find_font(
-        [(mac_root/'Fonts/Supplemental/Songti.ttc', 1),
-         (user_fonts/'SourceHanSerifCN-Bold.otf', 0), (user_fonts/'SourceHanSerifSC-Bold.otf', 0),
-         (win_fonts/'stzhongs.ttf', 0)],
-        [(d, pat, idx) for d in linux_dirs for pat, idx in (
-            ('NotoSerifCJK-Bold.ttc', 2), ('NotoSerifCJKsc-Bold.otf', 0),
-            ('SourceHanSerifSC-Bold*.otf', 0), ('SourceHanSerifCN-Bold*.otf', 0))],
-    )
-    if not serif_bold[0] and serif_reg[0]:
-        serif_bold = sans_bold if sans_bold[0] else serif_reg
-    songti_path = str(mac_root/'Fonts/Supplemental/Songti.ttc')
-    serif_black = (songti_path, 0) if serif_reg[0] == songti_path else serif_bold
-    italic_num = find_font(
-        [(mac_root/'Fonts/Supplemental/Times New Roman Italic.ttf', 0),
-         (win_fonts/'timesi.ttf', 0), (win_fonts/'georgiai.ttf', 0)],
-        [(d, pat, 0) for d in linux_dirs for pat in (
-            'LiberationSerif-Italic.ttf', 'DejaVuSerif-Italic.ttf', 'FreeSerifItalic.ttf')],
-    )
-    num_bold = find_font(
-        [(mac_root/'Fonts/Avenir Next.ttc', 2),
-         (mac_pf, 11),
-         (win_fonts/'segoeuib.ttf', 0), (win_fonts/'arialbd.ttf', 0)],
-    )
-    if not num_bold[0]:
-        num_bold = sans_bold
-    return dict(sans_reg=sans_reg, sans_med=sans_med, sans_bold=sans_bold,
-                serif_reg=serif_reg, serif_bold=serif_bold, serif_black=serif_black,
-                italic_num=italic_num, num_bold=num_bold)
+    out = {k: find_font(cands, [(d, pat, idx) for d in linux_dirs for pat, idx in globs]) for k, cands, globs in specs}
+    if not out['sans_med'][0]:
+        out['sans_med'] = out['sans_reg']
+    if not out['serif_bold'][0] and out['serif_reg'][0]:
+        out['serif_bold'] = out['sans_bold'] if out['sans_bold'][0] else out['serif_reg']
+    out['serif_black'] = (str(songti), 0) if out['serif_reg'][0] == str(songti) else out['serif_bold']
+    if not out['num_bold'][0]:
+        out['num_bold'] = out['sans_bold']
+    if not out['latin_reg'][0]:
+        out['latin_reg'] = out['serif_reg']
+    return out
 
 
 SYS_FONTS = discover_fonts()
 
-VALID_MODES = ('朋友圈', '字幕', '图解', '备忘录', '长文')
+VALID_MODES = ('朋友圈', '字幕', '图解', '备忘录', '长文', '刊物')
 
 MEMO_CHROME = dict(
     bar_h=320, bar_cy=164, cap_r=96, bar_margin=104, right_pill_w=456,
@@ -124,6 +104,15 @@ MEMO_CHROME = dict(
     end_limit_y=2220, end_gap=128,
 )
 
+JOURNAL_STYLE = dict(
+    header='#8C3B2B', header_ink='#FAF4EC', paper='#F6EFE7', ink='#1C1917',
+    muted='#7C746B', accent='#8C3B2B', underline='#8C3B2B',
+    dash='#524741', page_num='#9C9289', kicker='#7D3729',
+    cover_bar_h=112, inner_bar_h=190, illo_top=1600,
+    bi_margin_x=108, bi_gutter=76, bi_en_ratio=0.54,
+    bi_cn_size=66, bi_cn_step=112, bi_en_size=53, bi_en_step=88,
+    bi_group_gap=96, bi_top=420, bi_bottom=2660,
+)
 PROFILES = {
     '备忘录': dict(x=208, right=1952, size=78, heading_size=88, step=132,
                 heading_step=124, gap=172, before=180, after=86, top=368, bottom=2510,
@@ -131,15 +120,20 @@ PROFILES = {
                 paper='#FFFFFF', ink='#232326', title_ink='#111113',
                 muted='#8E8E93', accent='#DFAC06', mark_fill='#FBF0CC',
                 rule='#EBEBF0', follow=1),
-    '长文': dict(x=196, right=1964, size=64, heading_size=68, step=112,
-                 heading_step=116, gap=88, before=108, after=76, top=404,
+    '长文': dict(x=196, right=1964, size=70, heading_size=74, step=122,
+                 heading_step=127, gap=96, before=118, after=83, top=404,
                  bottom=2512, paper='#FAF7F2', ink='#1D1C1A', muted='#858077',
                  rule='#DFD9CE', accent='#C85A32', mark_fill='#F1DFB8',
-                 follow=2, number_indent=164),
+                 follow=2, number_indent=179),
+    '刊物': dict(x=180, right=1980, size=70, heading_size=74, step=122,
+                 heading_step=126, gap=78, before=110, after=76, top=410,
+                 bottom=2620, ink=JOURNAL_STYLE['ink'], follow=2),
 }
+_JOURNAL_PAPER_CACHE = {}
+_PAGE_LIMIT_WARN = '共 {n} 页，已超过小红书单篇 18 张上限，发布小红书建议精简或拆分。'
 ARTICLE_COVER = dict(photo_box=[180, 332, 1980, 1596], title_max=274,
                      accent_gap=82, accent_to_title=48, title_gap=64, subtitle_gap=84,
-                     subtitle_size=48, subtitle='')
+                     subtitle_size=48)
 DIAGRAM_STYLE = dict(left=168, right=1992, paper='#FAF8F4', ink='#1E1E1C', body_ink='#262523',
                      muted='#847F76', rule='#DFDAD0', tray='#F1EEE7', tray_border='#E5E0D5',
                      card='#FFFFFF', card_border='#DFD9CE', accent='#C85028',
@@ -149,7 +143,7 @@ DIAGRAM_STYLE = dict(left=168, right=1992, paper='#FAF8F4', ink='#1E1E1C', body_
 def canonical_mode(raw):
     text = str(raw).strip()
     if text not in VALID_MODES:
-        raise ValueError('mode须为朋友圈/字幕/图解/备忘录/长文。')
+        raise ValueError('mode须为朋友圈/字幕/图解/备忘录/长文/刊物。')
     return text
 
 
@@ -161,8 +155,43 @@ def author_meta(spec):
     return author, name, str(spec.get('channel_label') or f'{name} · 图文笔记').strip()
 
 
-def sans_font(spec, size, role='heavy'):
-    return FontBook(spec, '字幕')(size, 'bold' if role == 'heavy' else role)
+@contextmanager
+def _supersample(im, x, y, w, h, scale=4):
+    hi = Image.new('RGBA', (w*scale, h*scale), (0, 0, 0, 0))
+    yield ImageDraw.Draw(hi)
+    sm = hi.resize((w, h), Image.Resampling.LANCZOS)
+    im.paste(sm, (x, y), sm)
+
+
+def _check_single_para(text, message, strip_check=False):
+    if not isinstance(text, str) or not (text.strip() if strip_check else text) or '\n' in text or '\r' in text:
+        raise ValueError(message)
+
+
+def _check_source_match(parts, sep, expected, message):
+    if parts and sep.join(parts) != expected:
+        raise ValueError(message)
+
+
+def _has_diagram_cover(spec):
+    return 'cover' in spec or bool(spec.get('gallery_request'))
+
+
+def _page_diagram(page):
+    diag = page.get('diagram')
+    return {'kind': 'image', 'image': page['image']} if diag is None and page.get('image') else diag
+
+
+def _bi_geometry():
+    j = JOURNAL_STYLE
+    usable = W-j['bi_margin_x']*2-j['bi_gutter']
+    en_w = round(usable*j['bi_en_ratio'])
+    return j['bi_margin_x'], j['bi_margin_x']+en_w+j['bi_gutter'], en_w, usable-en_w
+
+
+def _warn_page_limit(warnings, total):
+    if total > 18:
+        warnings.append(_PAGE_LIMIT_WARN.format(n=total))
 
 
 def load_image(path, crop=None):
@@ -191,6 +220,12 @@ def semantic_lines(lines, message):
         raise ValueError(message)
 
 
+class TextWidthError(ValueError):
+    def __init__(self, message, token=None):
+        super().__init__(message)
+        self.token = token
+
+
 def wrapped_rows(text, limit, measure, strict=False):
     pattern = r'\s*[A-Za-z0-9][A-Za-z0-9%/_.+\-]*\s*|.' if strict else r'[A-Za-z0-9][A-Za-z0-9%/_.+\-]*|.'
     rows, row = [], []
@@ -207,12 +242,13 @@ def wrapped_rows(text, limit, measure, strict=False):
                 reason = 'kinsoku'
                 moved.insert(0, row.pop())
             if not row:
-                raise ValueError('版心容不下完整词组或标点禁则。' if strict else '字幕词组超宽，请调整断行。')
+                raise TextWidthError('版心容不下完整词组或标点禁则。' if strict else '字幕词组超宽，请调整断行。')
             rows.append((row[0][1], row[-1][2], reason))
             row = moved
         row.append(unit)
         if strict and measure(row[0][1], row[-1][2]) > limit:
-            raise ValueError('单字或数值词组超过版心。')
+            token = unit[0].strip() if measure(unit[1], unit[2]) > limit else None
+            raise TextWidthError('单字或数值词组超过版心。', token)
     if row:
         rows.append((row[0][1], row[-1][2], 'paragraph_end'))
     return rows
@@ -271,7 +307,7 @@ def render_subtitle(spec):
     p = {k: px(v) for k, v in dict(size=33, step=52, gap=12, top=216,
          left=78, pad=10, bar_height=40, baseline=32).items()}
     p['right'] = canvas[0]-p['left']
-    face = sans_font(spec, p['size'], 'regular')
+    face = FontBook(spec, '字幕')(p['size'], 'regular')
     text = spec.get('image_text', spec['source_text'])
     if not spec['source_text'] or not text:
         raise ValueError('字幕缺完整原文或上图文案。')
@@ -344,8 +380,32 @@ def draw_mixed(draw, x, baseline, text, font, fill, lang):
         x += font.getlength(fragment, **lang)
 
 
-def draw_tracked(draw, face, text, x, y, spacing, fill, right=False):
+def ink_bounds(text, face, lang):
+    left, top, right, bottom = face.getbbox(text, anchor='ls', **lang)
+    # The font box includes advance space, notably before fullwidth opening punctuation.
+    pad = face.size
+    x, baseline = pad-left, pad-top
+    width = max(right, math.ceil(mixed_width(face, text, lang)))-left+2*pad
+    mask = Image.new('L', (width, bottom-top+2*pad))
+    draw_mixed(ImageDraw.Draw(mask), x, baseline, text, face, 255, lang)
+    box = mask.getbbox()
+    if not box:
+        raise ValueError('封面标题或副题须含可见文字。')
+    return box[0]-x, box[1]-baseline, box[2]-x, box[3]-baseline
+
+
+def cover_warnings(mode, size, widths):
+    warnings = []
+    if size < 180:
+        warnings.append(f'{mode}封面字号偏小（{size}px），建议按语义调整断行。')
+    if len(widths) == 2 and max(widths) > min(widths)*(1.60 if mode == '刊物' else 1.45):
+        warnings.append(f'{mode}封面两行视觉宽度失衡，建议按语义调整断行。')
+    return warnings
+
+
+def _tracked_tokens(text, face, spacing, gap_k=0.42, dot_k=0.14, min_d=5):
     size = face.size
+    dot_gap, dot_d = round(size*gap_k), max(min_d, round(size*dot_k))
     tokens = []
     for part in re.split(r'(\s*·\s*)', text):
         if not part:
@@ -355,8 +415,12 @@ def draw_tracked(draw, face, text, x, y, spacing, fill, right=False):
         else:
             for idx, c in enumerate(part):
                 tokens.append(('char', c, spacing if idx < len(part)-1 else 0))
-    dot_gap, dot_d = round(size*0.55), max(4, round(size*0.13))
-    total_w = sum(dot_gap*2+dot_d if kind == 'dot' else face.getlength(c)+sp for kind, c, sp in tokens)
+    total = sum(dot_gap*2+dot_d if k == 'dot' else face.getlength(c)+sp for k, c, sp in tokens)
+    return tokens, dot_gap, dot_d, total
+
+
+def draw_tracked(draw, face, text, x, y, spacing, fill, right=False):
+    tokens, dot_gap, dot_d, total_w = _tracked_tokens(text, face, spacing, gap_k=0.55, dot_k=0.13, min_d=4)
     if right:
         x -= total_w
     s_box = face.getbbox('国', anchor='lt')
@@ -370,6 +434,131 @@ def draw_tracked(draw, face, text, x, y, spacing, fill, right=False):
         else:
             draw.text((x, y), c, font=face, fill=fill, anchor='lt')
             x += face.getlength(c)+sp
+
+
+def _draw_page_footer(draw, face, name, physical, total, lx, rx, fy, rule, muted):
+    draw.line((lx, fy, rx, fy), fill=rule, width=2)
+    draw_tracked(draw, face, name, lx, fy+42, 7, muted)
+    draw_tracked(draw, face, f'{physical:02d} / {total:02d}', rx, fy+42, 5, muted, right=True)
+
+
+def journal_paper(size=(W, H), base_hex=None, seed=202605):
+    base_hex = (base_hex or JOURNAL_STYLE['paper']).upper()
+    key = (size[0], size[1], base_hex, seed)
+    if key in _JOURNAL_PAPER_CACHE:
+        return _JOURNAL_PAPER_CACHE[key].copy()
+    w, h = size
+    rng = random.Random(seed)
+    lw, lh = max(32, w//24), max(32, h//24)
+    low = Image.frombytes('L', (lw, lh), rng.randbytes(lw*lh)).filter(
+        ImageFilter.GaussianBlur(radius=1.6)).resize((w, h), Image.Resampling.BICUBIC)
+    mw, mh = max(64, w//4), max(64, h//4)
+    mid = Image.frombytes('L', (mw, mh), rng.randbytes(mw*mh)).filter(ImageFilter.GaussianBlur(radius=0.85))
+    relief = ImageChops.add(mid, ImageChops.invert(ImageChops.offset(mid, 1, 1)), scale=2, offset=0).resize(
+        (w, h), Image.Resampling.BILINEAR)
+    fw, fh = max(128, w//2), max(128, h//2)
+    fine = Image.frombytes('L', (fw, fh), rng.randbytes(fw*fh)).resize((w, h), Image.Resampling.BILINEAR)
+    fibers = Image.new('L', (mw, mh), 128)
+    fd = ImageDraw.Draw(fibers)
+    for _ in range(460):
+        fx, fy = rng.randint(0, mw-1), rng.randint(0, mh-1)
+        ang, flen = rng.uniform(0, math.tau), rng.uniform(4.0, 14.0)
+        fd.line((fx, fy, fx+math.cos(ang)*flen, fy+math.sin(ang)*flen), fill=rng.choice((98, 108, 148, 158)), width=1)
+    fibers = fibers.filter(ImageFilter.GaussianBlur(radius=0.55)).resize((w, h), Image.Resampling.BILINEAR)
+    combined = Image.blend(Image.blend(Image.blend(relief, fine, 0.28), low, 0.24), fibers, 0.16)
+    hx = base_hex.lstrip('#')
+    r0, g0, b0 = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+    strength = 0.24
+    lut = lambda c, k: [max(0, min(255, round(c+(v-128)*strength*k))) for v in range(256)]
+    im = Image.merge('RGB', (combined.point(lut(r0, 0.96)), combined.point(lut(g0, 1.00)), combined.point(lut(b0, 1.08))))
+    _JOURNAL_PAPER_CACHE[key] = im
+    return im.copy()
+
+
+def _draw_journal_tracked(draw, cx, cy, text, face, spacing, fill, align='center'):
+    tokens, dot_gap, dot_d, total = _tracked_tokens(text, face, spacing)
+    ref = face.getbbox('国', anchor='ls')
+    mid_rel = (ref[1]+ref[3])/2.0
+
+    def render_tokens(target, x0, py, col):
+        for kind, c, sp in tokens:
+            if kind == 'dot':
+                x0 += dot_gap
+                r = dot_d/2.0
+                target.ellipse((x0, py+mid_rel-r, x0+dot_d, py+mid_rel+r), fill=col)
+                x0 += dot_d+dot_gap
+            else:
+                target.text((x0, py), c, font=face, fill=col, anchor='ls')
+                x0 += face.getlength(c)+sp
+
+    if align == 'center':
+        pad = max(24, face.size)
+        mask = Image.new('L', (math.ceil(total)+pad*2, face.size*3), 0)
+        render_tokens(ImageDraw.Draw(mask), float(pad), pad+face.size, 255)
+        box = mask.getbbox()
+        if not box:
+            return
+        cur_x, py = pad+cx-(box[0]+box[2])/2.0, pad+face.size+cy-(box[1]+box[3])/2.0
+    else:
+        cur_x, py = float(cx if align == 'left' else cx-total), round(cy-mid_rel)
+    render_tokens(draw, cur_x, py, fill)
+
+
+def _draw_dashed_rule(draw, x0, x1, y, fill, dash=18, gap=10, width=3):
+    x = x0
+    while x < x1:
+        draw.line((x, y, min(x+dash, x1), y), fill=fill, width=width)
+        x += dash+gap
+
+
+def _draw_dotted_arrow(draw, x0, x1, y, fill, step=13, dot_r=2.5, arrow_len=22, half_h=11):
+    x = float(x0)
+    while x <= x1-arrow_len+4:
+        draw.ellipse((x-dot_r, y-dot_r, x+dot_r, y+dot_r), fill=fill)
+        x += step
+    draw.polygon([(x1, y), (x1-arrow_len, y-half_h), (x1-arrow_len+6, y), (x1-arrow_len, y+half_h)], fill=fill)
+
+
+def _wrap_latin_left(text, limit, face, page_num=None):
+    lines, cur = [], ''
+    for word in text.split():
+        if face.getlength(word) > limit:
+            where = f'刊物双语第{page_num}页' if page_num else '刊物双语'
+            raise ValueError(f'{where}英文词组「{word}」超出版心，请调整表述。')
+        cand = f'{cur} {word}'.strip()
+        if cur and face.getlength(cand) > limit:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = cand
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def real_chars(text):
+    return ''.join(c for c in text if not c.isspace() and not unicodedata.category(c).startswith('P'))
+
+
+def rebalance_tail(rows, text, width, measure, marks):
+    if len(rows) < 2:
+        return
+    a, cut, _ = rows[-2]
+    end = rows[-1][1]
+    if len(real_chars(text[cut:end])) != 1:
+        return
+    # Use the same indivisible Latin/number units as strict natural wrapping.
+    units = list(re.finditer(r'\s*[A-Za-z0-9][A-Za-z0-9%/_.+\-]*\s*|.', text[a:cut]))
+    new = a + units[-1].start()
+    left, right = text[a:new].rstrip(), text[new:end].lstrip()
+    if (len(real_chars(left)) >= 2 and len(real_chars(right)) >= 2
+            and left[-1] not in OPENING and right[0] not in CLOSING
+            and measure(a, new) <= width and measure(new, end) <= width
+            and not any(lo < new < hi and
+                        (len(real_chars(text[max(a, lo):new])) <= 1 or
+                         len(real_chars(text[new:hi])) <= 1)
+                        for lo, hi in marks)):
+        rows[-2:] = [(a, new, 'width'), (new, end, 'paragraph_end')]
 
 
 def spans(text, phrases):
@@ -424,6 +613,8 @@ class FontBook:
                 path, idx = pick(custom(role), SYS_FONTS[sys_key], custom('sans'), custom('regular'))
             elif role == 'number':
                 path, idx = pick(custom('number'), SYS_FONTS['italic_num'], custom('bold'), SYS_FONTS['serif_bold'], SYS_FONTS['sans_bold'])
+            elif role == 'latin':
+                path, idx = pick(custom('latin'), SYS_FONTS['latin_reg'], custom('regular'), SYS_FONTS['serif_reg'])
             else:
                 ttc_bold = (cfg['regular'], cfg.get(role + '_index')) if role in ('bold', 'black') and str(cfg.get('regular', '')).lower().endswith('.ttc') else (None, None)
                 sys_key = {'regular': 'serif_reg', 'bold': 'serif_bold', 'black': 'serif_black'}.get(role, 'serif_reg')
@@ -469,16 +660,13 @@ class InfographicLayout:
         S, pad = 4, 40
         lx, rx = min(x0, x1)-pad, max(x0, x1)+pad
         ty, by = min(y0, y1)-pad, max(y0, y1)+pad
-        hi = Image.new('RGBA', ((rx-lx)*S, (by-ty)*S))
-        d = ImageDraw.Draw(hi)
-        ax0, ay0, ax1, ay1 = (x0-lx)*S, (y0-ty)*S, (x1-lx)*S, (y1-ty)*S
-        d.line([(ax0, ay0), (ax1, ay1)], fill=color, width=width*S)
-        ang, hs = math.atan2(ay1-ay0, ax1-ax0), head*S
-        p1 = (ax1-hs*math.cos(ang-0.52), ay1-hs*math.sin(ang-0.52))
-        p2 = (ax1-hs*math.cos(ang+0.52), ay1-hs*math.sin(ang+0.52))
-        d.line([p1, (ax1, ay1), p2], fill=color, width=width*S, joint='curve')
-        sm = hi.resize((rx-lx, by-ty), Image.Resampling.LANCZOS)
-        im.paste(sm, (lx, ty), sm)
+        with _supersample(im, lx, ty, rx-lx, by-ty, S) as d:
+            ax0, ay0, ax1, ay1 = (x0-lx)*S, (y0-ty)*S, (x1-lx)*S, (y1-ty)*S
+            d.line([(ax0, ay0), (ax1, ay1)], fill=color, width=width*S)
+            ang, hs = math.atan2(ay1-ay0, ax1-ax0), head*S
+            p1 = (ax1-hs*math.cos(ang-0.52), ay1-hs*math.sin(ang-0.52))
+            p2 = (ax1-hs*math.cos(ang+0.52), ay1-hs*math.sin(ang+0.52))
+            d.line([p1, (ax1, ay1), p2], fill=color, width=width*S, joint='curve')
 
     def frame(self, draw, physical, total, cover=False):
         p = self.p
@@ -491,10 +679,7 @@ class InfographicLayout:
         else:
             draw_tracked(draw, self.font(32, 'sans'), label, l, 154, 5, p['muted'])
             draw.text((r, 150), author, font=self.font(36, 'medium'), fill='#5E5A52', anchor='rt', **self.lang)
-        fy = 2700 if cover else 2690
-        draw.line((l, fy, r, fy), fill=p['rule'], width=2)
-        draw_tracked(draw, self.font(32, 'sans'), name, l, fy+42, 7, p['muted'])
-        draw_tracked(draw, self.font(32, 'sans'), f'{physical:02d} / {total:02d}', r, fy+42, 5, p['muted'], right=True)
+        _draw_page_footer(draw, self.font(32, 'sans'), name, physical, total, l, r, 2700 if cover else 2690, p['rule'], p['muted'])
 
     def _cover_layout(self):
         p, spec = self.p, self.spec
@@ -502,22 +687,9 @@ class InfographicLayout:
         semantic_lines(lines, '图解封面title_lines须为1至2行非空语义标题。')
         l, r = p['left'], p['right']
 
-        def ink_bounds(text, face):
-            left, top, right, bottom = face.getbbox(text, anchor='ls', **self.lang)
-            # The font box includes advance space, notably before fullwidth opening punctuation.
-            pad = face.size
-            x, baseline = pad-left, pad-top
-            width = max(right, math.ceil(mixed_width(face, text, self.lang)))-left+2*pad
-            mask = Image.new('L', (width, bottom-top+2*pad))
-            draw_mixed(ImageDraw.Draw(mask), x, baseline, text, face, 255, self.lang)
-            box = mask.getbbox()
-            if not box:
-                raise ValueError('图解封面标题或副题须含可见文字。')
-            return box[0]-x, box[1]-baseline, box[2]-x, box[3]-baseline
-
         for size in range(262, 90, -2):
             face = self.font(size, 'bold')
-            boxes = [ink_bounds(t, face) for t in lines]
+            boxes = [ink_bounds(t, face, self.lang) for t in lines]
             widths = [b[2]-b[0] for b in boxes]
             if max(widths) <= r-l:
                 break
@@ -533,7 +705,7 @@ class InfographicLayout:
         sub_row, pt = None, bottom+92
         if subtitle.strip():
             sub_face = self.fit_font(subtitle, 'regular', 46, r-l, 30)
-            sl, st, sr, sb = ink_bounds(subtitle, sub_face)
+            sl, st, sr, sb = ink_bounds(subtitle, sub_face, self.lang)
             if sr-sl > r-l:
                 raise ValueError('图解封面副题超出版心。')
             sub_base = bottom+58-st
@@ -541,9 +713,9 @@ class InfographicLayout:
             pt = sub_base+sb+76
         return face, rows, widths, sub_row, (l, pt, r, 2644)
 
-    def cover_page(self, total):
+    def cover_page(self, total, layout):
         p, spec = self.p, self.spec
-        face, rows, _, sub_row, (l, pt, r, pb) = self._cover_layout()
+        face, rows, _, sub_row, (l, pt, r, pb) = layout
         im = Image.new('RGB', (W, H), p['paper'])
         d = ImageDraw.Draw(im)
         self.frame(d, 1, total, cover=True)
@@ -556,14 +728,16 @@ class InfographicLayout:
         d.rectangle((l, pt, r-1, pb-1), outline='#DFD9CE', width=2)
         return im, dict(kind='cover', physical_page=1, title_size=face.size, photo_box=[l, pt, r, pb], photo_source=spec['cover'])
 
-    def wrap_paragraphs(self, paragraphs, width, size, step, p_gap):
+    def wrap_paragraphs(self, paragraphs, width, size, step, p_gap, marks=()):
         face = self.font(size, 'regular')
         g_box = face.getbbox('国', anchor='ls', **self.lang)
         wrapped = []
         for para in paragraphs:
-            if not para or '\n' in para or '\r' in para:
-                raise ValueError('图解段落须为非空单段文字。')
-            rows = wrapped_rows(para, width, lambda a, z: mixed_width(face, para[a:z], self.lang), strict=True)
+            _check_single_para(para, '图解段落须为非空单段文字。')
+            measure = lambda a, z: mixed_width(face, para[a:z], self.lang)
+            rows = wrapped_rows(para, width, measure, strict=True)
+            hits = (m.span() for phrase in marks if phrase for m in re.finditer(re.escape(phrase), para))
+            rebalance_tail(rows, para, width, measure, hits)
             wrapped.append([(a, z) for a, z, _ in rows])
         if not wrapped:
             return [], 0
@@ -609,19 +783,16 @@ class InfographicLayout:
 
     def draw_vector_mark(self, im, kind, cx, cy, color):
         S, sz = 4, 44
-        hi = Image.new('RGBA', (sz*S, sz*S))
-        d = ImageDraw.Draw(hi)
-        c, r = (sz//2)*S, 18*S
-        if kind == 'cross':
-            d.ellipse((c-r, c-r, c+r, c+r), fill='#EAE6DE')
-            k = 7*S
-            d.line([(c-k, c-k), (c+k, c+k)], fill=color, width=4*S)
-            d.line([(c-k, c+k), (c+k, c-k)], fill=color, width=4*S)
-        else:
-            d.ellipse((c-r, c-r, c+r, c+r), fill='#F8E3DA')
-            d.line([(c-8*S, c+1*S), (c-2*S, c+7*S), (c+9*S, c-6*S)], fill=color, width=4*S, joint='curve')
-        sm = hi.resize((sz, sz), Image.Resampling.LANCZOS)
-        im.paste(sm, (cx-sz//2, cy-sz//2), sm)
+        with _supersample(im, cx-sz//2, cy-sz//2, sz, sz, S) as d:
+            c, r = (sz//2)*S, 18*S
+            if kind == 'cross':
+                d.ellipse((c-r, c-r, c+r, c+r), fill='#EAE6DE')
+                k = 7*S
+                d.line([(c-k, c-k), (c+k, c+k)], fill=color, width=4*S)
+                d.line([(c-k, c+k), (c+k, c-k)], fill=color, width=4*S)
+            else:
+                d.ellipse((c-r, c-r, c+r, c+r), fill='#F8E3DA')
+                d.line([(c-8*S, c+1*S), (c-2*S, c+7*S), (c+9*S, c-6*S)], fill=color, width=4*S, joint='curve')
 
     @staticmethod
     def canonical_diagram_kind(raw):
@@ -661,19 +832,19 @@ class InfographicLayout:
                 pad_x = cx0+(24 if i == 0 else 44)
                 max_tw = col_w-(52 if i == 0 else 72)
                 hl = bool(it.get('highlight'))
-                d.text((pad_x, top+138), f'{i+1:02d}', font=self.font(92, 'num_bold'),
+                d.text((pad_x, top+138), f'{i+1:02d}', font=self.font(80, 'num_bold'),
                        fill=p['accent'] if hl else '#C8BFB2', anchor='ls')
-                tf = self.fit_font(it['title'], 'bold', 54, max_tw, 30)
+                tf = self.fit_font(it['title'], 'bold', 58, max_tw, 30)
                 draw_mixed(d, pad_x, top+234, it['title'], tf, p['accent'] if hl else p['ink'], self.lang)
                 if it.get('sub'):
-                    sf = self.fit_font(it['sub'], 'regular', 36, max_tw, 22)
+                    sf = self.fit_font(it['sub'], 'regular', 44, max_tw, 28)
                     draw_mixed(d, pad_x, top+302, it['sub'], sf, p['muted'], self.lang)
             if caption:
-                cf = self.fit_font(caption, 'bold', 36, w-120, 26)
+                cf = self.fit_font(caption, 'bold', 42, w-120, 28)
                 cw_txt, _ = self.text_size(caption, cf)
-                pw, mx, by = cw_txt+68, (x+right)//2, top+tray_h-16
-                d.rounded_rectangle((mx-pw//2, by-28, mx+pw//2, by+28),
-                                    radius=28, fill=p['paper'], outline=p['accent_border'], width=2)
+                pw, mx, by = cw_txt+72, (x+right)//2, top+tray_h-16
+                d.rounded_rectangle((mx-pw//2, by-32, mx+pw//2, by+32),
+                                    radius=32, fill=p['paper'], outline=p['accent_border'], width=2)
                 self.center_text(d, mx, by, caption, cf, p['accent'])
 
         elif kind == 'versus':
@@ -682,38 +853,35 @@ class InfographicLayout:
             mid = x+round(w*0.47)
             d.rounded_rectangle((mid+48, top+34, right, top+tray_h-34), radius=24, fill='#F6EFE8')
             S, sw, sh = 4, 120, tray_h-60
-            hi = Image.new('RGBA', (sw*S, sh*S))
-            hd = ImageDraw.Draw(hi)
-            hd.line([(78*S, 16*S), (42*S, (sh-16)*S)], fill='#D5CEC2', width=3*S)
-            hd.ellipse(((60-36)*S, (sh//2-36)*S, (60+36)*S, (sh//2+36)*S),
-                       fill=p['paper'], outline='#D5CEC2', width=2*S)
-            sm = hi.resize((sw, sh), Image.Resampling.LANCZOS)
-            im.paste(sm, (mid-60, top+30), sm)
+            with _supersample(im, mid-60, top+30, sw, sh, S) as hd:
+                hd.line([(78*S, 16*S), (42*S, (sh-16)*S)], fill='#D5CEC2', width=3*S)
+                hd.ellipse(((60-36)*S, (sh//2-36)*S, (60+36)*S, (sh//2+36)*S),
+                           fill=p['paper'], outline='#D5CEC2', width=2*S)
             self.center_text(d, mid, cy, diag.get('op', '≠'), self.font(48, 'bold'), p['accent'])
 
             left, rt = diag['left'], diag['right']
             lx, lw = x+16, mid-x-86
             self.draw_vector_mark(im, 'cross', lx+20, top+84, '#8E887E')
-            d.text((lx+54, top+96), left.get('tag', '传统误区'), font=self.font(36, 'bold'),
+            d.text((lx+54, top+96), left.get('tag', '传统误区'), font=self.font(42, 'bold'),
                    fill='#8E887E', anchor='ls', **self.lang)
-            ltf = self.fit_font(left['title'], 'bold', 60, lw, 32)
+            ltf = self.fit_font(left['title'], 'bold', 62, lw, 32)
             draw_mixed(d, lx, cy+20, left['title'], ltf, '#7A756D', self.lang)
             tw_l = min(lw, round(mixed_width(ltf, left['title'], self.lang)))
             d.line((lx, cy-2, lx+tw_l, cy-2), fill='#B0A99E', width=4)
             if left.get('sub'):
-                lsf = self.fit_font(left['sub'], 'regular', 36, lw, 22)
+                lsf = self.fit_font(left['sub'], 'regular', 44, lw, 28)
                 draw_mixed(d, lx, cy+96, left['sub'], lsf, '#9A948A', self.lang)
 
             rx, rw = mid+92, right-(mid+92)-36
             self.draw_vector_mark(im, 'check', rx+20, top+84, p['accent'])
-            d.text((rx+54, top+96), rt.get('tag', '核心正解'), font=self.font(36, 'bold'),
+            d.text((rx+54, top+96), rt.get('tag', '核心正解'), font=self.font(42, 'bold'),
                    fill=p['accent'], anchor='ls', **self.lang)
             rtf = self.fit_font(rt['title'], 'bold', 64, rw, 34)
             draw_mixed(d, rx, cy+20, rt['title'], rtf, p['ink'], self.lang)
             tw_r = min(rw, round(mixed_width(rtf, rt['title'], self.lang)))
             d.rounded_rectangle((rx, cy+36, rx+tw_r, cy+46), radius=4, fill=p['accent'])
             if rt.get('sub'):
-                rsf = self.fit_font(rt['sub'], 'regular', 38, rw, 22)
+                rsf = self.fit_font(rt['sub'], 'regular', 44, rw, 28)
                 draw_mixed(d, rx, cy+102, rt['sub'], rsf, '#5E5A52', self.lang)
 
         elif kind == 'funnel':
@@ -722,42 +890,39 @@ class InfographicLayout:
             if n < 2:
                 raise ValueError('funnel至少需要2层layers。')
             S, fw, fh = 4, round(w*0.53), tray_h-36
-            hi = Image.new('RGBA', (w*S, fh*S))
-            hd = ImageDraw.Draw(hi)
             fcx, gap_y = round(fw*0.50), 18
             lh = (fh-gap_y*(n-1))//n
             taper = 0.52/n
-            for i in range(n):
-                y0, y1 = i*(lh+gap_y), i*(lh+gap_y)+lh
-                w_top = round(fw*(0.96-i*taper))
-                w_bot = round(fw*(0.96-(i+1)*taper))
-                pts = [((fcx-w_top//2)*S, y0*S), ((fcx+w_top//2)*S, y0*S),
-                       ((fcx+w_bot//2)*S, y1*S), ((fcx-w_bot//2)*S, y1*S)]
-                is_last = (i == n-1)
-                fill_c = '#C85028' if is_last else ('#EAE5DC' if i == 0 else '#F3E0D6')
-                out_c = '#C85028' if is_last else ('#D8D1C5' if i == 0 else '#E4B8A5')
-                hd.polygon(pts, fill=fill_c, outline=out_c, width=2*S)
-                ly_mid = (y0+y1)//2
-                rx_edge = fcx+(w_top+w_bot)//4
-                hd.line([((rx_edge+14)*S, ly_mid*S), ((fw+44)*S, ly_mid*S)],
-                        fill='#C85028' if is_last else '#C5BEB2', width=3*S)
-                r_dot = 7*S
-                hd.ellipse(((fw+44-7)*S, ly_mid*S-r_dot, (fw+44+7)*S, ly_mid*S+r_dot),
-                           fill='#C85028' if is_last else '#9A948A')
-            sm = hi.resize((w, fh), Image.Resampling.LANCZOS)
-            im.paste(sm, (x, top+18), sm)
+            with _supersample(im, x, top+18, w, fh, S) as hd:
+                for i in range(n):
+                    y0, y1 = i*(lh+gap_y), i*(lh+gap_y)+lh
+                    w_top = round(fw*(0.96-i*taper))
+                    w_bot = round(fw*(0.96-(i+1)*taper))
+                    pts = [((fcx-w_top//2)*S, y0*S), ((fcx+w_top//2)*S, y0*S),
+                           ((fcx+w_bot//2)*S, y1*S), ((fcx-w_bot//2)*S, y1*S)]
+                    is_last = (i == n-1)
+                    fill_c = '#C85028' if is_last else ('#EAE5DC' if i == 0 else '#F3E0D6')
+                    out_c = '#C85028' if is_last else ('#D8D1C5' if i == 0 else '#E4B8A5')
+                    hd.polygon(pts, fill=fill_c, outline=out_c, width=2*S)
+                    ly_mid = (y0+y1)//2
+                    rx_edge = fcx+(w_top+w_bot)//4
+                    hd.line([((rx_edge+14)*S, ly_mid*S), ((fw+44)*S, ly_mid*S)],
+                            fill='#C85028' if is_last else '#C5BEB2', width=3*S)
+                    r_dot = 7*S
+                    hd.ellipse(((fw+44-7)*S, ly_mid*S-r_dot, (fw+44+7)*S, ly_mid*S+r_dot),
+                               fill='#C85028' if is_last else '#9A948A')
 
             for i, lay in enumerate(layers):
                 ly_mid = top+18+i*(lh+gap_y)+lh//2
                 is_last = (i == n-1)
                 txt_col = '#FFFFFF' if is_last else (p['ink'] if i == 0 else '#9E3B1C')
                 w_mid = round(fw*(0.96-(i+0.5)*taper))-44
-                tf = self.fit_font(lay['title'], 'bold', 46, w_mid, 26)
+                tf = self.fit_font(lay['title'], 'bold', 52, w_mid, 28)
                 self.center_text(d, x+fcx, ly_mid, lay['title'], tf, txt_col)
                 note = lay.get('note') or lay.get('sub', '')
                 if note:
-                    nf = self.fit_font(note, 'medium' if is_last else 'regular', 40, w-(fw+78), 24)
-                    draw_mixed(d, x+fw+74, ly_mid+14, note, nf, p['accent'] if is_last else '#5E5A52', self.lang)
+                    nf = self.fit_font(note, 'medium' if is_last else 'regular', 46, w-(fw+78), 28)
+                    draw_mixed(d, x+fw+74, ly_mid+16, note, nf, p['accent'] if is_last else '#5E5A52', self.lang)
 
         elif kind == 'timeline':
             items = diag['items']
@@ -765,45 +930,36 @@ class InfographicLayout:
                 raise ValueError('diagram.items不能为空。')
             n = len(items)
             S = 4
-            if n == 1:
-                xs = [x+w//2]
-            elif n == 2:
-                xs = [x+320, right-320]
-            else:
-                step_x = (w-240)//(n-1)
-                xs = [x+120+i*step_x for i in range(n)]
-            hi = Image.new('RGBA', (w*S, tray_h*S))
-            hd = ImageDraw.Draw(hi)
+            xs = [x+round((i+0.5)*w/n) for i in range(n)]
             ty_rel = tray_h//2
-            if n > 1:
-                hd.line([((xs[0]-x)*S, ty_rel*S), ((xs[-1]-x)*S, ty_rel*S)], fill='#D8D2C7', width=6*S)
-                for i in range(n-1):
-                    mx_seg = ((xs[i]+xs[i+1])//2-x)*S
-                    hs = 13*S
-                    acol = p['accent'] if items[i+1].get('highlight') else '#A69F94'
-                    hd.line([(mx_seg-hs, ty_rel*S-round(hs*0.65)), (mx_seg+4*S, ty_rel*S),
-                             (mx_seg-hs, ty_rel*S+round(hs*0.65))], fill=acol, width=5*S, joint='curve')
-            for i, it in enumerate(items):
-                nx = (xs[i]-x)*S
-                hl = bool(it.get('highlight'))
-                if hl:
-                    hd.ellipse((nx-50*S, (ty_rel-50)*S, nx+50*S, (ty_rel+50)*S), fill=(200, 80, 40, 38))
-                r_n = 35*S
-                hd.ellipse((nx-r_n, ty_rel*S-r_n, nx+r_n, ty_rel*S+r_n),
-                           fill=p['accent'] if hl else '#FFFFFF',
-                           outline=p['accent'] if hl else '#8F897E', width=4*S)
-            sm = hi.resize((w, tray_h), Image.Resampling.LANCZOS)
-            im.paste(sm, (x, top), sm)
+            with _supersample(im, x, top, w, tray_h, S) as hd:
+                if n > 1:
+                    hd.line([((xs[0]-x)*S, ty_rel*S), ((xs[-1]-x)*S, ty_rel*S)], fill='#D8D2C7', width=6*S)
+                    for i in range(n-1):
+                        mx_seg = ((xs[i]+xs[i+1])//2-x)*S
+                        hs = 13*S
+                        acol = p['accent'] if items[i+1].get('highlight') else '#A69F94'
+                        hd.line([(mx_seg-hs, ty_rel*S-round(hs*0.65)), (mx_seg+4*S, ty_rel*S),
+                                 (mx_seg-hs, ty_rel*S+round(hs*0.65))], fill=acol, width=5*S, joint='curve')
+                for i, it in enumerate(items):
+                    nx = (xs[i]-x)*S
+                    hl = bool(it.get('highlight'))
+                    if hl:
+                        hd.ellipse((nx-50*S, (ty_rel-50)*S, nx+50*S, (ty_rel+50)*S), fill=(200, 80, 40, 38))
+                    r_n = 35*S
+                    hd.ellipse((nx-r_n, ty_rel*S-r_n, nx+r_n, ty_rel*S+r_n),
+                               fill=p['accent'] if hl else '#FFFFFF',
+                               outline=p['accent'] if hl else '#8F897E', width=4*S)
 
-            max_cw = (xs[1]-xs[0]-28) if n > 1 else w-160
+            max_cw = w//n-28
             for i, it in enumerate(items):
                 hl = bool(it.get('highlight'))
                 self.center_text(d, xs[i], cy-1, f'{i+1}', self.font(38, 'num_bold'),
                                  '#FFFFFF' if hl else '#5E5A52')
-                tf = self.fit_font(it['title'], 'bold', 50, max_cw, 28)
+                tf = self.fit_font(it['title'], 'bold', 56, max_cw, 28)
                 self.center_text(d, xs[i], cy-94, it['title'], tf, p['accent'] if hl else p['ink'])
                 if it.get('sub'):
-                    sf = self.fit_font(it['sub'], 'regular', 34, max_cw+20, 22)
+                    sf = self.fit_font(it['sub'], 'regular', 42, max_cw, 28)
                     self.center_text(d, xs[i], cy+90, it['sub'], sf, p['muted'])
 
         elif kind == 'venn':
@@ -811,61 +967,58 @@ class InfographicLayout:
             if len(raw_items) not in (2, 3):
                 raise ValueError('venn仅支持2或3个交集要素items。')
             S = 4
-            hi = Image.new('RGBA', (w*S, tray_h*S))
-            hd = ImageDraw.Draw(hi)
             vcx, vcy = (w//2)*S, (tray_h//2+(12 if len(raw_items) == 3 else 0))*S
             cx_abs, cy_abs = x+w//2, top+tray_h//2+(12 if len(raw_items) == 3 else 0)
+            with _supersample(im, x, top, w, tray_h, S) as hd:
+                if len(raw_items) == 2:
+                    r_c = 178*S
+                    for dx, fc, sc in [(-round(r_c*0.56), (232, 224, 210, 155), (186, 176, 160, 255)),
+                                       (round(r_c*0.56), (235, 184, 166, 155), (200, 80, 40, 220))]:
+                        hd.ellipse((vcx+dx-r_c, vcy-r_c, vcx+dx+r_c, vcy+r_c), fill=fc, outline=sc, width=3*S)
+                    l_dot, r_dot = vcx-round(r_c*1.28), vcx+round(r_c*1.28)
+                    hd.line([((w//2-440)*S, vcy), (l_dot, vcy)], fill='#B8B0A4', width=3*S)
+                    hd.ellipse((l_dot-6*S, vcy-6*S, l_dot+6*S, vcy+6*S), fill='#8E887E')
+                    hd.line([(r_dot, vcy), ((w//2+440)*S, vcy)], fill='#C85028', width=3*S)
+                    hd.ellipse((r_dot-6*S, vcy-6*S, r_dot+6*S, vcy+6*S), fill='#C85028')
+                else:
+                    r_c = 166*S
+                    offsets = [(0, -round(r_c*0.48)), (-round(r_c*0.54), round(r_c*0.40)), (round(r_c*0.54), round(r_c*0.40))]
+                    fills = [(232, 224, 210, 150), (244, 214, 188, 155), (235, 184, 166, 155)]
+                    strokes = [(186, 176, 160, 255), (214, 160, 114, 255), (200, 80, 40, 220)]
+                    for (dx, dy), fc, sc in zip(offsets, fills, strokes):
+                        hd.ellipse((vcx+dx-r_c, vcy+dy-r_c, vcx+dx+r_c, vcy+dy+r_c), fill=fc, outline=sc, width=3*S)
+                    l_dot_x, l_dot_y = vcx-round(r_c*1.32), vcy+round(r_c*0.42)
+                    hd.line([((w//2-430)*S, l_dot_y), (l_dot_x, l_dot_y)], fill='#B8B0A4', width=3*S)
+                    hd.ellipse((l_dot_x-6*S, l_dot_y-6*S, l_dot_x+6*S, l_dot_y+6*S), fill='#8E887E')
+                    r_dot_x, r_dot_y = vcx+round(r_c*1.32), vcy+round(r_c*0.42)
+                    hd.line([(r_dot_x, r_dot_y), ((w//2+430)*S, r_dot_y)], fill='#C85028', width=3*S)
+                    hd.ellipse((r_dot_x-6*S, r_dot_y-6*S, r_dot_x+6*S, r_dot_y+6*S), fill='#C85028')
+                    t_dot_x, t_dot_y = vcx-round(r_c*0.82), vcy-round(r_c*0.78)
+                    hd.line([((w//2-430)*S, t_dot_y), (t_dot_x, t_dot_y)], fill='#B8B0A4', width=3*S)
+                    hd.ellipse((t_dot_x-6*S, t_dot_y-6*S, t_dot_x+6*S, t_dot_y+6*S), fill='#8E887E')
             if len(raw_items) == 2:
-                r_c = 178*S
-                for dx, fc, sc in [(-round(r_c*0.56), (232, 224, 210, 155), (186, 176, 160, 255)),
-                                   (round(r_c*0.56), (235, 184, 166, 155), (200, 80, 40, 220))]:
-                    hd.ellipse((vcx+dx-r_c, vcy-r_c, vcx+dx+r_c, vcy+r_c), fill=fc, outline=sc, width=3*S)
-                l_dot, r_dot = vcx-round(r_c*1.28), vcx+round(r_c*1.28)
-                hd.line([((w//2-440)*S, vcy), (l_dot, vcy)], fill='#B8B0A4', width=3*S)
-                hd.ellipse((l_dot-6*S, vcy-6*S, l_dot+6*S, vcy+6*S), fill='#8E887E')
-                hd.line([(r_dot, vcy), ((w//2+440)*S, vcy)], fill='#C85028', width=3*S)
-                hd.ellipse((r_dot-6*S, vcy-6*S, r_dot+6*S, vcy+6*S), fill='#C85028')
-                sm = hi.resize((w, tray_h), Image.Resampling.LANCZOS)
-                im.paste(sm, (x, top), sm)
-                tf0 = self.fit_font(raw_items[0], 'bold', 48, 410, 28)
+                tf0 = self.fit_font(raw_items[0], 'bold', 54, 410, 28)
                 tw0, _ = self.text_size(raw_items[0], tf0)
                 draw_mixed(d, cx_abs-464-tw0, cy_abs+16, raw_items[0], tf0, p['ink'], self.lang)
-                tf1 = self.fit_font(raw_items[1], 'bold', 48, 410, 28)
+                tf1 = self.fit_font(raw_items[1], 'bold', 54, 410, 28)
                 draw_mixed(d, cx_abs+464, cy_abs+16, raw_items[1], tf1, p['accent'], self.lang)
             else:
-                r_c = 166*S
-                offsets = [(0, -round(r_c*0.48)), (-round(r_c*0.54), round(r_c*0.40)), (round(r_c*0.54), round(r_c*0.40))]
-                fills = [(232, 224, 210, 150), (244, 214, 188, 155), (235, 184, 166, 155)]
-                strokes = [(186, 176, 160, 255), (214, 160, 114, 255), (200, 80, 40, 220)]
-                for (dx, dy), fc, sc in zip(offsets, fills, strokes):
-                    hd.ellipse((vcx+dx-r_c, vcy+dy-r_c, vcx+dx+r_c, vcy+dy+r_c), fill=fc, outline=sc, width=3*S)
-                l_dot_x, l_dot_y = vcx-round(r_c*1.32), vcy+round(r_c*0.42)
-                hd.line([((w//2-430)*S, l_dot_y), (l_dot_x, l_dot_y)], fill='#B8B0A4', width=3*S)
-                hd.ellipse((l_dot_x-6*S, l_dot_y-6*S, l_dot_x+6*S, l_dot_y+6*S), fill='#8E887E')
-                r_dot_x, r_dot_y = vcx+round(r_c*1.32), vcy+round(r_c*0.42)
-                hd.line([(r_dot_x, r_dot_y), ((w//2+430)*S, r_dot_y)], fill='#C85028', width=3*S)
-                hd.ellipse((r_dot_x-6*S, r_dot_y-6*S, r_dot_x+6*S, r_dot_y+6*S), fill='#C85028')
-                t_dot_x, t_dot_y = vcx-round(r_c*0.82), vcy-round(r_c*0.78)
-                hd.line([((w//2-430)*S, t_dot_y), (t_dot_x, t_dot_y)], fill='#B8B0A4', width=3*S)
-                hd.ellipse((t_dot_x-6*S, t_dot_y-6*S, t_dot_x+6*S, t_dot_y+6*S), fill='#8E887E')
-                sm = hi.resize((w, tray_h), Image.Resampling.LANCZOS)
-                im.paste(sm, (x, top), sm)
                 r_px = 166
                 ty_lbl, ly_lbl = cy_abs-round(r_px*0.78), cy_abs+round(r_px*0.42)
-                tf0 = self.fit_font(raw_items[0], 'bold', 46, 420, 28)
+                tf0 = self.fit_font(raw_items[0], 'bold', 54, 420, 28)
                 tw0, _ = self.text_size(raw_items[0], tf0)
                 draw_mixed(d, cx_abs-454-tw0, ty_lbl+15, raw_items[0], tf0, p['ink'], self.lang)
-                tf1 = self.fit_font(raw_items[1], 'bold', 46, 420, 28)
+                tf1 = self.fit_font(raw_items[1], 'bold', 54, 420, 28)
                 tw1, _ = self.text_size(raw_items[1], tf1)
                 draw_mixed(d, cx_abs-454-tw1, ly_lbl+15, raw_items[1], tf1, p['ink'], self.lang)
-                tf2 = self.fit_font(raw_items[2], 'bold', 46, 420, 28)
+                tf2 = self.fit_font(raw_items[2], 'bold', 54, 420, 28)
                 draw_mixed(d, cx_abs+454, ly_lbl+15, raw_items[2], tf2, p['accent'], self.lang)
 
             core = diag['center']
-            cf = self.fit_font(core, 'bold', 44, 280, 26)
+            cf = self.fit_font(core, 'bold', 52, 280, 28)
             cw_t, _ = self.text_size(core, cf)
-            pw = cw_t+64
-            d.rounded_rectangle((cx_abs-pw//2, cy_abs+6-40, cx_abs+pw//2, cy_abs+6+40), radius=40, fill=p['accent'])
+            pw = cw_t+72
+            d.rounded_rectangle((cx_abs-pw//2, cy_abs+6-44, cx_abs+pw//2, cy_abs+6+44), radius=44, fill=p['accent'])
             self.center_text(d, cx_abs, cy_abs+6, core, cf, '#FFFFFF')
 
         elif kind == 'bars':
@@ -873,11 +1026,11 @@ class InfographicLayout:
             n = len(cols)
             if not cols:
                 raise ValueError('bars.cols不能为空。')
-            base_y = top+tray_h-102
+            base_y = top+tray_h-124
             d.line((x+60, base_y, right-60, base_y), fill='#2C2A27', width=3)
             slot_w = (w-200)//n
             bar_w = min(260, slot_w-100)
-            max_bh = tray_h-260
+            max_bh = tray_h-282
             ratios = resolve_bar_ratios(cols)
             tops = []
             for i, (col, rat) in enumerate(zip(cols, ratios)):
@@ -890,11 +1043,11 @@ class InfographicLayout:
                 tops.append((scx, by0))
                 vf = self.fit_font(col['value'], 'bold', 64, slot_w-24, 34)
                 self.center_text(d, scx, by0-44, col['value'], vf, p['accent'] if hl else p['ink'])
-                hf = self.fit_font(col['header'], 'bold', 38, slot_w-20, 24)
+                hf = self.fit_font(col['header'], 'bold', 52, slot_w-20, 28)
                 self.center_text(d, scx, base_y+36, col['header'], hf, p['ink'])
                 if col.get('sub'):
-                    sf = self.fit_font(col['sub'], 'regular', 32, slot_w-16, 20)
-                    self.center_text(d, scx, base_y+80, col['sub'], sf, p['muted'])
+                    sf = self.fit_font(col['sub'], 'regular', 42, slot_w-16, 28)
+                    self.center_text(d, scx, base_y+94, col['sub'], sf, p['muted'])
             if len(tops) >= 2 and ratios[-1] > ratios[0] and all(ratios[i] <= ratios[i+1] for i in range(len(ratios)-1)):
                 self.smooth_arrow(im, tops[0][0]+40, tops[0][1]-106, tops[-1][0]-88, tops[-1][1]-92,
                                   p['accent'], width=5, head=18)
@@ -907,37 +1060,36 @@ class InfographicLayout:
             cx_mid = (x+right)//2
             rx_orb, ry_orb = 440, min(182, tray_h//2-58)
             S = 4
-            hi = Image.new('RGBA', (w*S, tray_h*S))
-            hd = ImageDraw.Draw(hi)
-            rcx, rcy = (cx_mid-x)*S, (tray_h//2)*S
-            hd.ellipse((rcx-rx_orb*S, rcy-ry_orb*S, rcx+rx_orb*S, rcy+ry_orb*S), outline='#EAE4DA', width=3*S)
-            hw, hh = 132*S, 58*S
-            hd.rounded_rectangle((rcx-hw, rcy-hh, rcx+hw, rcy+hh),
-                                 radius=58*S, fill='#F5EFE6', outline='#DED7CA', width=2*S)
-            arc_defs = ([(-46, 0, True), (58, 122, True), (180, 226, False)] if n == 3
-                        else [(-62, -22, True), (22, 62, True), (118, 158, True), (202, 242, False)])
-            for a0, a1, hl_arc in arc_defs:
-                pts = [((cx_mid-x+rx_orb*math.cos(math.radians(a0+(a1-a0)*k/24)))*S,
-                        (tray_h//2+ry_orb*math.sin(math.radians(a0+(a1-a0)*k/24)))*S) for k in range(25)]
-                col_a = p['accent'] if hl_arc else '#9A948A'
-                hd.line(pts, fill=col_a, width=5*S, joint='curve')
-                ex, ey = pts[-1]
-                px_prev, py_prev = pts[-3]
-                tang = math.atan2(ey-py_prev, ex-px_prev)
-                hs = 17*S
-                hd.line([(ex-hs*math.cos(tang-0.55), ey-hs*math.sin(tang-0.55)), (ex, ey),
-                         (ex-hs*math.cos(tang+0.55), ey-hs*math.sin(tang+0.55))],
-                        fill=col_a, width=5*S, joint='curve')
-            sm = hi.resize((w, tray_h), Image.Resampling.LANCZOS)
-            im.paste(sm, (x, top), sm)
             center_lbl = diag.get('center', '商业闭环')
-            self.center_text(d, cx_mid, cy, center_lbl, self.fit_font(center_lbl, 'bold', 38, 220, 26), '#6E6960')
+            cf = self.fit_font(center_lbl, 'bold', 52, 260, 28)
+            cw_c, _ = self.text_size(center_lbl, cf)
+            with _supersample(im, x, top, w, tray_h, S) as hd:
+                rcx, rcy = (cx_mid-x)*S, (tray_h//2)*S
+                hd.ellipse((rcx-rx_orb*S, rcy-ry_orb*S, rcx+rx_orb*S, rcy+ry_orb*S), outline='#EAE4DA', width=3*S)
+                hw, hh = min(210, max(132, (cw_c+80)//2))*S, 58*S
+                hd.rounded_rectangle((rcx-hw, rcy-hh, rcx+hw, rcy+hh),
+                                     radius=58*S, fill='#F5EFE6', outline='#DED7CA', width=2*S)
+                arc_defs = ([(-46, 0, True), (58, 122, True), (180, 226, False)] if n == 3
+                            else [(-62, -22, True), (22, 62, True), (118, 158, True), (202, 242, False)])
+                for a0, a1, hl_arc in arc_defs:
+                    pts = [((cx_mid-x+rx_orb*math.cos(math.radians(a0+(a1-a0)*k/24)))*S,
+                            (tray_h//2+ry_orb*math.sin(math.radians(a0+(a1-a0)*k/24)))*S) for k in range(25)]
+                    col_a = p['accent'] if hl_arc else '#9A948A'
+                    hd.line(pts, fill=col_a, width=5*S, joint='curve')
+                    ex, ey = pts[-1]
+                    px_prev, py_prev = pts[-3]
+                    tang = math.atan2(ey-py_prev, ex-px_prev)
+                    hs = 17*S
+                    hd.line([(ex-hs*math.cos(tang-0.55), ey-hs*math.sin(tang-0.55)), (ex, ey),
+                             (ex-hs*math.cos(tang+0.55), ey-hs*math.sin(tang+0.55))],
+                            fill=col_a, width=5*S, joint='curve')
+            self.center_text(d, cx_mid, cy, center_lbl, cf, '#6E6960')
             angles = [-90, 26, 154] if n == 3 else [-90, 0, 90, 180]
             for ang_deg, nd in zip(angles, nodes):
                 rad = math.radians(ang_deg)
                 nx, ny = round(cx_mid+rx_orb*math.cos(rad)), round(cy+ry_orb*math.sin(rad))
                 hl = bool(nd.get('highlight'))
-                tf = self.fit_font(nd['title'], 'bold', 48, 340, 30)
+                tf = self.fit_font(nd['title'], 'bold', 54, 340, 30)
                 tw_n, _ = self.text_size(nd['title'], tf)
                 pw, ph = max(246, tw_n+84), 94
                 d.rounded_rectangle((nx-pw//2, ny-ph//2, nx+pw//2, ny+ph//2),
@@ -949,20 +1101,19 @@ class InfographicLayout:
             branches = [b if isinstance(b, dict) else {'title': str(b), 'highlight': idx == 0}
                         for idx, b in enumerate(diag['branches'])]
             nb = len(branches)
-            d.line((x, top+10, right, top+10), fill=p['rule'], width=2)
-            d.line((x, top+tray_h-10, right, top+tray_h-10), fill=p['rule'], width=2)
             lw, rw = round(w*0.36), round(w*0.44)
             lx0, rx0 = x+24, right-24-rw
-            rh = min(132, (tray_h-88-(nb-1)*30)//nb)
-            ry_start = cy-(nb*rh+(nb-1)*30)//2
+            gap = 18
+            rh = min(132, (tray_h-24-(nb-1)*gap)//nb)
+            ry_start = cy-(nb*rh+(nb-1)*gap)//2
             l_box = (lx0, cy-72, lx0+lw, cy+72)
             d.rounded_rectangle(l_box, radius=72, fill='#F2EFE8', outline='#D6CFC3', width=3)
             self.center_text(d, (l_box[0]+l_box[2])/2, cy, diag['root'],
-                             self.fit_font(diag['root'], 'bold', 50, lw-56, 28), p['ink'])
+                             self.fit_font(diag['root'], 'bold', 56, lw-56, 28), p['ink'])
             mid_x = (l_box[2]+rx0)//2
             centers = []
             for idx, br in enumerate(branches):
-                by0 = ry_start+idx*(rh+30)
+                by0 = ry_start+idx*(rh+gap)
                 by1 = by0+rh
                 bcy = (by0+by1)//2
                 hl = bool(br.get('highlight'))
@@ -970,11 +1121,12 @@ class InfographicLayout:
                 d.rounded_rectangle((rx0, by0, rx0+rw, by1), radius=rh//2,
                                     fill=p['accent_soft'] if hl else '#FFFFFF',
                                     outline=p['accent'] if hl else '#D6CFC3', width=3 if hl else 2)
-                tf = self.fit_font(br['title'], 'bold', 46, rw-60, 28)
+                size = min(52, (rh-14)//2) if br.get('sub') else 52
+                tf = self.fit_font(br['title'], 'bold', size, rw-60, 28)
                 if br.get('sub'):
-                    sf = self.fit_font(br['sub'], 'regular', 30, rw-60, 20)
-                    self.center_text(d, rx0+rw/2, bcy-20, br['title'], tf, p['accent'] if hl else p['ink'])
-                    self.center_text(d, rx0+rw/2, bcy+26, br['sub'], sf, p['muted'])
+                    sf = self.fit_font(br['sub'], 'regular', min(42, size), rw-60, 28)
+                    self.center_text(d, rx0+rw/2, bcy-size//2+2, br['title'], tf, p['accent'] if hl else p['ink'])
+                    self.center_text(d, rx0+rw/2, bcy+size//2+3, br['sub'], sf, p['muted'])
                 else:
                     self.center_text(d, rx0+rw/2, bcy, br['title'], tf, p['accent'] if hl else p['ink'])
             d.line([(l_box[2]+16, cy), (mid_x, cy)], fill='#9A948A', width=5)
@@ -997,7 +1149,52 @@ class InfographicLayout:
                 cf = self.fit_font(caption, 'bold', 38, w-80, 26)
                 self.center_text(d, (x+right)/2, top+tray_h-32, caption, cf, p['accent'])
 
-    def body_page(self, page, physical, total, base_dir):
+    def body_layout(self, pages, start_page):
+        if not pages:
+            return None, [], []
+
+        width = self.p['right']-self.p['left']
+        usable = 2690-404
+        heights = {'versus': 390, 'columns': 390, 'timeline': 380, 'branch': 430,
+                   'funnel': 470, 'cycle': 510, 'venn': 520, 'bars': 520, 'image': 460}
+        diagrams = []
+        for page in pages:
+            diag = _page_diagram(page)
+            kind = self.canonical_diagram_kind(diag['kind']) if diag else None
+            diagrams.append((diag, kind))
+
+        maxima, previous_failed = {}, []
+        for size in range(84, 68, -2):
+            step, p_gap, sec_gap = round(150*size/84), round(58*size/84), round(96*size/84)
+            plans, errors, failed = [], [], []
+            for physical, (page, (diag, kind)) in enumerate(zip(pages, diagrams), start_page):
+                upper, lower = page.get('upper', []), page.get('lower', [])
+                diag_h = heights[kind] if kind else 0
+                gaps = sec_gap*(bool(upper and (diag or lower))+bool(diag and lower))
+                try:
+                    up_wrap, up_h = self.wrap_paragraphs(upper, width, size, step, p_gap, page.get('marks', []))
+                    lo_wrap, lo_h = self.wrap_paragraphs(lower, width, size, step, p_gap, page.get('marks', []))
+                except TextWidthError as exc:
+                    message = f'词组「{exc.token}」在{size}px下超出版心。' if exc.token else str(exc)
+                    errors.append(f'图解第{physical}页：{message}')
+                    failed.append(physical)
+                    continue
+                used = up_h+lo_h+diag_h+gaps
+                if used > usable-140:
+                    errors.append(f'图解第{physical}页在{size}px下放不下，请按句拆分为续页。')
+                    failed.append(physical)
+                    continue
+                maxima.setdefault(physical, size)
+                extra = max(0, min(80, round((usable-used-240)*0.40))) if diag else 0
+                y = 404+round(max(120, usable-used-extra)*0.40)
+                plans.append((step, p_gap, sec_gap, up_wrap, lo_wrap, diag, kind, diag_h+extra, y))
+            if not errors:
+                limiting = [page for page, maximum in maxima.items() if maximum == size]
+                return size, sorted(limiting or previous_failed), plans
+            previous_failed = failed
+        raise ValueError('；'.join(errors))
+
+    def body_page(self, page, physical, total, base_dir, size, plan):
         p = self.p
         im = Image.new('RGB', (W, H), p['paper'])
         d = ImageDraw.Draw(im)
@@ -1029,44 +1226,8 @@ class InfographicLayout:
             draw_mixed(d, l+178, round(299-(tb[1]+tb[3])/2), raw_title, tf, p['ink'], self.lang)
         d.line((l, 404, r, 404), fill=p['rule'], width=2)
 
-        upper = page.get('upper', [])
-        lower = page.get('lower', [])
-        marks = page.get('marks', [])
-        for phrase in marks:
-            if not any(phrase in para for para in upper+lower):
-                raise ValueError(f'强调短语不存在: {phrase!r}')
-        diag = page.get('diagram')
-        if diag is None and page.get('image'):
-            diag = {'kind': 'image', 'image': page['image']}
-
-        zone_top, zone_bot = 404, 2690
-        usable = zone_bot-zone_top
-        dkind = self.canonical_diagram_kind(diag['kind']) if diag else None
-        h_map = {'versus': 390, 'columns': 390, 'timeline': 380, 'branch': 430,
-                 'funnel': 470, 'cycle': 510, 'venn': 520, 'bars': 520, 'image': 460}
-        base_diag_h = 0 if not dkind else h_map[dkind]
-
-        chosen = None
-        for size in range(84, 58, -2):
-            step = round(150*size/84)
-            p_gap = round(58*size/84)
-            sec_gap = round(96*size/84)
-            up_wrap, up_h = self.wrap_paragraphs(upper, width, size, step, p_gap)
-            lo_wrap, lo_h = self.wrap_paragraphs(lower, width, size, step, p_gap)
-            gaps = (sec_gap if upper and diag else 0)+(sec_gap if diag and lower else (sec_gap if upper and lower else 0))
-            min_total = up_h+lo_h+base_diag_h+gaps
-            if min_total <= usable-140:
-                chosen = (size, step, p_gap, sec_gap, up_wrap, up_h, lo_wrap, lo_h, gaps)
-                break
-        if chosen is None:
-            raise ValueError('图解单页文字过长超出阅读区，请拆分为续页。')
-
-        size, step, p_gap, sec_gap, up_wrap, up_h, lo_wrap, lo_h, gaps = chosen
-        extra_diag = max(0, min(80, round((usable-(up_h+lo_h+gaps)-base_diag_h-240)*0.40))) if diag else 0
-        diag_h = base_diag_h+extra_diag
-        total_h = up_h+lo_h+diag_h+gaps
-        spare = max(120, usable-total_h)
-        y = zone_top+round(spare*0.40)
+        upper, lower, marks = page.get('upper', []), page.get('lower', []), page.get('marks', [])
+        step, p_gap, sec_gap, up_wrap, lo_wrap, diag, dkind, diag_h, y = plan
 
         if upper:
             y = self.draw_paragraphs(im, up_wrap, upper, marks, l, y, size, step, p_gap)
@@ -1082,28 +1243,47 @@ class InfographicLayout:
 
         return im, dict(kind='body', physical_page=physical, number=page.get('number'),
                         title=raw_title, body_size=size, diagram_kind=dkind,
-                        body_bottom=y, body_limit=zone_bot)
+                        body_bottom=y, body_limit=2690)
 
 
 class TextLayout:
     def __init__(self, spec, mode):
         self.spec, self.mode = spec, mode
         self.p, self.blocks = dict(PROFILES[self.mode]), spec.get('blocks', [])
+        self.bilingual, self.pairs, self.pair_marks = False, [], []
         self.title_record = {}
         self.font = FontBook(spec, self.mode)
         self.lang = self.font.lang
         self.metric_cache, self.width_cache = {}, {}
         self.separator = spec.get('paragraph_separator', '\n\n')
-        for block in self.blocks:
-            text = block['text']
-            if not text or '\n' in text or '\r' in text:
-                raise ValueError('block须为非空、无硬换行的原文段落。')
-        reconstructed = self.separator.join(b['text'] for b in self.blocks)
-        if self.blocks and reconstructed != spec['source_text']:
-            raise ValueError('blocks按paragraph_separator连接须逐字等于source_text。')
-        self.bold = [spans(b['text'], b.get('bold', [])) for b in self.blocks]
-        self.marks = [spans(b['text'], b.get('marks', [])) if not b.get('heading') else []
-                      for b in self.blocks]
+        if self.mode == '刊物':
+            if 'palette' in spec:
+                raise ValueError('刊物版式固定使用复古赭陶品牌色，不支持切换其他色系。')
+            bilingual = spec.get('bilingual', False)
+            if type(bilingual) is not bool:
+                raise ValueError('bilingual须为布尔值true或false。')
+            self.bilingual = bilingual
+        if self.bilingual:
+            self.pairs = spec.get('pairs', [])
+            if not isinstance(self.pairs, list):
+                raise ValueError('pairs须为双语段组列表。')
+            for pair in self.pairs:
+                if not isinstance(pair, dict):
+                    raise ValueError('pairs每项须为包含en与zh的对象。')
+                for k in ('en', 'zh'):
+                    _check_single_para(pair.get(k), f'pairs每项须提供非空、无硬换行的{k}段落。', strip_check=True)
+            _check_source_match([p['zh'] for p in self.pairs], self.separator, spec.get('source_text', ''),
+                                'pairs的zh按paragraph_separator连接须逐字等于source_text。')
+            self.pair_marks = [spans(p['zh'], p.get('marks', [])) for p in self.pairs]
+            self.bold, self.marks = [], []
+        else:
+            for block in self.blocks:
+                _check_single_para(block['text'], 'block须为非空、无硬换行的原文段落。')
+            _check_source_match([b['text'] for b in self.blocks], self.separator, spec.get('source_text', ''),
+                                'blocks按paragraph_separator连接须逐字等于source_text。')
+            self.bold = [spans(b['text'], b.get('bold', [])) for b in self.blocks]
+            self.marks = [spans(b['text'], b.get('marks', [])) if not b.get('heading') else []
+                          for b in self.blocks]
         raw_date = spec.get('memo_date')
         if raw_date is None:
             self.memo_date = datetime.now(timezone(timedelta(hours=8))).strftime('%Y年%m月%d日 %H:%M')
@@ -1132,12 +1312,12 @@ class TextLayout:
         return self.width_cache[key]
 
     def numbered(self, bi):
-        return self.blocks[bi].get('number') is not None
+        return self.mode == '长文' and self.blocks[bi].get('number') is not None
 
     def block_x(self, bi):
         if self.mode == '备忘录' and self.blocks[bi].get('heading'):
             return self.p['x'] + MEMO_CHROME['quote_bar_w'] + MEMO_CHROME['quote_bar_gap']
-        return self.p['x'] + (self.p['number_indent'] if self.mode == '长文' and self.numbered(bi) else 0)
+        return self.p['x'] + (self.p['number_indent'] if self.numbered(bi) else 0)
 
     def natural_lines(self, bi):
         text = self.blocks[bi]['text']
@@ -1154,6 +1334,8 @@ class TextLayout:
             rows = balanced_heading_rows(text, width, measure)
         else:
             rows = wrapped_rows(text, width, measure, strict=True)
+            if not self.blocks[bi].get('heading'):
+                rebalance_tail(rows, text, width, measure, self.marks[bi])
         return [dict(block=bi, offset=a, end=z,
                      para_start=(idx == 0), para_end=(idx == len(rows)-1),
                      heading=bool(self.blocks[bi].get('heading')), break_reason=reason)
@@ -1185,22 +1367,33 @@ class TextLayout:
                     return prefix+face.getbbox(text[offset], anchor='ls', **self.lang)[0]
             return position(offset)
 
-        marks = self.marks[bi] if self.mode == '长文' else []
+        marks = self.marks[bi] if self.mode in ('长文', '刊物') else []
         rectangles = []
         glyph = self.font(self.p['size']).getbbox('国', anchor='ls', **self.lang)
-        for lo, hi in marks:
-            lo, hi = max(start, lo), min(end, hi)
-            if lo < hi:
-                rx0 = max(round(position(lo)), round(ink_edge(lo)-6)) if lo > start else round(ink_edge(lo)-6)
-                rx1 = min(round(ink_edge(hi, True)+6), round(position(hi)-2 if hi < end else ink_edge(hi, True)+6))
-                rect = (rx0, base+round(glyph[1]*0.42), rx1, base+glyph[3]+8)
-                draw.rounded_rectangle(rect, radius=8, fill=self.p['mark_fill'])
-                rectangles.append(rect)
+        if self.mode == '长文':
+            for lo, hi in marks:
+                lo, hi = max(start, lo), min(end, hi)
+                if lo < hi:
+                    rx0 = max(round(position(lo)), round(ink_edge(lo)-6)) if lo > start else round(ink_edge(lo)-6)
+                    rx1 = min(round(ink_edge(hi, True)+6), round(position(hi)-2 if hi < end else ink_edge(hi, True)+6))
+                    rect = (rx0, base+round(glyph[1]*0.42), rx1, base+glyph[3]+8)
+                    draw.rounded_rectangle(rect, radius=8, fill=self.p['mark_fill'])
+                    rectangles.append(rect)
         for lo, hi, origin, face in runs:
             fragment = text[lo:hi]
             fill = self.p['title_ink'] if (self.mode == '备忘录' and row['heading']) else self.p['ink']
             draw.text((origin, base+visual_offset(face, fragment, self.lang)), fragment,
                       font=face, fill=fill, anchor='ls', **self.lang)
+        if self.mode == '刊物':
+            uy = base+glyph[3]+15
+            for lo, hi in marks:
+                lo, hi = max(start, lo), min(end, hi)
+                if lo < hi:
+                    rx0 = round(ink_edge(lo))+1
+                    rx1 = round(ink_edge(hi, True))-1
+                    if rx1 > rx0:
+                        draw.line((rx0, uy, rx1, uy), fill=JOURNAL_STYLE['underline'], width=4)
+                        rectangles.append((rx0, uy-2, rx1, uy+2))
         bbox = layer.getbbox()
         if bbox is None:
             bbox = (self.p['x'], base+glyph[1], self.p['x']+1, base+glyph[3])
@@ -1235,7 +1428,7 @@ class TextLayout:
                                    ink_bounds=[self.block_x(row['block']), base+g[1], p['right'], base+g[3]]))
             return dict(rows=placed, bottom=placed[-1]['ink_bounds'][3])
         base = top-self.metric(rows[0])[1]
-        if self.mode == '长文' and self.numbered(rows[0]['block']):
+        if self.numbered(rows[0]['block']):
             base += 40
         for i, row in enumerate(rows):
             box = self.metric(row)
@@ -1252,7 +1445,7 @@ class TextLayout:
             placed.append(dict(row, baseline=base,
                                ink_bounds=[box[0], base+box[1], box[2], base+box[3]]))
         bottom = placed[-1]['ink_bounds'][3]
-        if self.mode == '长文' and self.numbered(rows[-1]['block']):
+        if self.numbered(rows[-1]['block']):
             bottom += 40
         return dict(rows=placed, bottom=bottom)
 
@@ -1267,66 +1460,90 @@ class TextLayout:
 
     def fit(self, rows, i, top, stop=None):
         limit = len(rows) if stop is None else stop
-        if self.mode == '备忘录':
-            k = i
-            for t in range(i+1, limit+1):
-                if self.place(rows[i:t], top)['bottom'] > self.p['bottom']:
-                    break
-                k = t
-            if k == i:
-                raise ValueError('阅读区容不下标题及后文或合法续行。')
-            if k < limit:
-                while k > i and not self.legal_end(rows, i, k):
-                    k -= 1
-                if k == i:
-                    raise ValueError('阅读区容不下标题及后文或合法续行。')
-                def splits(pos):
-                    lr, nr = rows[pos-1], rows[pos]
-                    return lr['block'] == nr['block'] and any(a < lr['end'] < b for a, b in self.marks[lr['block']])
-                def end_score(r):
-                    if r['para_end']:
-                        return 3
-                    ch = self.blocks[r['block']]['text'][r['end']-1]
-                    return 2 if ch in '。！？…”》）】' else 1 if ch in '；，：、' else 0
-                next_r = rows[k]
-                widow = (not next_r['para_start'] and next_r['para_end'] and (next_r['end']-next_r['offset']) <= 4)
-                if (splits(k) or widow) and k-1 > i and self.legal_end(rows, i, k-1):
-                    k -= 1
-                if end_score(rows[k-1]) == 0:
-                    best_k, best_sc, cur_blk = k, 0, rows[k-1]['block']
-                    for d in (1, 2):
-                        cand = k-d
-                        if cand-i < 5 or not self.legal_end(rows, i, cand) or splits(cand) or rows[cand-1]['block'] != cur_blk:
-                            continue
-                        sc = end_score(rows[cand-1])
-                        if sc > best_sc:
-                            best_sc, best_k = sc, cand
-                            if sc >= 2:
-                                break
-                    k = best_k
-            return dict(self.place(rows[i:k], top), stop=k)
-        best, clean = None, None
+        bottom = self.p['bottom']
+        max_gap = 320 if self.mode == '备忘录' else 360
+        eligible, clean = {}, {}
         for j in range(i+1, limit+1):
             page = self.place(rows[i:j], top)
-            if page['bottom'] > self.p['bottom']:
+            if page['bottom'] > bottom:
                 break
-            if self.legal_end(rows, i, j):
-                best = dict(page, stop=j)
-                widow = j < limit and rows[j]['para_end'] and not rows[j]['para_start'] and (rows[j]['end']-rows[j]['offset']) <= 6
-                orphan = j < limit and rows[j-1]['para_start'] and not rows[j-1]['para_end'] and (j-i) >= 4
-                if not widow and not orphan:
-                    clean = best
-        if best is None:
+            if not self.legal_end(rows, i, j):
+                continue
+            eligible[j] = page
+            if j == limit or rows[j-1]['para_end']:
+                clean[j] = page
+                continue
+            last, following = rows[j-1], rows[j]
+            split = any(a < last['end'] < z for a, z in self.marks[last['block']])
+            widow = following['para_end'] and following['end']-following['offset'] <= (4 if self.mode == '备忘录' else 6)
+            orphan = self.mode != '备忘录' and last['para_start'] and (j-i) >= 4
+            if not split and not widow and not orphan:
+                clean[j] = page
+        if not eligible:
             raise ValueError('阅读区容不下标题及后文或合法续行。')
-        return clean or best
+        fullest = max(eligible)
+        def fits_gap(j):
+            gap = bottom-eligible[j]['bottom']
+            return gap <= min(max_gap, (bottom-top)*0.35)
+
+        # Keep advancing even when an exceptionally long mark spans the whole page.
+        k = max(clean, default=fullest)
+        def score(j):
+            row = rows[j-1]
+            if row['para_end']:
+                return 3
+            ch = self.blocks[row['block']]['text'][row['end']-1]
+            return 2 if ch in '。！？…”》）】.!?' else 1 if ch in '；，：、,;:' else 0
+
+        if k < limit and not score(k):
+            block = rows[k-1]['block']
+            candidates = [j for j in (k-1, k-2) if j in clean and fits_gap(j)]
+            same = [j for j in candidates if rows[j-1]['block'] == block and score(j)]
+            if same:
+                k = max(same, key=score)
+            else:
+                # Only move a newly started, still unfinished paragraph as a whole.
+                k = next((j for j in candidates if rows[j]['block'] == block
+                          and rows[j]['para_start'] and rows[j-1]['para_end']), k)
+        return dict(eligible[k], stop=k)
+
+    def bilingual_pages(self):
+        if not self.pairs:
+            raise ValueError('刊物双语模式缺少正文pairs。')
+        j = JOURNAL_STYLE
+        _, _, en_w, cn_w = _bi_geometry()
+        cn_font = self.font(j['bi_cn_size'], 'regular')
+        en_font = self.font(j['bi_en_size'], 'latin')
+        top, bottom, gap = j['bi_top'], j['bi_bottom'], j['bi_group_gap']
+        pages, cur_items, cur_y, physical = [dict(kind='cover', rows=[])], [], top, 2
+        for pi, pair in enumerate(self.pairs):
+            en_lines = _wrap_latin_left(pair['en'], en_w, en_font, page_num=physical)
+            cn_rows = [(a, z) for a, z, _ in wrapped_rows(
+                pair['zh'], cn_w, lambda a, z: mixed_width(cn_font, pair['zh'][a:z], self.lang), strict=True)]
+            en_h = (len(en_lines)-1)*j['bi_en_step']+j['bi_en_size']
+            cn_h = (len(cn_rows)-1)*j['bi_cn_step']+j['bi_cn_size']
+            block_h = max(en_h, cn_h)
+            if top+block_h > bottom:
+                target_page = physical+1 if cur_items else physical
+                raise ValueError(f'刊物双语第{target_page}页单组段落过高，超出单页版心，请按语义拆分为两组。')
+            if cur_items and cur_y+block_h > bottom:
+                pages.append(dict(kind='bilingual_body', items=cur_items, bottom=cur_y-gap, rows=[]))
+                cur_items, cur_y, physical = [], top, physical+1
+            cur_items.append(dict(pair=pi, y=cur_y, en_lines=en_lines, cn_rows=cn_rows, height=block_h))
+            cur_y += block_h+gap
+        if cur_items:
+            pages.append(dict(kind='bilingual_body', items=cur_items, bottom=cur_y-gap, rows=[]))
+        return pages
 
     def pages(self, cover_only=False):
-        if self.mode == '长文' and cover_only:
-            return [dict(kind='cover', rows=[], gaps=[])]
+        if self.mode in ('长文', '刊物') and cover_only:
+            return [dict(kind='cover', rows=[])]
+        if self.mode == '刊物' and self.bilingual:
+            return self.bilingual_pages()
         rows = [r for bi in range(len(self.blocks)) for r in self.natural_lines(bi)]
         if not rows:
             raise ValueError('缺少正文blocks。')
-        pages = [dict(kind='cover', rows=[], gaps=[])] if self.mode == '长文' else []
+        pages = [dict(kind='cover', rows=[])] if self.mode in ('长文', '刊物') else []
         first_top = self.p['top']
         if self.mode == '备忘录':
             probe = Image.new('RGB', (W, H), self.p['paper'])
@@ -1394,7 +1611,7 @@ class TextLayout:
             if physical == total and body_bottom is not None and body_bottom < c['end_limit_y']:
                 sy = body_bottom+c['end_gap']
                 d.rounded_rectangle((p['x'], sy, p['x']+56, sy+5), radius=3, fill=p['accent'])
-                draw_tracked(d, self.font(36, 'medium'), f'END · {author}', p['x'], sy+28, 6, c['footer_color'])
+                draw_tracked(d, self.font(36, 'medium'), 'END', p['x'], sy+28, 6, c['footer_color'])
             d.text((p['x'], c['footer_text_y']), author, font=self.font(c['footer_size'], 'medium'),
                    fill=c['footer_color'], anchor='lt', **self.lang)
             draw_tracked(d, self.font(c['page_num_size'], 'regular'), f'{body_page:02d} / {total:02d}',
@@ -1411,15 +1628,7 @@ class TextLayout:
                 draw_tracked(d, self.font(32, 'sans'), f'END · {author}', p['x'], sy+32, 6, '#9A948A')
         fy = 2690 if physical == 1 else 2616
         lx, rx = (180, 1980) if physical == 1 else (p['x'], p['right'])
-        d.line((lx, fy, rx, fy), fill=p['rule'], width=2)
-        draw_tracked(d, self.font(32, 'sans'), name, lx, fy+42, 7, p['muted'])
-        draw_tracked(d, self.font(32, 'sans'), f'{physical:02d} / {total:02d}', rx, fy+42, 5, p['muted'], right=True)
-
-    def title_layer(self, text, size, role):
-        face = self.font(size, role)
-        layer = Image.new('RGBA', (W, size*3))
-        draw_mixed(ImageDraw.Draw(layer), 0, size*2, text, face, '#161513' if self.mode == '长文' else self.p['title_ink'], self.lang)
-        return layer, layer.getbbox(), mixed_width(face, text, self.lang)
+        _draw_page_footer(d, self.font(32, 'sans'), name, physical, total, lx, rx, fy, p['rule'], p['muted'])
 
     def titles(self, im):
         lines, p = self.spec['title_lines'], self.p
@@ -1443,57 +1652,85 @@ class TextLayout:
                                      body_gap=p['title_after'], date=self.memo_date)
             return
 
+    def article_cover_layout(self, photo_size=None):
         cfg, spec, font = ARTICLE_COVER, self.spec, self.font
-        author, _, label = author_meta(spec)
-        draw_tracked(d, font(34, 'sans'), label, 180, 198, 6, p['muted'])
-        d.text((1980, 194), author, font=font(38, 'sans_medium'), fill='#3D3B37', anchor='rt', **self.lang)
-        d.line((180, 268, 1980, 268), fill=p['rule'], width=2)
-
-        l, t, r, b = cfg['photo_box']
-        im.paste(fit_image(spec['cover'], (r-l, b-t), spec.get('cover_crop')), (l, t))
-        d.rectangle((l, t, r-1, b-1), outline='#E0DBD0', width=2)
-
-        subtitle = spec.get('cover_subtitle', cfg['subtitle'])
+        lines = spec['title_lines']
+        semantic_lines(lines, 'title_lines须为按语义准备的1至2行非空标题。')
+        l, t, r, default_bottom = cfg['photo_box']
+        footer_y = 2690
+        subtitle = spec.get('cover_subtitle', '')
         if not isinstance(subtitle, str):
             raise ValueError('cover_subtitle须为文字；空字符串关闭副题。')
+        subtitle = subtitle if subtitle.strip() else ''
         sub_face = font(cfg['subtitle_size'], 'sans')
-        subtitle_height = sub_face.getbbox(subtitle, anchor='lt', **self.lang)[3] if subtitle else 0
+        sub_box = ink_bounds(subtitle, sub_face, self.lang) if subtitle else (0, 0, 0, 0)
+        if sub_box[2]-sub_box[0] > r-l:
+            raise ValueError('封面副题超出版心。')
         sizes = spec.get('cover_title_sizes')
         if sizes is not None and (not isinstance(sizes, list) or len(sizes) != len(lines)
                                   or any(type(n) is not int or not 0 < n <= H for n in sizes)):
             raise ValueError('cover_title_sizes须逐行提供1至画布高度的整数字号。')
-        accent_y = b+cfg['accent_gap']
+        # Explicit sizes retain the previous minimum clearance before offsets.
+        margin = 20 if sizes is not None else 128
         for size in ([sizes[0]] if sizes is not None else range(cfg['title_max'], 0, -1)):
-            layers = [self.title_layer(text, n, 'bold')
-                      for text, n in zip(lines, sizes if sizes is not None else [size]*len(lines))]
-            heights = [box[3]-box[1] for _, box, _ in layers]
-            top = accent_y+8+cfg['accent_to_title']
+            faces = [font(n, 'bold') for n in (sizes or [size]*len(lines))]
+            boxes = [ink_bounds(text, face, self.lang) for text, face in zip(lines, faces)]
+            widths = [rr-ll for ll, _, rr, _ in boxes]
             gap = round(cfg['title_gap']*size/cfg['title_max'])
-            title_bottom = top+sum(heights)+gap*(len(lines)-1)
-            subtitle_top = title_bottom+(cfg['subtitle_gap'] if subtitle else 0)
-            block_bottom = subtitle_top+subtitle_height if subtitle else title_bottom
-            if max(width for _, _, width in layers) <= r-l and block_bottom < 2670:
+            block_height = 8+cfg['accent_to_title']+sum(bb-tt for _, tt, _, bb in boxes)+gap*(len(lines)-1)
+            if subtitle:
+                block_height += cfg['subtitle_gap']+sub_box[3]-sub_box[1]
+            if max(widths) <= r-l and default_bottom+cfg['accent_gap']+block_height <= footer_y-margin:
                 break
         else:
-            raise ValueError('两行标题超出版心。')
+            raise ValueError('长文封面标题超出阅读区，请调整断行或显式字号。')
+
         offset = spec.get('cover_title_offset_y', 0)
         if type(offset) is not int:
             raise ValueError('cover_title_offset_y须为整数像素，负数上移、正数下移。')
-        if accent_y+offset < b+16 or block_bottom+offset >= 2690:
+        spare = footer_y-default_bottom-cfg['accent_gap']-block_height-128
+        extension = 0
+        if photo_size and spec.get('cover_crop') is None:
+            ow, oh = photo_size
+            default_visible = min(ow, oh*(r-l)/(default_bottom-t))
+            max_height = math.floor(oh*(r-l)/(0.9*default_visible))
+            # Keep enough of the two margins to honor a legal explicit offset.
+            reserved = max(0, math.ceil((-offset-66)/0.45), math.ceil((offset-127)/0.55))
+            extension = max(0, min(220, max_height-(default_bottom-t), spare-reserved))
+        b = default_bottom+extension
+        accent_y = b+cfg['accent_gap']+round(max(0, spare-extension)*0.45)+offset
+        if accent_y < b+16 or accent_y+block_height >= footer_y:
             raise ValueError('标题偏移后进入照片或页脚，请减小偏移量。')
-        accent_y += offset
-        top += offset
-        subtitle_top += offset
+        top = accent_y+8+cfg['accent_to_title']
+        rows = []
+        for text, face, (ll, tt, _, bb) in zip(lines, faces, boxes):
+            rows.append((text, l-ll, top-tt, face))
+            top += bb-tt+gap
+        subtitle_top = top-gap+cfg['subtitle_gap'] if subtitle else None
+        sub_row = (subtitle, l-sub_box[0], subtitle_top-sub_box[1], sub_face) if subtitle else None
+        self.title_record = dict(size=size, sizes=sizes or [size]*len(lines), gap=gap, subtitle_top=subtitle_top,
+                                 subtitle=subtitle, photo_box=[l, t, r, b])
+        return widths, accent_y, rows, sub_row
+
+    def draw_article_cover(self, im):
+        spec, p = self.spec, self.p
+        photo = load_image(spec['cover'], spec.get('cover_crop'))
+        widths, accent_y, rows, sub_row = self.article_cover_layout(photo.size)
+        l, t, r, b = self.title_record['photo_box']
+        im.paste(ImageOps.fit(photo, (r-l, b-t), method=Image.Resampling.LANCZOS), (l, t))
+        d = ImageDraw.Draw(im)
+        author, _, label = author_meta(spec)
+        draw_tracked(d, self.font(34, 'sans'), label, 180, 198, 6, p['muted'])
+        d.text((1980, 194), author, font=self.font(38, 'sans_medium'), fill='#3D3B37', anchor='rt', **self.lang)
+        d.line((180, 268, 1980, 268), fill=p['rule'], width=2)
+        d.rectangle((l, t, r-1, b-1), outline='#E0DBD0', width=2)
         d.rounded_rectangle((l, accent_y, l+88, accent_y+8), radius=4, fill=p['accent'])
-        for layer, box, _ in layers:
-            im.paste(layer, (l, top-box[1]), layer)
-            top += box[3]-box[1]+gap
-        if subtitle:
-            if mixed_width(sub_face, subtitle, self.lang) > r-l:
-                raise ValueError('固定副题超出版心。')
-            d.text((l, subtitle_top), subtitle, font=sub_face, fill='#68645C', anchor='lt', **self.lang)
-        self.title_record = dict(size=size, sizes=sizes or [size]*len(lines), gap=gap, subtitle_top=subtitle_top if subtitle else None,
-                                 subtitle=subtitle, photo_box=cfg['photo_box'])
+        for text, x, baseline, face in rows:
+            draw_mixed(d, x, baseline, text, face, '#161513', self.lang)
+        if sub_row:
+            text, x, baseline, face = sub_row
+            draw_mixed(d, x, baseline, text, face, '#68645C', self.lang)
+        return widths
 
     def draw_memo_selection(self, im, rows):
         c, p = MEMO_CHROME, self.p
@@ -1541,24 +1778,225 @@ class TextLayout:
         c, pad, S = MEMO_CHROME, 40, 4
         min_x, max_x = max(0, min(first_r[0], last_r[2]) - pad), min(W, max(first_r[0], last_r[2]) + pad)
         min_y, max_y = max(0, first_r[1] - pad), min(H, last_r[3] + pad)
-        hi = Image.new('RGBA', ((max_x - min_x) * S, (max_y - min_y) * S), (0, 0, 0, 0))
-        hd = ImageDraw.Draw(hi)
-        col, sw, br = self.p['accent'], c['handle_stem_w'] * S, c['handle_ball_r'] * S
-        sx, sy0, sy1 = (first_r[0] - min_x) * S, (first_r[1] - min_y) * S, (first_r[3] - min_y) * S
-        hd.line((sx, sy0 - 2 * S, sx, sy1), fill=col, width=sw)
-        hd.ellipse((sx - br, sy0 - br * 2 + 2 * S, sx + br, sy0 + 2 * S), fill=col)
-        ex, ey0, ey1 = (last_r[2] - min_x) * S, (last_r[1] - min_y) * S, (last_r[3] - min_y) * S
-        hd.line((ex, ey0, ex, ey1 + 2 * S), fill=col, width=sw)
-        hd.ellipse((ex - br, ey1 - 2 * S, ex + br, ey1 + br * 2 - 2 * S), fill=col)
-        sm = hi.resize((max_x - min_x, max_y - min_y), Image.Resampling.LANCZOS)
-        im.paste(sm, (min_x, min_y), sm)
+        with _supersample(im, min_x, min_y, max_x - min_x, max_y - min_y, S) as hd:
+            col, sw, br = self.p['accent'], c['handle_stem_w'] * S, c['handle_ball_r'] * S
+            sx, sy0, sy1 = (first_r[0] - min_x) * S, (first_r[1] - min_y) * S, (first_r[3] - min_y) * S
+            hd.line((sx, sy0 - 2 * S, sx, sy1), fill=col, width=sw)
+            hd.ellipse((sx - br, sy0 - br * 2 + 2 * S, sx + br, sy0 + 2 * S), fill=col)
+            ex, ey0, ey1 = (last_r[2] - min_x) * S, (last_r[1] - min_y) * S, (last_r[3] - min_y) * S
+            hd.line((ex, ey0, ex, ey1 + 2 * S), fill=col, width=sw)
+            hd.ellipse((ex - br, ey1 - 2 * S, ex + br, ey1 + br * 2 - 2 * S), fill=col)
+
+    def journal_cover_layout(self):
+        spec, j = self.spec, JOURNAL_STYLE
+        lines = spec['title_lines']
+        semantic_lines(lines, '刊物封面title_lines须为按语义准备的1至2行非空标题。')
+        for k in ('cover_kicker', 'cover_lead', 'cover_lead_en'):
+            if k in spec and not isinstance(spec[k], str):
+                raise ValueError(f'{k}须为文字；空字符串关闭。')
+        kicker = spec.get('cover_kicker', '').strip()
+        lead = spec.get('cover_lead', '').strip()
+        lead_en = spec.get('cover_lead_en', '').strip() if self.bilingual else ''
+        bar_h, illo_top = j['cover_bar_h'], j['illo_top']
+        title_top = bar_h+(194 if kicker else 98)
+
+        lead_margin_x = 124
+        lead_w = W-lead_margin_x*2
+        lead_info = None
+        if self.bilingual and (lead or lead_en):
+            en_f, cn_f = self.font(44, 'latin'), self.font(48, 'regular')
+            col_gap = 64
+            en_w = round((lead_w-col_gap)*j['bi_en_ratio'])
+            cn_w = lead_w-col_gap-en_w
+            en_lines = _wrap_latin_left(lead_en, en_w, en_f) if lead_en else []
+            cn_rows = [(a, z) for a, z, _ in wrapped_rows(
+                lead, cn_w, lambda a, z: mixed_width(cn_f, lead[a:z], self.lang), strict=True)] if lead else []
+            lead_h = max(len(en_lines)*68 if en_lines else 0, len(cn_rows)*74 if cn_rows else 0)
+            arrow_y = illo_top-lead_h-118
+            lead_info = dict(bilingual=True, arrow_y=arrow_y, margin_x=lead_margin_x,
+                             en_w=en_w, col_gap=col_gap, en_lines=en_lines, cn_rows=cn_rows,
+                             lead=lead, en_f=en_f, cn_f=cn_f)
+        elif lead:
+            lead_f = self.font(62, 'regular')
+            cn_rows = [(a, z) for a, z, _ in wrapped_rows(
+                lead, lead_w, lambda a, z: mixed_width(lead_f, lead[a:z], self.lang), strict=True)]
+            lead_h = (len(cn_rows)-1)*94+62
+            arrow_y = illo_top-lead_h-134
+            lead_info = dict(bilingual=False, arrow_y=arrow_y, margin_x=lead_margin_x,
+                             cn_rows=cn_rows, lead=lead, cn_f=lead_f)
+        else:
+            arrow_y = illo_top-40
+
+        title_bot = arrow_y-52
+        title_max_w = W-216
+        avail_h = title_bot-title_top
+        target = 276 if len(lines) == 1 else (260 if not kicker else 248)
+        for size in range(target, 90, -2):
+            face = self.font(size, 'black')
+            boxes = [ink_bounds(t, face, self.lang) for t in lines]
+            widths = [b[2]-b[0] for b in boxes]
+            line_gap = round(size*0.42)
+            total_h = sum(b[3]-b[1] for b in boxes)+line_gap*(len(lines)-1)
+            if max(widths) <= title_max_w and total_h <= avail_h:
+                break
+        else:
+            raise ValueError('刊物封面标题超出阅读区，请调整断行。')
+
+        cur_top = title_top+(avail_h-total_h)/2.0-8
+        title_rows = []
+        for text, (ll, tt, rr, bb) in zip(lines, boxes):
+            title_rows.append((text, (W-(rr-ll))/2.0-ll, cur_top-tt, face))
+            cur_top += (bb-tt)+line_gap
+
+        self.title_record = dict(size=size, sizes=[size]*len(lines), kicker=kicker, lead=lead,
+                                 bilingual=self.bilingual, photo_box=[0, illo_top, W, H])
+        self.journal_warnings = cover_warnings('刊物', size, widths)
+        if len(lines) == 1 and (len(real_chars(lines[0])) >= 9 or size < 220):
+            self.journal_warnings.append(f'刊物封面单行标题偏长（{size}px），建议按语义拆为两行以改善上下留白。')
+        if lead_info and len(lead_info['cn_rows']) >= 2:
+            a, z = lead_info['cn_rows'][-1]
+            if len(real_chars(lead[a:z])) <= 3:
+                self.journal_warnings.append(f'刊物封面导语末行过短：「{lead[a:z]}」。')
+        return widths, title_rows, kicker, lead_info
+
+    def _fit_journal_tracked(self, text, role, size, min_size, spacing, sp_step, max_w):
+        face = self.font(size, role)
+        while _tracked_tokens(text, face, spacing)[3] > max_w and size > min_size:
+            size -= 2
+            spacing = max(2.0, spacing-sp_step)
+            face = self.font(size, role)
+        return face, spacing
+
+    def draw_journal_cover(self, im):
+        spec, j = self.spec, JOURNAL_STYLE
+        widths, title_rows, kicker, lead_info = self.journal_cover_layout()
+        d = ImageDraw.Draw(im)
+        bar_h, illo_top = j['cover_bar_h'], j['illo_top']
+        author, _, label = author_meta(spec)
+        d.rectangle((0, 0, W, bar_h), fill=j['header'])
+        _draw_journal_tracked(d, 116, bar_h/2.0, label, self.font(46, 'bold'), 5.0, j['header_ink'], align='left')
+        rf = self.font(44, 'regular')
+        rb = rf.getbbox(author, anchor='ls', **self.lang)
+        d.text((W-116-rf.getlength(author, **self.lang), round(bar_h/2.0-(rb[1]+rb[3])/2.0)),
+               author, font=rf, fill=j['header_ink'], anchor='ls', **self.lang)
+
+        if kicker:
+            k_latin = not any(ord(c) >= 0x2E80 for c in kicker)
+            role, k_size, k_sp = ('latin', 52, 4.0) if k_latin else ('regular', 58, 11.0)
+            kf, k_sp = self._fit_journal_tracked(kicker, role, k_size, 34, k_sp, 0.5, W-240)
+            _draw_journal_tracked(d, W/2.0, bar_h+114, kicker, kf, k_sp, j['kicker'], align='center')
+
+        for text, x, base, face in title_rows:
+            draw_mixed(d, x, base, text, face, j['ink'], self.lang)
+
+        if lead_info:
+            mx = lead_info['margin_x']
+            _draw_dotted_arrow(d, mx, W-mx, lead_info['arrow_y'], j['ink'])
+            if lead_info['bilingual']:
+                ly = lead_info['arrow_y']+84
+                for line in lead_info['en_lines']:
+                    d.text((mx, ly), line, font=lead_info['en_f'], fill=j['ink'], anchor='ls')
+                    ly += 68
+                cy = lead_info['arrow_y']+84
+                cn_x = mx+lead_info['en_w']+lead_info['col_gap']
+                for a, z in lead_info['cn_rows']:
+                    draw_mixed(d, cn_x, cy, lead_info['lead'][a:z], lead_info['cn_f'], j['ink'], self.lang)
+                    cy += 74
+            else:
+                ly = lead_info['arrow_y']+104
+                for a, z in lead_info['cn_rows']:
+                    draw_mixed(d, mx, ly, lead_info['lead'][a:z], lead_info['cn_f'], j['ink'], self.lang)
+                    ly += 94
+
+        im.paste(fit_image(spec['cover'], (W, H-illo_top), spec.get('cover_crop')), (0, illo_top))
+        return widths
+
+    def draw_journal_inner_chrome(self, im, physical, total, body_bottom=None):
+        spec, j = self.spec, JOURNAL_STYLE
+        d = ImageDraw.Draw(im)
+        bar_h = j['inner_bar_h']
+        d.rectangle((0, 0, W, bar_h), fill=j['header'])
+        fallback = spec.get('header_title') or spec.get('title') or ''.join(spec.get('title_lines', []))
+        htitle = str((spec.get('header_title_en') or fallback) if self.bilingual else fallback).strip()
+        if htitle:
+            h_latin = not any(ord(c) >= 0x2E80 for c in htitle)
+            role, h_sp = ('latin', 5.0) if h_latin else ('bold', 8.0)
+            hf, h_sp = self._fit_journal_tracked(htitle, role, 68, 44, h_sp, 0.4, W-220)
+            _draw_journal_tracked(d, W/2.0, bar_h/2.0, htitle, hf, h_sp, j['header_ink'], align='center')
+
+        author, _, _ = author_meta(spec)
+        af = self.font(42, 'regular')
+        ar = W-(j['bi_margin_x'] if self.bilingual else self.p['x'])
+        d.text((ar-af.getlength(author, **self.lang), bar_h+72), author, font=af, fill=j['muted'], anchor='ls', **self.lang)
+        _draw_dashed_rule(d, 0, W, bar_h+98, j['dash'])
+
+        if physical == total and body_bottom is not None and body_bottom < 2120:
+            ex = j['bi_margin_x'] if self.bilingual else self.p['x']
+            sy = body_bottom+132
+            d.rounded_rectangle((ex, sy, ex+56, sy+5), radius=2, fill=j['accent'])
+            draw_tracked(d, self.font(32, 'sans'), f'END · {author}', ex, sy+32, 6, j['page_num'])
+
+        _draw_journal_tracked(d, W/2.0, H-96, f'{physical:02d} / {total:02d}', self.font(36, 'latin'), 3.0, j['page_num'], align='center')
+
+    def draw_bilingual_body(self, im, plan):
+        j, d = JOURNAL_STYLE, ImageDraw.Draw(im)
+        en_x, cn_x, _, _ = _bi_geometry()
+        en_f, cn_f = self.font(j['bi_en_size'], 'latin'), self.font(j['bi_cn_size'], 'regular')
+        glyph = cn_f.getbbox('国', anchor='ls', **self.lang)
+        for item in plan['items']:
+            pi = item['pair']
+            zh = self.pairs[pi]['zh']
+            marks = self.pair_marks[pi]
+            ey = item['y']
+            for line in item['en_lines']:
+                d.text((en_x, ey), line, font=en_f, fill=j['ink'], anchor='ls')
+                ey += j['bi_en_step']
+            cy = item['y']
+            for a, z in item['cn_rows']:
+                line_text = zh[a:z]
+                draw_mixed(d, cn_x, cy, line_text, cn_f, j['ink'], self.lang)
+                if marks:
+                    uy = cy+glyph[3]+14
+                    for m0, m1 in marks:
+                        lo, hi = max(a, m0), min(z, m1)
+                        if lo < hi:
+                            sx = cn_x+mixed_width(cn_f, zh[a:lo], self.lang)+1
+                            sub = zh[a:hi]
+                            ex = cn_x+mixed_width(cn_f, sub, self.lang)
+                            if sub[-1] in CLOSING:
+                                adv = cn_f.getlength(sub[-1], **self.lang)
+                                rb = cn_f.getbbox(sub[-1], anchor='ls', **self.lang)[2]
+                                ex -= max(0.0, adv-rb-2.0)
+                            if ex > sx:
+                                d.line((round(sx), uy, round(ex)-1, uy), fill=j['underline'], width=4)
+                cy += j['bi_cn_step']
 
     def page_image(self, plan, physical, total, body_page=None):
         cover, p = plan['kind'] == 'cover', self.p
+        if self.mode == '刊物':
+            im = journal_paper()
+            if cover:
+                self.cover_widths = self.draw_journal_cover(im)
+                return im, dict(kind='cover', physical_page=1, title_size=self.title_record['size'],
+                                photo_box=self.title_record['photo_box'], photo_source=self.spec['cover'])
+            if plan['kind'] == 'bilingual_body':
+                self.draw_bilingual_body(im, plan)
+                self.draw_journal_inner_chrome(im, physical, total, plan.get('bottom'))
+                return im, dict(kind='body', physical_page=physical, body_page=body_page,
+                                body_bottom=plan.get('bottom'), body_limit=JOURNAL_STYLE['bi_bottom'],
+                                bilingual=True)
+            for row in plan['rows']:
+                layer, _, _ = self.row_layer(row)
+                im.paste(layer, (0, row['baseline'] - 220), layer)
+            self.draw_journal_inner_chrome(im, physical, total, plan.get('bottom'))
+            return im, dict(kind=plan['kind'], physical_page=physical, body_page=body_page,
+                            body_bottom=plan.get('bottom'), body_limit=p['bottom'])
         im = Image.new('RGB', (W, H), p['paper'])
         if not cover and self.mode == '备忘录':
             self.toolbar(im, show_date=(body_page == 1))
-        if cover or (self.mode == '备忘录' and body_page == 1):
+        if cover:
+            self.cover_widths = self.draw_article_cover(im)
+        elif self.mode == '备忘录' and body_page == 1:
             self.titles(im)
         memo_handles = None
         if self.mode == '备忘录' and not cover:
@@ -1586,7 +2024,7 @@ class TextLayout:
                 number = block['number']
                 if type(number) is not int or number < 1:
                     raise ValueError('number must be a positive integer')
-                numeral, face = f'{number:02d}', self.font(44, 'number')
+                numeral, face = f'{number:02d}', self.font(48, 'number')
                 top, bottom = rows[0]['ink_bounds'][1], rows[-1]['ink_bounds'][3]
                 box = face.getbbox(numeral, anchor='lt')
                 ny = round((top+bottom-(box[3]-box[1]))/2)
@@ -1621,13 +2059,11 @@ def apply_personal(spec, mode, config, personal):
         spec['fonts'] = merged
     if not spec.get('footer') and personal.get('footer'):
         spec['footer'] = personal['footer']
-    if mode in ('图解', '备忘录', '长文'):
+    if mode in ('图解', '备忘录', '长文', '刊物'):
         author, _, default_label = author_meta(spec)
         spec['footer'] = author
-        if mode in ('图解', '长文') and not spec.get('channel_label'):
+        if mode in ('图解', '长文', '刊物') and not spec.get('channel_label'):
             spec['channel_label'] = str(personal.get('channel_label') or default_label).strip()
-        if mode == '长文' and 'cover_subtitle' not in spec:
-            spec['cover_subtitle'] = personal.get('cover_subtitle', '')
 
 
 def _read_preview_lock(lock_path):
@@ -1648,12 +2084,15 @@ def _write_preview_lock(lock_path, payload):
     temp.replace(lock_path)
 
 
+@contextmanager
 def select_photo(spec, mode, base, config=None, personal=None, commit_gallery=True, preview_lock_path=None):
     if mode == '备忘录' or (mode == '图解' and not spec.get('gallery_request') and 'cover' not in spec):
+        yield
         return
     key = 'background' if mode in ('朋友圈', '字幕') else 'cover'
     if spec.get('user_selected_photo') is True and key in spec:
         spec.pop('gallery_id', None)
+        yield
         return
     if config is None or personal is None:
         config, personal = load_personal(spec, base)
@@ -1673,20 +2112,13 @@ def select_photo(spec, mode, base, config=None, personal=None, commit_gallery=Tr
         locked_photo = next((img for img in images if img['id'] == lock_data.get('gallery_id')), None)
         if locked_photo and lock_data.get('key') == key and lock_data.get('crop') is not None:
             locked_crop = lock_data['crop']
-    if not commit_gallery:
-        if locked_photo is not None:
-            photo = locked_photo
-        else:
-            data = json.loads(state.read_text(encoding='utf-8-sig')) if state.exists() else []
-            if request in data:
-                idx = data.index(request)
-            else:
-                offset = 0
-                if req_match and int(req_match.group(2)) > 1:
-                    prefix, attempt = req_match.group(1), int(req_match.group(2))
-                    offset = sum(1 for k in range(1, attempt) if f'{prefix}:{k}' not in data)
-                idx = len(data) + offset
-            photo = images[idx % len(images)]
+    def _prior_reqs(data):
+        if not req_match or int(req_match.group(2)) <= 1:
+            return []
+        prefix, attempt = req_match.group(1), int(req_match.group(2))
+        return [f'{prefix}:{k}' for k in range(1, attempt) if f'{prefix}:{k}' not in data]
+
+    def _apply_photo(photo):
         selected = resolved(catalog.parent, photo['source'])
         if key in spec and resolved(base, spec[key]) != selected:
             spec.pop(key+'_crop', None)
@@ -1694,10 +2126,21 @@ def select_photo(spec, mode, base, config=None, personal=None, commit_gallery=Tr
         if key+'_crop' not in spec and locked_crop is not None:
             spec[key+'_crop'] = locked_crop
         spec['gallery_id'] = photo['id']
+        return selected
+
+    if not commit_gallery:
+        if locked_photo is not None:
+            photo = locked_photo
+        else:
+            data = json.loads(state.read_text(encoding='utf-8-sig')) if state.exists() else []
+            idx = data.index(request) if request in data else len(data)+len(_prior_reqs(data))
+            photo = images[idx % len(images)]
+        selected = _apply_photo(photo)
         _write_preview_lock(preview_lock_path, {
             'gallery_request': request, 'catalog': str(catalog), 'key': key,
             'gallery_id': photo['id'], 'photo': selected, 'crop': spec.get(key+'_crop'),
         })
+        yield
         return
     state.parent.mkdir(parents=True, exist_ok=True)
     with state.with_suffix('.lock').open('a+', encoding='utf-8') as lock:
@@ -1710,24 +2153,14 @@ def select_photo(spec, mode, base, config=None, personal=None, commit_gallery=Tr
             fcntl.flock(lock, fcntl.LOCK_EX)
         data = json.loads(state.read_text(encoding='utf-8-sig')) if state.exists() else []
         if request not in data:
-            if req_match and int(req_match.group(2)) > 1:
-                prefix, attempt = req_match.group(1), int(req_match.group(2))
-                for k in range(1, attempt):
-                    prior = f'{prefix}:{k}'
-                    if prior not in data:
-                        data.append(prior)
+            data.extend(_prior_reqs(data))
             data.append(request)
         photo = locked_photo if locked_photo is not None else images[data.index(request) % len(images)]
-        selected = resolved(catalog.parent, photo['source'])
-        if key in spec and resolved(base, spec[key]) != selected:
-            spec.pop(key+'_crop', None)
-        spec[key] = selected
-        if key+'_crop' not in spec and locked_crop is not None:
-            spec[key+'_crop'] = locked_crop
+        _apply_photo(photo)
+        yield
         temp = state.with_suffix('.tmp')
         temp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
         temp.replace(state)
-    spec['gallery_id'] = photo['id']
 
 
 _SCALE_MAP = {'百': 1e2, '千': 1e3, 'k': 1e3, 'K': 1e3, '万': 1e4, 'w': 1e4, 'W': 1e4, '亿': 1e8}
@@ -1744,7 +2177,7 @@ _UNIT_ALIAS = {
 }
 _CN_DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
 _CN_UNITS = {'十': 10, '百': 100, '千': 1000, '万': 10000, '亿': 100000000}
-_UNIT_PAT = r'(?:%|％|人民币|rmb|RMB|美元|美金|个小时|小时|分钟|个月|个人|元|块|倍|天|日|周|月|年|人|位|名|次|篇|条|单|粉|家|件|张|页|步|个|秒|分|时|x|X|×|h|H)'
+_UNIT_PAT = r'(?:%|％|人民币|rmb|RMB|美元|美金|个小时|小时|分钟|个月|个人|元|块|倍|天|日|周|月|年|人|位|名|次|篇|条|项|组|单|粉|家|件|张|页|步|个|秒|分|时|x|X|×|h|H)'
 _NUM_TOK = r'-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
 _BAR_VAL_RE = re.compile(
     r'^\s*[~≈约超近+]?\s*(¥|￥|\$)?\s*(' + _NUM_TOK + r')\s*(?:([百千万亿kKwW])(\d)?)?\s*\+?\s*(' + _UNIT_PAT + r')?\s*$'
@@ -1902,7 +2335,7 @@ def _mention_matches_source(val, unit, src_mentions):
 _ORDINAL_UNITS = {'', '步', '条', '页', '张', '个', '篇'}
 
 
-def check_diagram_numbers(spec):
+def check_diagram_numbers(spec, warnings):
     errors = []
     source_text = str(spec.get('source_text') or '').strip()
     if not source_text:
@@ -1923,7 +2356,7 @@ def check_diagram_numbers(spec):
             out.append((prefix, obj))
         return out
 
-    for p_idx, page in enumerate(spec.get('pages', []), 1):
+    for p_idx, page in enumerate(spec.get('pages', []), 2 if _has_diagram_cover(spec) else 1):
         diag = page.get('diagram') or {}
         dkind = diag.get('kind')
         cols = diag.get('cols', []) if dkind == 'bars' else []
@@ -1955,6 +2388,12 @@ def check_diagram_numbers(spec):
                 if not ok:
                     if mismatches:
                         shown = f'{raw_tok}（表头单位:{inferred_unit}）' if (not unit and inferred_unit) else raw_tok
+                        # 名、位已归一为人；只放宽图形标签，正文仍须逐字一致。
+                        if label.startswith('diagram.') and eff_unit in {'人', '条', '项', '次', '组', '家'}:
+                            generic = next((v for v in mismatches if v.endswith('个')), None)
+                            if generic:
+                                warnings.append(f'图解第{p_idx}页 {label} 数值量词为“{shown}”（原文为“{generic}”），请确认指代一致。')
+                                continue
                         errors.append(
                             f'图解第{p_idx}页 {label} 数值单位与原文不符：{shown!r}（原文对应为 {", ".join(mismatches[:3])}），请核对原文或改写。'
                         )
@@ -1991,7 +2430,7 @@ def check_diagram_numbers(spec):
     return errors
 
 
-def prepare_spec(spec_file, apply_gallery=True, commit_gallery=True):
+def prepare_spec(spec_file):
     spec_file = Path(spec_file).resolve()
     spec = json.loads(spec_file.read_text(encoding='utf-8-sig'))
     mode = canonical_mode(spec['mode'])
@@ -2011,8 +2450,9 @@ def prepare_spec(spec_file, apply_gallery=True, commit_gallery=True):
         record = Path(spec.get('reuse_record', Path(reuse[0]).parent/'制作记录.json'))
         if record.is_file():
             old = json.loads(record.read_text(encoding='utf-8-sig'))
-            for key in ('source_text', 'blocks', 'paragraph_separator', 'fonts', 'cover', 'cover_crop',
-                        'cover_title_offset_y', 'footer', 'channel_label', 'cover_subtitle'):
+            for key in ('source_text', 'blocks', 'pairs', 'bilingual', 'paragraph_separator', 'fonts', 'cover', 'cover_crop',
+                        'cover_title_offset_y', 'footer', 'channel_label', 'cover_subtitle',
+                        'cover_kicker', 'cover_lead', 'cover_lead_en', 'header_title', 'header_title_en'):
                 if key == 'cover_crop' and ('cover' not in old or spec.get('cover') != resolved(record.parent, old['cover'])):
                     continue
                 if key not in spec and key in old:
@@ -2025,48 +2465,93 @@ def prepare_spec(spec_file, apply_gallery=True, commit_gallery=True):
             spec['reuse_record'] = str(record.resolve())
         elif mode == '长文' and not spec.get('blocks'):
             raise ValueError('复用正文请提供原制作记录reuse_record。')
-        if mode == '图解' and 'cover' not in spec and not spec.get('gallery_request'):
+        if mode == '图解' and not _has_diagram_cover(spec):
             raise ValueError('图解使用reuse_body换封面时须提供封面照片。')
     config, personal = load_personal(spec, spec_file.parent)
     apply_personal(spec, mode, config, personal)
-    if apply_gallery:
-        preview_lock = spec_file.parent/f'.{spec_file.stem}.preview-lock.json'
-        select_photo(spec, mode, spec_file.parent, config, personal, commit_gallery=commit_gallery, preview_lock_path=preview_lock)
-    return spec_file, spec, mode, reuse
+    return spec_file, spec, mode, reuse, config, personal
 
 
 def _validate_diagram_spec(spec):
     errors, warnings = [], []
     pages = spec.get('pages', [])
-    cover_offset = int('cover' in spec or bool(spec.get('gallery_request')))
-    prev_kind = None
+    cover_offset = int(_has_diagram_cover(spec))
+    prev_kind, previous_number = None, None
+    chapters = {}
+    long_diag_total, bottom_heavy_pages, run_len, max_run = 0, [], 0, 0
     for idx, page in enumerate(pages, 1):
         upper = page.get('upper', [])
         lower = page.get('lower', [])
+        physical = idx+cover_offset
+        for key, paragraphs in (('upper', upper), ('lower', lower)):
+            for i, para in enumerate(paragraphs):
+                if para.rstrip().rstrip("”’」』）》】〉〕〗］｝)]}>'\" \t").endswith(tuple('，,、；;：:')):
+                    errors.append(f'图解第{physical}页 {key}[{i}]：请按完整句界拆分，不要在逗号等句中标点处拆成独立段落。')
+        number = page.get('number')
+        if number is not None:
+            title = page.get('title') or ''.join(page.get('title_lines', []))
+            title = re.sub(r'(?:（续）|\(续\))$', '', title.strip()).rstrip()
+            try:
+                number = int(number)
+                if number < 1:
+                    raise ValueError
+            except (TypeError, ValueError):
+                errors.append(f'图解第{physical}页章节number须为正整数。')
+            else:
+                old_title, first = chapters.setdefault(number, (title, physical))
+                if old_title != title:
+                    errors.append(f'图解第{first}页与第{physical}页异题同号（{number:02d}）。')
+                if previous_number is None and number != 1:
+                    warnings.append(f'图解第{physical}页首个章节编号为{number}。')
+                elif previous_number is not None and number < previous_number:
+                    errors.append(f'图解第{physical}页编号逆序（{previous_number}→{number}）。')
+                elif previous_number is not None and number > previous_number+1:
+                    warnings.append(f'图解第{physical}页编号跳号（{previous_number}→{number}）。')
+                previous_number = number
+        elif previous_number is not None:
+            warnings.append(f'图解第{physical}页在已编号章节后未编号。')
         paragraphs = upper+lower
         matched = False
         for phrase in page.get('marks', []):
             if phrase and any(phrase in para for para in paragraphs):
                 matched = True
             else:
-                errors.append(f'图解第{idx}页强调短语不存在: {phrase!r}')
+                errors.append(f'图解第{physical}页强调短语不存在: {phrase!r}')
         if not matched and any(para.strip() for para in paragraphs):
             warnings.append(f'第{idx+cover_offset}页图解正文漏标：未命中高亮。')
-        diag = page.get('diagram')
-        if diag is None and page.get('image'):
-            diag = {'kind': 'image', 'image': page['image']}
+        diag = _page_diagram(page)
         if diag:
             dkind = InfographicLayout.canonical_diagram_kind(diag['kind'])
+            if dkind == 'versus' and str(diag.get('op', '')).strip() in ('+', '＋', '&', '与', '和'):
+                errors.append(f'图解第{physical}页：versus固定为左✕删除线与右✓正解；并列或互补请用columns或branch。')
             if prev_kind and dkind == prev_kind:
-                warnings.append(f'图解第{idx-1}页与第{idx}页连续使用同一种图形（{dkind}），可考虑换型增强节奏。')
+                warnings.append(f'图解第{physical-1}页与第{physical}页连续使用同一种图形（{dkind}），可考虑换型增强节奏。')
             prev_kind = dkind
             if dkind == 'bars':
                 try:
                     resolve_bar_ratios(diag.get('cols', []))
                 except ValueError as e:
-                    errors.append(f'图解第{idx}页: {e}')
+                    errors.append(f'图解第{physical}页: {e}')
+            body_len = len(re.sub(r'\s+', '', ''.join(paragraphs)))
+            if body_len >= 80:
+                long_diag_total += 1
+                if not any(str(p).strip() for p in lower):
+                    bottom_heavy_pages.append(idx+cover_offset)
+                    run_len += 1
+                    max_run = max(max_run, run_len)
+                else:
+                    run_len = 0
+            else:
+                run_len = 0
         else:
             prev_kind = None
+            run_len = 0
+    if max_run >= 3 or (long_diag_total >= 2 and len(bottom_heavy_pages) > long_diag_total/2):
+        page_str = '、'.join(str(p) for p in bottom_heavy_pages)
+        warnings.append(
+            f'图解配图沉底偏多（第{page_str}页正文较长但lower为空，{len(bottom_heavy_pages)}/{long_diag_total}页有图页沉底）：'
+            '建议按自然句界将正文拆置upper与lower，让图形居中穿插。'
+        )
     expected = str(spec.get('image_text') or spec.get('source_text') or '').strip()
     if pages and expected:
         actual = ''.join(p for page in pages for p in (page.get('upper', []) + page.get('lower', [])))
@@ -2074,8 +2559,32 @@ def _validate_diagram_spec(spec):
         if act_n != exp_n:
             pos = next((i for i, (a, b) in enumerate(zip(exp_n, act_n)) if a != b), min(len(exp_n), len(act_n)))
             errors.append(f'图解正文(upper+lower)未逐字承接完整原文（首处差异在「{exp_n[max(0,pos-6):pos+18]}」附近）；严禁未经同意删段或掐头去尾，仅获准精简才填image_text。')
-    errors.extend(check_diagram_numbers(spec))
+    errors.extend(check_diagram_numbers(spec, warnings))
     return errors, warnings
+
+
+def diagram_body_review(info, spec):
+    errors, warnings = _validate_diagram_spec(spec)
+    pages = spec.get('pages', [])
+    start = 1+int(_has_diagram_cover(spec))
+    try:
+        size, limiting, plans = info.body_layout(pages, start)
+    except ValueError as exc:
+        return errors+[str(exc)], warnings, None, [], []
+    for physical, (page, plan) in enumerate(zip(pages, plans), start):
+        for key, wrapped in (('upper', plan[3]), ('lower', plan[4])):
+            for para, rows in zip(page.get(key, []), wrapped):
+                for phrase in dict.fromkeys(page.get('marks', [])):
+                    if not phrase:
+                        continue
+                    for match in re.finditer(re.escape(phrase), para):
+                        lo, hi = match.span()
+                        parts = [para[max(lo, a):min(hi, z)] for a, z in rows if lo < z and hi > a]
+                        if len(parts) > 1:
+                            for part in (parts[0], parts[-1]):
+                                if len(real_chars(part)) <= 1:
+                                    warnings.append(f'第{physical}页高亮单字落行：「{phrase}」，落单片段「{real_chars(part) or part}」。')
+    return errors, warnings, size, limiting, plans
 
 
 def check_spec(spec_file):
@@ -2084,94 +2593,92 @@ def check_spec(spec_file):
                     errors=['缺少制图组件（Pillow），请按 references/environment.md 配齐后重试。'], warnings=[])
     errors, warnings, total_pages, mode = [], [], 0, None
     page_details = None
+    body_size, limiting_pages = None, []
     try:
-        _, spec, mode, reuse = prepare_spec(spec_file, apply_gallery=False)
+        _, spec, mode, reuse, _, _ = prepare_spec(spec_file)
         if mode in ('朋友圈', '字幕'):
             total_pages = 1
         elif mode == '图解':
             info = InfographicLayout(spec)
             pages = spec.get('pages', [])
-            has_cover = 'cover' in spec or bool(spec.get('gallery_request'))
+            has_cover = _has_diagram_cover(spec)
             total_pages = (1 if has_cover else 0) + len(pages) + len(reuse)
             if not total_pages:
                 errors.append('图解缺封面cover或内页pages。')
-            d_errs, d_warns = _validate_diagram_spec(spec)
+            d_errs, d_warns, body_size, limiting_pages, _ = diagram_body_review(info, spec)
             errors.extend(d_errs)
             warnings.extend(d_warns)
             if has_cover:
                 face, _, widths, _, _ = info._cover_layout()
-                if face.size < 180:
-                    warnings.append(f'图解封面字号偏小（{face.size}px），建议按语义调整断行。')
-                if len(widths) == 2 and widths[0] > widths[1]*1.45:
-                    warnings.append('图解封面两行视觉宽度失衡（首行明显偏长），建议按语义调整断行。')
-            h_map = {'versus': 390, 'columns': 390, 'timeline': 380, 'branch': 430,
-                     'funnel': 470, 'cycle': 510, 'venn': 520, 'bars': 520, 'image': 460}
-            width, usable = (W - 144) - 144, 2690 - 404
-            for idx, page in enumerate(pages, 1):
-                diag = page.get('diagram') or ({'kind': 'image', 'image': page['image']} if page.get('image') else None)
-                dkind = InfographicLayout.canonical_diagram_kind(diag['kind']) if diag else None
-                base_h = 0 if not dkind else h_map[dkind]
-                upper, lower = page.get('upper', []), page.get('lower', [])
-                fits = False
-                for size in range(84, 58, -2):
-                    step, p_gap, sec_gap = round(150*size/84), round(58*size/84), round(96*size/84)
-                    _, up_h = info.wrap_paragraphs(upper, width, size, step, p_gap)
-                    _, lo_h = info.wrap_paragraphs(lower, width, size, step, p_gap)
-                    gaps = (sec_gap if upper and diag else 0) + (sec_gap if diag and lower else (sec_gap if upper and lower else 0))
-                    if up_h + lo_h + base_h + gaps <= usable - 140:
-                        fits = True
-                        break
-                if not fits:
-                    errors.append(f'图解第{idx}页文字过长超出阅读区，请拆分为续页。')
+                warnings.extend(cover_warnings(mode, face.size, widths))
         else:
             text = TextLayout(spec, mode)
             plans = text.pages(cover_only=bool(reuse))
             total_pages = len(plans) + len(reuse)
+            if mode == '长文':
+                widths, *_ = text.article_cover_layout()
+                warnings.extend(cover_warnings(mode, min(text.title_record['sizes']), widths))
+            elif mode == '刊物':
+                text.journal_cover_layout()
+                warnings.extend(text.journal_warnings)
+                body_size = JOURNAL_STYLE['bi_cn_size'] if text.bilingual else text.p['size']
             page_details, mark_lines = [], {}
-            for physical, plan in enumerate(plans, 1):
-                if plan['kind'] != 'body':
-                    continue
-                rows_by_block = {}
-                for row in plan['rows']:
-                    rows_by_block.setdefault(row['block'], []).append(row)
-                detail = dict(page=physical, rows=len(plan['rows']),
-                              bottom_gap_px=text.p['bottom'] - plan['bottom'], marks_count=0, blocks=[])
-                for bi, rows in rows_by_block.items():
-                    content = text.blocks[bi]['text']
-                    lo, hi = rows[0]['offset'], rows[-1]['end']
-                    detail['blocks'].append(dict(block=bi, full=lo == 0 and hi == len(content), text=content[lo:hi]))
-                    for a, z in text.marks[bi]:
-                        if a >= hi or z <= lo:
-                            continue
-                        detail['marks_count'] += 1
-                        mark_lines.setdefault((bi, a, z), []).extend(
-                            (physical, content[max(a, row['offset']):min(z, row['end'])])
-                            for row in rows if a < row['end'] and z > row['offset']
-                        )
-                page_details.append(detail)
-                if not detail['marks_count']:
-                    warnings.append(f'第{physical}页正文漏标：未命中高亮。')
-                elif mode == '备忘录' and detail['marks_count'] > 1:
-                    warnings.append(f'第{physical}页备忘录命中{detail["marks_count"]}处高亮，仅渲染第1处。')
+            if mode == '刊物' and text.bilingual:
+                for physical, plan in enumerate(plans, 1):
+                    if plan['kind'] != 'bilingual_body':
+                        continue
+                    page_details.append(dict(
+                        page=physical, pairs=[it['pair'] for it in plan['items']],
+                        bottom_gap_px=JOURNAL_STYLE['bi_bottom'] - plan['bottom'],
+                    ))
+            else:
+                for physical, plan in enumerate(plans, 1):
+                    if plan['kind'] != 'body':
+                        continue
+                    rows_by_block = {}
+                    for row in plan['rows']:
+                        rows_by_block.setdefault(row['block'], []).append(row)
+                    detail = dict(page=physical, rows=len(plan['rows']),
+                                  bottom_gap_px=text.p['bottom'] - plan['bottom'], marks_count=0, blocks=[])
+                    for bi, rows in rows_by_block.items():
+                        content = text.blocks[bi]['text']
+                        lo, hi = rows[0]['offset'], rows[-1]['end']
+                        detail['blocks'].append(dict(block=bi, full=lo == 0 and hi == len(content), text=content[lo:hi]))
+                        for a, z in text.marks[bi]:
+                            if a >= hi or z <= lo:
+                                continue
+                            detail['marks_count'] += 1
+                            mark_lines.setdefault((bi, a, z), []).extend(
+                                (physical, content[max(a, row['offset']):min(z, row['end'])])
+                                for row in rows if a < row['end'] and z > row['offset']
+                            )
+                    page_details.append(detail)
+                    if not detail['marks_count']:
+                        warnings.append(f'第{physical}页正文漏标：未命中高亮。')
+                    elif mode == '备忘录' and detail['marks_count'] > 1:
+                        warnings.append(f'第{physical}页备忘录命中{detail["marks_count"]}处高亮，仅渲染第1处。')
 
-            for (bi, a, z), lines in mark_lines.items():
-                phrase = text.blocks[bi]['text'][a:z]
-                involved = dict.fromkeys(page for page, _ in lines)
-                if len(involved) > 1:
-                    page_list = '、'.join(str(page) for page in involved)
-                    warnings.append(f'第{page_list}页高亮跨页切断：「{phrase}」。')
-                if len(lines) > 1:
-                    for page, fragment in (lines[0], lines[-1]):
-                        chars = ''.join(ch for ch in fragment if not ch.isspace() and not unicodedata.category(ch).startswith('P'))
-                        if len(chars) <= 1:
-                            warnings.append(f'第{page}页高亮单字落行：「{phrase}」，落单片段「{chars or fragment}」。')
-        if total_pages > 18:
-            warnings.append(f'共 {total_pages} 页，已超过小红书单篇 18 张上限，发布小红书建议精简或拆分。')
+                for (bi, a, z), lines in mark_lines.items():
+                    phrase = text.blocks[bi]['text'][a:z]
+                    involved = dict.fromkeys(page for page, _ in lines)
+                    if len(involved) > 1:
+                        page_list = '、'.join(str(page) for page in involved)
+                        warnings.append(f'第{page_list}页高亮跨页切断：「{phrase}」。')
+                    if len(lines) > 1:
+                        for page, fragment in (lines[0], lines[-1]):
+                            chars = real_chars(fragment)
+                            if len(chars) <= 1:
+                                warnings.append(f'第{page}页高亮单字落行：「{phrase}」，落单片段「{chars or fragment}」。')
+        _warn_page_limit(warnings, total_pages)
     except Exception as e:
         errors.append(str(e))
     report = dict(ok=not errors, mode=mode, total_pages=total_pages, errors=errors, warnings=warnings)
     if page_details is not None:
         report['pages'] = page_details
+    if mode == '图解':
+        report.update(body_size=body_size, limiting_pages=limiting_pages)
+    elif mode == '刊物':
+        report['body_size'] = body_size
     return report
 
 
@@ -2191,51 +2698,71 @@ def build_overview_image(images, mode):
 def render(spec_file, output, preview=False):
     if not PIL_OK:
         raise ValueError('缺少制图组件（Pillow），请按 references/environment.md 配齐后重试。')
-    spec_file, spec, mode, reuse = prepare_spec(spec_file, apply_gallery=True, commit_gallery=not preview)
+    spec_file, spec, mode, reuse, config, personal = prepare_spec(spec_file)
+    preview_lock = spec_file.parent/f'.{spec_file.stem}.preview-lock.json'
     output = Path(output).resolve()
     warnings = []
     if mode == '图解':
-        d_errs, d_warns = _validate_diagram_spec(spec)
-        if d_errs:
-            raise ValueError('；'.join(d_errs))
-        warnings.extend(d_warns)
-    result, produced = dict(state='待确认', adopted=[], pages=[]), []
-    def add(pair):
-        produced.append((f'{len(produced)+1:02d}', *pair))
-    if mode in ('朋友圈', '字幕'):
-        add(render_subtitle(spec) if mode == '字幕' else render_moments(spec))
-    elif mode == '图解':
         info = InfographicLayout(spec)
+        d_errs, warnings, size, _, body_plans = diagram_body_review(info, spec)
+        if d_errs:
+            raise ValueError('；'.join(d_errs + [f'提醒：{w}' for w in warnings]))
         pages = spec.get('pages', [])
-        has_cover = 'cover' in spec
-        total = (1 if has_cover else 0)+len(pages)+len(reuse)
-        if not total:
-            raise ValueError('图解缺封面cover或内页pages。')
-        if has_cover:
-            add(info.cover_page(total))
-        start_no = 2 if has_cover else 1
-        for idx, page in enumerate(pages, start_no):
-            add(info.body_page(page, idx, total, spec_file.parent))
-        result.update(profile=mode, font_engine='RAQM' if RAQM else 'BASIC')
-    else:
-        text = TextLayout(spec, mode)
-        plans = text.pages(cover_only=bool(reuse))
-        total, body_page = len(plans)+len(reuse), 0
-        for n, plan in enumerate(plans, 1):
-            if plan['kind'] == 'body':
-                body_page += 1
-            add(text.page_image(plan, n, total, body_page if plan['kind'] == 'body' else None))
-        result.update(paragraph_separator=text.separator,
-                      body_size=text.p['size'], profile=mode, parameters=text.p, title=text.title_record,
-                      font_engine='RAQM' if RAQM else 'BASIC')
-    reused_images = []
-    for path in reuse:
-        with Image.open(path, formats=['PNG']) as source:
-            reused_images.append(ImageOps.exif_transpose(source).convert('RGB'))
+        has_cover = _has_diagram_cover(spec)
+    if not preview and output.exists():
+        raise FileExistsError(f'输出目录已存在：{output}')
+    # Keep gallery selection and commit under one lock. A layout failure never writes state.
+    with select_photo(spec, mode, spec_file.parent, config, personal, commit_gallery=not preview, preview_lock_path=preview_lock):
+        result, produced = dict(state='待确认', adopted=[], pages=[]), []
+        def add(pair):
+            produced.append((f'{len(produced)+1:02d}', *pair))
+        if mode in ('朋友圈', '字幕'):
+            add(render_subtitle(spec) if mode == '字幕' else render_moments(spec))
+        elif mode == '图解':
+            total = (1 if has_cover else 0)+len(pages)+len(reuse)
+            if not total:
+                raise ValueError('图解缺封面cover或内页pages。')
+            if has_cover:
+                layout = info._cover_layout()
+                warnings.extend(cover_warnings(mode, layout[0].size, layout[2]))
+                add(info.cover_page(total, layout))
+            for idx, (page, body_plan) in enumerate(zip(pages, body_plans), 2 if has_cover else 1):
+                add(info.body_page(page, idx, total, spec_file.parent, size, body_plan))
+            result.update(profile=mode, body_size=size, font_engine='RAQM' if RAQM else 'BASIC')
+        else:
+            text = TextLayout(spec, mode)
+            plans = text.pages(cover_only=bool(reuse))
+            total, body_page = len(plans)+len(reuse), 0
+            for n, plan in enumerate(plans, 1):
+                is_body = plan['kind'] != 'cover'
+                if is_body:
+                    body_page += 1
+                add(text.page_image(plan, n, total, body_page if is_body else None))
+            if mode == '刊物' and text.bilingual:
+                body_parameters = dict(body_size=JOURNAL_STYLE['bi_cn_size'], en_size=JOURNAL_STYLE['bi_en_size'],
+                                       parameters=JOURNAL_STYLE)
+            else:
+                body_parameters = dict(body_size=text.p['size'], parameters=text.p)
+            if reuse:
+                record = Path(spec['reuse_record']) if spec.get('reuse_record') else None
+                old_result = (json.loads(record.read_text(encoding='utf-8-sig')).get('result', {})
+                              if record and record.is_file() else {})
+                body_parameters = {key: old_result.get(key) for key in body_parameters}
+            if mode == '长文':
+                warnings.extend(cover_warnings(mode, min(text.title_record['sizes']), text.cover_widths))
+            elif mode == '刊物':
+                warnings.extend(text.journal_warnings)
+            result.update(paragraph_separator=text.separator, profile=mode, title=text.title_record,
+                          font_engine='RAQM' if RAQM else 'BASIC', **body_parameters)
+        reused_images = []
+        for path in reuse:
+            with Image.open(path, formats=['PNG']) as source:
+                reused_images.append(ImageOps.exif_transpose(source).convert('RGB'))
+        if not preview:
+            output.mkdir(parents=True, exist_ok=False)
     if preview:
         images = [im for _, im, _ in produced] + reused_images
-        if len(images) > 18:
-            warnings.append(f'共 {len(images)} 页，已超过小红书单篇 18 张上限，发布小红书建议精简或拆分。')
+        _warn_page_limit(warnings, len(images))
         preview_im = build_overview_image(images, mode)
         preview_path = output if output.suffix.lower() in {'.png', '.jpg', '.jpeg', '.webp'} else output/'预览.png'
         preview_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2246,7 +2773,6 @@ def render(spec_file, output, preview=False):
             gallery_id=spec.get('gallery_id'), photo=spec.get(photo_key), body_size=result.get('body_size'),
             warnings=warnings,
         )
-    output.mkdir(parents=True, exist_ok=False)
     theme = re.sub(r'[/\\:\x00]', '-', spec.get('theme', '图文'))
     version = re.sub(r'[/\\:\x00]', '-', spec.get('version', '初稿01'))
     images = []
@@ -2280,8 +2806,7 @@ def render(spec_file, output, preview=False):
         copy_path = output/'发布文案.txt'
         copy_path.write_text(copy_text, encoding='utf-8')
         result['copy_file'] = str(copy_path)
-    if len(images) > 18:
-        warnings.append(f'共 {len(images)} 页，已超过小红书单篇 18 张上限，发布小红书建议精简或拆分。')
+    _warn_page_limit(warnings, len(images))
     result['warnings'] = warnings
     spec['result'] = result
     (output/'制作记录.json').write_text(json.dumps(spec, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
@@ -2306,7 +2831,6 @@ def env_check(fonts=None, platform_name=None, user_fonts=USER_FONTS, mode=None):
         Image.new('RGB', (16, 16), '#FFFFFF').save(buf, format='PNG')
         png_ok = buf.getvalue()[:8] == bytes.fromhex('89504e470d0a1a0a')
     roles = ('sans_reg', 'sans_med', 'sans_bold', 'serif_reg', 'serif_bold')
-    req_roles = roles
     loaded, load_errors, trial_errors = {}, [], []
     for k in roles:
         p, idx = found[k]
@@ -2329,18 +2853,16 @@ def env_check(fonts=None, platform_name=None, user_fonts=USER_FONTS, mode=None):
     )
     high_sans = ('pingfang', 'sourcehansans', 'notosanscjk')
     high_serif = ('songti', 'sourcehanserif', 'notoserifcjk')
-    rec_missing, req_missing = [], []
+    missing = []
     for k, fname in rec_files.items():
         p = (loaded.get(k) or '').lower()
         ok_keys = high_sans if k.startswith('sans_') else high_serif
         med_fallback = (k == 'sans_med' and 'pingfang' not in p and p == (loaded.get('sans_reg') or '').lower())
         if k in load_errors or k in trial_errors or not any(tok in p for tok in ok_keys) or med_fallback:
-            rec_missing.append(fname)
-            if k in req_roles:
-                req_missing.append(fname)
-    chinese_trial_ok = bool(PIL_OK and not any(k in load_errors or k in trial_errors for k in req_roles))
+            missing.append(fname)
+    chinese_trial_ok = bool(PIL_OK and not any(k in load_errors or k in trial_errors for k in roles))
     return dict(
-        ready=bool(png_ok and chinese_trial_ok and not req_missing),
+        ready=bool(png_ok and chinese_trial_ok and not missing),
         heic_ready=bool(heif_ok),
         chinese_trial_ok=chinese_trial_ok,
         mode=target_mode,
@@ -2348,7 +2870,7 @@ def env_check(fonts=None, platform_name=None, user_fonts=USER_FONTS, mode=None):
         pillow=png_ok, pillow_heif=heif_ok,
         fonts_dir=str(user_fonts), fonts=loaded,
         font_load_errors=load_errors, font_trial_errors=trial_errors,
-        required_fonts_missing=req_missing, recommended_fonts_missing=rec_missing,
+        required_fonts_missing=missing, recommended_fonts_missing=list(missing),
     )
 
 

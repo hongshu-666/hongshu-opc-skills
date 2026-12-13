@@ -300,6 +300,8 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
     work = _resolve_work_dir(iid, target_out, work_dir, info)
     manifest = work / "manifest.json"
     prior: dict[str, Any] = {}
+    image_urls = info.get("image_urls") or []
+    image_texts = info.get("image_texts") or []
     replacing_media = False
     if manifest.exists():
         prior = read_json(manifest)
@@ -309,12 +311,15 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         if prior.get("id") and (prior.get("process_root") != str(target_out) or prior.get("output_dir") != str(target_out)):
             retarget_prepared(manifest, prior, target_out, process_root=True)
         if not replacing_media:
-            if prior.get("status") == "prepared" and Path(prior.get("draft", "")).is_file():
-                quality = inspect_draft_quality(Path(prior["draft"]).read_text(encoding="utf-8"))
+            # Rebuild image drafts from current page order, including old description-only caches.
+            check_images = image_texts or image_urls or info.get("expected_image_count") or prior.get("expected_image_count")
+            if not check_images and prior.get("status") == "prepared" and Path(prior.get("draft", "")).is_file():
+                duration = None if prior.get("content_type") in ("图文", "纯文字") else prior.get("duration")
+                quality = inspect_draft_quality(Path(prior["draft"]).read_text(encoding="utf-8"), duration)
                 if not quality["usable"]:
-                    prior.update(status="invalid_draft", draft_quality=quality)
-                    write_json(manifest, prior)
-                    return prior
+                    return record_manifest(manifest, prior, status="invalid_draft", draft_quality=quality)
+                if quality != prior.get("draft_quality"):
+                    record_manifest(manifest, prior, draft_quality=quality)
                 if speakers and not prior.get("diarized"):
                     diar_res = diarize_existing(manifest)
                     return read_json(manifest) if diar_res.get("status") == "diarized" else diar_res
@@ -328,7 +333,10 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
     description = str(info.get("description") or info.get("text") or "")
     author = str(info.get("channel") or info.get("uploader") or info.get("artist") or info.get("author") or "")
     pub_val, _, _ = normalize_published_date(info.get("timestamp") if info.get("timestamp") not in (None, "") else (info.get("upload_date") or info.get("published")))
-    content_type = info.get("content_type") or ("图文" if info.get("image_texts") and not info.get("media") else "视频")
+    expected = info.get("expected_image_count")
+    if type(expected) is not int or expected <= 0:
+        expected = prior.get("expected_image_count") or len(image_urls)
+    content_type = info.get("content_type") or ("图文" if (expected or image_texts) and not info.get("media") else "视频")
     if content_type not in ("视频", "图文", "纯文字"):
         raise RuntimeError("content_type 只能为视频、图文或纯文字")
 
@@ -345,14 +353,25 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
     }
 
     if content_type in ("图文", "纯文字"):
-        image_texts = info.get("image_texts") or []
+        if not isinstance(image_texts, list) or not all(isinstance(t, str) for t in image_texts):
+            raise ValueError('image_texts 必须按图序提供字符串列表，无字图用 "" 占位')
+        if content_type == "图文" and type(expected) is int and expected > 0:
+            result.update(expected_image_count=expected, provided_image_count=len(image_texts))
+            if len(image_texts) != expected:
+                result.pop("draft", None)
+                result.pop("draft_quality", None)
+                message = f'图文预期 {expected} 张，收到 {len(image_texts)} 项。请按图序补齐 image_texts，无字图用 "" 占位，重跑 prepare'
+                record_manifest(manifest, result, status="needs_image_ocr", warnings=[message], timings=timings)
+                return {**result, "image_urls": image_urls}
+        if prior.get("status") == "needs_image_ocr":
+            result.pop("warnings", None)
         body = image_draft_body(description, image_texts if content_type == "图文" else [], heading=bool(image_texts))
         if not body:
             raise RuntimeError("图文／纯文字缺少可用正文")
         draft = work / "draft.txt"
-        draft.write_text(body + "\n", encoding="utf-8")
+        quality = write_draft(draft, body)
         timings["prepare_total"] = round(time.perf_counter() - started, 3)
-        return record_manifest(manifest, result, draft=str(draft), draft_quality=inspect_draft_quality(body), timings=timings)
+        return record_manifest(manifest, result, draft=str(draft), draft_quality=quality, timings=timings)
 
     active_video = _select_video(info, iid) if info.get("videos") else None
     raw_dur = info.get("duration") if isinstance(info.get("duration"), (int, float)) and info["duration"] > 0 else (
@@ -417,7 +436,7 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
     use_speakers = bool(speakers or info.get("speakers"))
     result.update(media_kind=media_kind, media=str(media), media_sig=media_signature(media), duration=result.get("duration") or expected_dur)
     try:
-        tx = transcribe_and_merge(media, work, speakers=use_speakers, expected_duration=result["duration"], replacing=replacing_media, runner=run_asr)
+        tx = transcribe_and_merge(media, work, speakers=use_speakers, expected_duration=result["duration"], replacing=replacing_media)
     except NoSpeechDetected as exc:
         timings["prepare_total"] = round(time.perf_counter() - started, 3)
         return record_manifest(manifest, result, status="no_speech", note=str(exc), timings=timings)
@@ -461,7 +480,7 @@ def recover(manifest: Path) -> dict[str, Any]:
     data.update(status="failed", recovery_used=True)
     write_json(manifest, data)
     try:
-        asr_path, _ = run_asr(media, work, executable, previous=False)
+        asr_path, _ = run_asr(media, work, recovery=True)
     except Exception as exc:
         detail = str(getattr(exc, "stderr", "") or exc)
         startup_error = re.search(
@@ -476,9 +495,9 @@ def recover(manifest: Path) -> dict[str, Any]:
                 pass  # Keep the reservation when the old files cannot be confirmed or restored.
         raise
     rows = read_json(work / "speakers.json") if (work / "speakers.json").is_file() else None
-    body, spk = merge_transcript(read_json(asr_path), rows, data.get("duration"), include_timestamps=False)
+    body, spk = merge_transcript(read_json(asr_path), rows, data.get("duration"))
     draft = work / "draft.txt"
-    quality = write_draft(draft, body)
+    quality = write_draft(draft, body, data.get("duration"))
     data.update(draft=str(draft), draft_quality=quality, speaker_count=spk, status="prepared" if quality["usable"] else "invalid_draft")
     data.setdefault("timings", {})["recovery"] = round(time.perf_counter() - started, 3)
     write_json(manifest, data)

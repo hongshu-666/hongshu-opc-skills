@@ -79,15 +79,13 @@ function browserError(code, message) {
 
 function requireMachineReady() {
     const stamp = readReadyStamp();
-    const missing = [];
-    if (stamp?.browser_verified !== true) missing.push('browser_verify');
-    if (stamp?.asr_smoke_verified !== true) missing.push('asr_smoke');
-    if (missing.length) {
-        return {
-            status: 'needs_env_ready',
-            missing,
-            message: '首次使用须先同时完成浏览器读写与固定中文短音频转写两项验收并写入本机就绪记录，再执行采集',
-        };
+    if (stamp?.browser_verified !== true) {
+        return {status: 'needs_env_ready', missing: ['browser_verify'],
+            message: '首次使用须先完成浏览器读写与固定中文短音频转写验收'};
+    }
+    const backend = process.platform === 'darwin' ? 'mlx-audio' : 'sherpa-onnx';
+    if (stamp.backend !== backend || !stamp.runtime_fingerprint || stamp.asr_smoke_verified !== true) {
+        return {status: 'asr_upgrade_required', message: '保留浏览器验收，仅升级转写组件并验证中文短音频'};
     }
     return null;
 }
@@ -377,7 +375,7 @@ function pageGate() {
     return {gate: 'none', href};
 }
 
-function accountStep(platform, home, advance) {
+function accountStep(platform, home, pull) {
     if (location.protocol !== 'https:' || location.hostname !== home.host
         || location.pathname.replace(/\/$/, '') !== home.path) return {pending: true};
     const xhs = platform === 'xiaohongshu';
@@ -395,7 +393,7 @@ function accountStep(platform, home, advance) {
     if (!scroller || scroller === document.body) scroller = document.scrollingElement;
     const end = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 3;
     const textOf = node => node?.textContent?.trim() || '';
-    const metric = value => /^\d+(?:\.\d+)?\s*[万亿wWkK]?$/.test(value) ? value : '';
+    const metric = value => /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?\s*[万亿kw]?\+?$/i.test(value) ? value : '';
     const records = [];
     let playCounts = false;
     for (const link of root.querySelectorAll(postLink)) {
@@ -411,8 +409,11 @@ function accountStep(platform, home, advance) {
         const like = xhs ? card.querySelector('.like-wrapper .count') : card.querySelector('[data-e2e="video-like-count"], [aria-label^="点赞"], .author-card-user-video-like');
         const likes = metric(textOf(like)) || metric(like?.getAttribute('aria-label')?.replace(/^点赞\s*/, '') || '');
         if (!xhs && !like && card.querySelector('[aria-label^="播放量"], [data-e2e="video-play-count"]')?.getClientRects().length) playCounts = true;
-        const coverSrc = xhs ? (card.querySelector('a.cover img[src]')?.src || '') : '';
-        const coverUrl = /^https:\/\//.test(coverSrc) ? coverSrc : '';
+        const coverUrl = [...(xhs ? card : link).querySelectorAll(xhs ? 'a.cover img[src]' : 'img, video[poster]')]
+            .filter(el => !el.closest('[class*="avatar" i],[class*="icon" i],[data-e2e*="avatar"]')
+                && !(el.naturalWidth && (el.naturalWidth < 60 || el.naturalHeight < 60)))
+            .flatMap(el => el.tagName === 'VIDEO' ? [el.poster] : [el.currentSrc, el.src, el.dataset?.src])
+            .find(src => /^https:\/\//i.test(src) && !/avatar|transparent|placeholder|spacer|\/icons?\/|\.svg(?:[?#]|$)/i.test(src));
         records.push({
             id, url: url.href, title,
             ...(likes ? {likes_display: likes, evidence: {likes: '作品卡片点赞'}} : {}),
@@ -426,11 +427,12 @@ function accountStep(platform, home, advance) {
         || [...document.querySelectorAll('button, [role="tab"], span')].map(textOf).find(text => /^作品\s*\d+$/.test(text))
         || '';
     const count = /作品\s*([0-9]+)$/.exec(countText)?.[1] || null;
-    const endText = end && [...root.parentElement.querySelectorAll('span, p, div')].some(node =>
-        node.childElementCount === 0 && node.getClientRects().length
-        && /^[-—–\s]*(?:你到底啦[！!~～]?|没有更多(?:作品|笔记)?(?:了)?|已经到底了|THE\s+END)[-—–\s]*$/i.test(textOf(node)));
-    if (advance && records.length) scroller.scrollTop += Math.max(1, Math.floor(scroller.clientHeight * 0.8));
-    return {records, count, accountName: accountName || null, end, endText, playCounts, scrollHeight: scroller.scrollHeight};
+    const footer = end ? [...root.parentElement.querySelectorAll('span, p, div, [aria-busy="true"]')].filter(node =>
+        !node.closest('li, section.note-item') && node.getClientRects().length && !node.childElementCount) : [];
+    const loading = footer.some(node => /^加载中[.。…]*$/.test(textOf(node)) || node.matches('[aria-busy="true"], .loading'));
+    const endText = footer.some(node => /^[-—–\s]*(?:你到底啦[！!~～]?|没有更多(?:作品|笔记)?(?:了)?|已经到底了|THE\s+END)[-—–\s]*$/i.test(textOf(node)));
+    if (records.length) scroller.scrollTop += Math.floor(scroller.clientHeight * (pull ? -0.45 : 0.8));
+    return {records, count, accountName: accountName || null, end, endText, loading, playCounts, scrollHeight: scroller.scrollHeight};
 }
 
 function playerEvidence(platform, targetHost, expectedId) {
@@ -454,7 +456,75 @@ function playerEvidence(platform, targetHost, expectedId) {
     const detail = !xhs && document.querySelector('[data-e2e="video-detail"]');
     const main = !xhs && (document.querySelector('.video-detail-container.video_' + expectedId)
         || detail?.querySelector('[data-e2e="player-container"], .video-detail-container'));
+    const metric = v => {
+        const value = String(v ?? '').replace(/(?<=\d),(?=\d{3}(?:\D|$))/g, '');
+        const match = /(?:^|\s)(\d+(?:\.\d+)?\s*[万亿wWkK]?\+?)(?:\s|$)/.exec(value);
+        return match ? match[1].replace(/\s+/g, '') : '';
+    };
     const otherWork = u => u.searchParams.getAll('__vid').some(id => id !== expectedId);
+    const likeSelector = '[data-e2e="detail-video-digg-count"], [data-e2e="video-like-count"], [data-e2e="video-player-digg"], [aria-label^="点赞"]';
+    const likesOf = el => metric(el?.textContent) || metric(el?.getAttribute('aria-label')?.replace(/^点赞\s*/, ''));
+    const dateOf = raw => /(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/.exec(raw)
+        ?.slice(1).map(n => n.padStart(2, '0')).join('-') || '';
+    if (!xhs) {
+        const notePath = location.pathname.startsWith('/note/');
+        const scope = (notePath && document.querySelector('main[data-e2e="note-detail"]'))
+            || main?.closest('[data-e2e="video-detail"], [data-e2e="note-detail"]') || detail || main;
+        const belongs = el => {
+            if (!el || el.closest('.noteSideBarContainer, #detailrelatedVideoCard, #related-card-list-container, [data-e2e*="related"], [data-e2e*="recommend"], [data-e2e*="comment"], [data-e2e^="ad-"], [class*="recommend" i], [class*="related" i], .swiper-slide-duplicate, .slick-cloned, [data-clone="true"]')) return false;
+            for (let n = el; n; n = n.parentElement) {
+                const id = n.dataset.awemeId || n.dataset.itemId || n.dataset.noteId || /\bvideo_(\d+)\b/.exec(n.className)?.[1];
+                if (id && id !== expectedId) return false;
+                if (n === scope) return true;
+            }
+            return false;
+        };
+        const pick = (sel, root = scope) => [...(root?.querySelectorAll(sel) || [])].find(belongs);
+        const player = pick('[data-e2e="player-container"]') || (belongs(main) ? main : scope);
+        const gallery = pick('[data-e2e="note-image-list"], [data-e2e="image-list"], [data-e2e="photo-slide"], .xgplayer-playswitch-images', player);
+        if (notePath || gallery?.getClientRects().length) {
+            const pending = {reason: 'page_pending'};
+            if (!scope?.getClientRects().length || !/^\/(note|video)\/\d+\/?$/.test(location.pathname)) return pending;
+            const slides = [...(gallery || player).querySelectorAll('.dySwiperSlide, [data-swiper-slide-index], .swiper-slide, [data-e2e="image-item"]')].filter(belongs);
+            const nodes = slides.length ? slides : gallery?.querySelectorAll('img') || [];
+            const images = [];
+            for (const node of nodes) {
+                let src;
+                for (const img of node.tagName === 'IMG' ? [node] : node.querySelectorAll('img')) {
+                    if (!belongs(img) || img.closest('[class*="avatar" i], [class*="icon" i], [data-e2e*="avatar"], [data-e2e*="icon"]')) continue;
+                    src = [img.dataset.original, img.dataset.src, img.currentSrc, img.src].find(v => {
+                        if (v === img.currentSrc && img.naturalWidth && Math.min(img.naturalWidth, img.naturalHeight) < 60) return false;
+                        if (!/^https:\/\//i.test(v) || /avatar|placeholder|transparent|spacer|\/icons?\/|\.svg(?:[?#]|$)/i.test(v)) return false;
+                        const u = URL.parse(v);
+                        return u && !u.username && !u.password && !otherWork(u);
+                    });
+                    if (src) break;
+                }
+                if (!src && slides.length) return pending;
+                if (!src) continue;
+                const i = Number(node.dataset.swiperSlideIndex ?? node.dataset.index ?? images.length);
+                if (!Number.isInteger(i) || i < 0 || i > nodes.length || (images[i] && images[i] !== src)) return pending;
+                images[i] = src;
+            }
+            const urls = [...new Set(images.slice(images[0] ? 0 : 1))];
+            const read = el => (el?.innerText || el?.textContent || '').trim();
+            const text = sel => [...scope.querySelectorAll(sel)].filter(belongs).map(read).find(Boolean) || '';
+            const count = /(?:^|\n)\s*\d+\s*\/\s*(\d+)\s*(?:\n|$)/.exec(player.innerText)?.[1]
+                || gallery?.dataset.imageCount || scope.dataset.imageCount || slides[0]?.getAttribute('aria-setsize') || text('.swiper-pagination-total')
+                || /\d+\s*\/\s*(\d+)/.exec(text('[data-e2e="image-count"], .swiper-pagination'))?.[1] || urls.length;
+            if (!urls.length || urls.includes(undefined) || urls.length !== Number(count)) return pending;
+            const stamp = [...scope.querySelectorAll('*')].find(n => !n.childElementCount && /^发布时间[：:]\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}/.test(n.textContent.trim()) && belongs(n));
+            const published = dateOf(read(stamp) || text('[data-e2e="detail-video-publish-time"], [data-e2e="video-publish-time"], [data-e2e="note-publish-time"]'));
+            const caption = pick('[data-e2e="note-desc"], [data-e2e="video-desc"], [data-e2e="detail-video-desc"]');
+            const desc = [caption, stamp?.parentElement?.previousElementSibling]
+                .filter(n => belongs(n) && n.tagName !== 'H1').map(read).find(Boolean) || '';
+            const author = text('[data-e2e="user-info"] [data-click-from="title"]') || text('a[href*="/user/"]')
+                || text('[data-e2e="detail-video-author-name"], [data-e2e="user-nickname"], [data-e2e="note-author"]');
+            return {url: location.href, content_type: '图文', text: desc, title: text('h1, [data-e2e="note-title"]') || desc,
+                author: author.replace(/^@/, ''), published, like_count: likesOf(pick('[data-e2e="video-player-digg"]') || pick(likeSelector)),
+                expected_image_count: urls.length, image_urls: urls};
+        }
+    }
     const fullUrl = u => u && !otherWork(u) && ![...u.searchParams.keys()]
         .some(key => /^(?:bytestr|range)$/.test(xhs ? key : key.toLowerCase()));
     const dyCdn = u => /(?:^|\.)douyinvod\.com$/.test(u.hostname) && (u.pathname.includes('/video/tos/')
@@ -510,11 +580,6 @@ function playerEvidence(platform, targetHost, expectedId) {
         }
     }
     const textOf = (sel, scope = document) => (scope?.querySelector(sel)?.textContent || '').trim();
-    const metric = v => {
-        const value = String(v ?? '').replace(/(?<=\d),(?=\d{3}(?:\D|$))/g, '');
-        const match = /(?:^|\s)(\d+(?:\.\d+)?\s*[万亿wWkK]?)(?:\s|$)/.exec(value);
-        return match ? match[1].replace(/\s+/g, '') : '';
-    };
     const bodyText = document.body?.innerText || '';
     const meta = {};
     if (platform === 'douyin') {
@@ -533,10 +598,9 @@ function playerEvidence(platform, targetHost, expectedId) {
         if (author) meta.author = author;
         const pubRaw = textOf('[data-e2e="detail-video-publish-time"], [data-e2e="video-publish-time"]')
             || (/发布时间[：:]\s*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}(?:日)?(?:\s+\d{1,2}:\d{2})?)/.exec(bodyText)?.[1] || '');
-        const pubMatch = /(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/.exec(pubRaw);
-        if (pubMatch) meta.published = `${pubMatch[1]}-${pubMatch[2].padStart(2, '0')}-${pubMatch[3].padStart(2, '0')}`;
-        const likeEl = document.querySelector('[data-e2e="detail-video-digg-count"], [data-e2e="video-like-count"], [data-e2e="video-player-digg"], [aria-label^="点赞"]');
-        const likes = metric(likeEl?.textContent) || metric(likeEl?.getAttribute('aria-label')?.replace(/^点赞\s*/, ''));
+        const published = dateOf(pubRaw);
+        if (published) meta.published = published;
+        const likes = likesOf(document.querySelector(likeSelector));
         if (likes) meta.like_count = likes;
     } else {
         const firstText = (...sels) => {
@@ -658,7 +722,7 @@ async function verifyBrowser(tab, endpointInfo, output, customUrl) {
     return proof;
 }
 
-async function collect(tab, address, platform, mode, output, limit) {
+async function collect(tab, address, platform, mode, output, limit, expectMin = 0, deadline = Date.now() + 480000, inputUrl = address.href) {
     const expectedPath = address.pathname.replace(/\/$/, '');
     if (mode === 'media') {
         const maxAttempts = 16;
@@ -673,9 +737,9 @@ async function collect(tab, address, platform, mode, output, limit) {
                 scriptError = error.message;
             }
             const sameWork = result?.url && workId(new URL(result.url), platform) === workId(address, platform);
-            const mediaReady = sameWork && (platform === 'xiaohongshu'
+            const mediaReady = sameWork && (result.content_type === '图文' || (platform === 'xiaohongshu'
                 ? (result.content_type !== '视频' || result.note_stream_count || attempt >= 5)
-                : (result.douyinFast || attempt - (playbackSeen ??= attempt) >= 5 || attempt + 1 === maxAttempts));
+                : (result.douyinFast || attempt - (playbackSeen ??= attempt) >= 5 || attempt + 1 === maxAttempts)));
             const metadataReady = result?.title && result.author && (result.published || result.published_display)
                 && result.like_count != null;
             if (mediaReady || attempt >= 5) {
@@ -712,7 +776,10 @@ async function collect(tab, address, platform, mode, output, limit) {
         if (error.code !== 'ENOENT') throw error;
         batch = {source: {url: address.href, column: '账号作品', observed_at: new Date().toISOString(), evidence: '主页作品卡片'}, records: []};
     }
+    if (inputUrl !== address.href && shortHost.has(new URL(inputUrl).hostname)) batch.source.input_url = inputUrl;
     const captured = new Map(batch.records.map(item => [item.id, item]));
+    if (batch.coverage) delete batch.coverage.displayed;
+    const seen = new Set(); // 续采时，旧缓存不能代替这一轮实际看见的作品。
     const checkpoint = (complete, reason) => {
         batch.records = [...captured.values()].slice(0, limit || undefined);
         batch.coverage = {...batch.coverage, complete, observed: batch.records.length, reason};
@@ -721,14 +788,15 @@ async function collect(tab, address, platform, mode, output, limit) {
     let stableEnd = 0;
     let stale = 0;
     let reached = false, reason = 'step_limit', scrollHeight = 0;
-    let retriedServiceError = false, observedRecords = false, playCounts = false;
-    for (let step = 0; step < 350; step++) {
-        const page = await tab.evaluate(accountStep, platform, {host: address.hostname, path: expectedPath}, true);
-        observedRecords ||= Boolean(page.records?.length);
+    let retriedServiceError = false, playCounts = false, pull = false, checks = 0, idle = 0;
+    let belowHistory = false;
+    for (let step = 0; step < 1200 && Date.now() < deadline; step++) {
+        const page = await tab.evaluate(accountStep, platform, {host: address.hostname, path: expectedPath}, pull);
         playCounts ||= Boolean(page.playCounts);
-        const previousCount = captured.size;
+        const previousCount = seen.size;
         let changed = false;
         for (const item of page.records || []) {
+            seen.add(item.id);
             const old = captured.get(item.id);
             const current = {...old, ...item, title: item.title || old?.title || ''};
             if (JSON.stringify(old) !== JSON.stringify(current)) changed = true;
@@ -739,13 +807,20 @@ async function collect(tab, address, platform, mode, output, limit) {
         const grew = page.scrollHeight > scrollHeight;
         scrollHeight = page.scrollHeight ?? scrollHeight;
         const displayed = batch.coverage?.displayed;
-        stableEnd = captured.size === previousCount && !grew && page.end && page.records?.length ? stableEnd + 1 : 0;
-        stale = changed || grew ? 0 : stale + 1;
+        const progress = tab.reused ? captured.size : seen.size;
+        const short = n => progress < n * 0.9 && n - progress >= 10;
+        belowHistory = (!displayed || progress < displayed) && short(expectMin);
+        const fresh = seen.size > previousCount;
+        if (fresh) checks = 0;
+        idle = fresh ? 0 : idle + 1;
+        stale = fresh || grew || pull ? 0 : stale + 1;
+        stableEnd = stale && page.end && page.records?.length ? stableEnd + 1 : 0;
+        pull = false;
         if (limit && captured.size >= limit) reason = 'limit_reached';
-        else if (stableEnd >= 3 && displayed && captured.size >= displayed) reason = 'count_reached';
-        else if (stableEnd >= 3 && !displayed && page.endText) reason = 'explicit_end';
+        else if (stableEnd >= 3 && seen.size > 0 && displayed && progress >= displayed) reason = 'count_reached';
+        else if (stableEnd >= 3 && !belowHistory && !displayed && page.endText) reason = 'explicit_end';
         reached = reason !== 'step_limit';
-        if (reached && limit && !observedRecords) {
+        if (reached && limit && !seen.size) {
             const blocked = pageInterruption(tab, await tab.evaluate(pageGate));
             if (blocked) { checkpoint(false); return blocked; }
         }
@@ -766,12 +841,18 @@ async function collect(tab, address, platform, mode, output, limit) {
                 return await gateReply(tab, gated, captured.size ? {partial_count: batch.records.length, path: output} : {});
             }
         }
-        if (stableEnd >= 5 && !displayed && !page.endText) { reason = 'bottom_stable'; break; }
-        if (stale >= 12 && (!page.end || !page.records?.length || stableEnd >= 3)) {
-            reason = stableEnd >= 3 ? 'bottom_stable' : 'stalled_before_bottom';
+        const bottom = stableEnd >= (checks ? 3 : displayed && progress < displayed ? 12 : 5);
+        if (bottom && checks < 2 + Number(belowHistory)) {
+            pull = true;
+            checks++;
+            await wait(page.loading ? 1500 : 350);
+            continue;
+        }
+        if (bottom || idle >= 60 || (stale >= 12 && (!page.end || !page.records?.length))) {
+            reason = bottom && !short(displayed) && !belowHistory ? 'bottom_stable' : 'stalled_before_bottom';
             break;
         }
-        await wait(changed && !stableEnd ? 550 : 750);
+        await wait(fresh ? 550 : 750);
     }
     const finalGate = !reached && await tab.evaluate(pageGate);
     if (finalGate) {
@@ -786,13 +867,13 @@ async function collect(tab, address, platform, mode, output, limit) {
         if (finalGate.gate === 'blank_page') throw new Error('页面为空白页，未能加载目标主页');
         throw new Error('账号作品栏未加载或无法确认主页身份');
     }
-    batch.coverage = {...batch.coverage, complete: reached, observed: batch.records.length, reason};
+    batch.coverage = {...batch.coverage, complete: reached, observed: batch.records.length, seen_this_run: seen.size, reason};
     const {displayed} = batch.coverage;
-    const observed = `实收 ${batch.records.length}`;
-    const bottomCount = displayed ? `实收 ${batch.records.length}/${displayed} 条，未达到页面显示总数` : observed + ' 条，平台未提供全量证明';
+    const observed = tab.reused ? `续采累计实收 ${captured.size}` : `本轮实收 ${seen.size}`;
+    const bottomCount = displayed ? `${observed}/${displayed} 条，未达到页面显示总数` : observed + ' 条，平台未提供全量证明';
     const message = reached ? '已完成本次采集范围，直接保存、按要求排序并导出。'
         : reason === 'bottom_stable' ? `已到页面底部且连续无新增。${bottomCount}。直接保存并导出，无需重跑或开页探查。`
-        : `${reason === 'step_limit' ? '达到单次扫描上限' : '未确认触底，连续无进展'}。${observed} 条，先保存并交付已有结果。`;
+        : `${reason === 'step_limit' ? '达到单次扫描上限' : '未确认到底，复核后无进展'}。${observed}${displayed ? '/' + displayed : ''} 条${belowHistory ? '，明显少于历史 ' + expectMin + ' 条' : ''}，先保存并交付已有结果。`;
     const cardLikesAbsent = platform === 'douyin' && batch.records.length > 0 && batch.records.every(missingLikes);
     if (cardLikesAbsent) batch.notes = {...(typeof batch.notes === 'string' ? {general: batch.notes} : batch.notes),
         likes: playCounts ? '作品卡片未显示点赞，观察到播放量控件' : '作品卡片未显示点赞'};
@@ -846,7 +927,7 @@ async function collectLikes(tab, path, deadline) {
                         const el = document.querySelector('[data-e2e="feed-active-video"][data-e2e-vid="' + id + '"] [data-e2e="video-player-digg"]');
                         if (!el?.getClientRects().length) return '';
                         return [el.innerText, el.getAttribute('aria-label')].map(s => (s || '').trim().replace(/^点赞\s*[：:]?\s*/, ''))
-                            .find(s => /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?\s*[万亿kw]?$/i.test(s)) || '';
+                            .find(s => /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?\s*[万亿kw]?\+?$/i.test(s)) || '';
                     }, home.origin, home.pathname.replace(/\/$/, ''), row.id);
                     if ((read || i >= 4) && hasTime()) {
                         const blocked = pageInterruption(tab, await tab.evaluate(pageGate));
@@ -957,7 +1038,7 @@ async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
 }
 
 function parseCli(argv) {
-    let tabId = '';
+    let tabId = '', expectMin;
     let ids = [];
     let batchSize = 16;
     let strictBackground = process.env.REACH_STRICT_BACKGROUND === '1';
@@ -966,6 +1047,10 @@ function parseCli(argv) {
         if (argv[i] === '--tab') {
             if (!argv[i + 1]) throw new Error('--tab 缺少标签页 ID');
             tabId = argv[++i];
+        } else if (argv[i] === '--expect-min') {
+            const n = argv[++i];
+            if (!/^\d+$/.test(n) || !Number.isSafeInteger(Number(n))) throw new Error('--expect-min 须为非负整数');
+            expectMin = Number(n);
         } else if (argv[i] === '--ids') {
             if (!argv[i + 1]) throw new Error('--ids 缺少作品 ID 列表');
             ids = argv[++i].split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
@@ -979,7 +1064,8 @@ function parseCli(argv) {
             positional.push(argv[i]);
         }
     }
-    return {positional, tabId, ids, batchSize, strictBackground};
+    if (expectMin !== undefined && positional[0] !== 'list') throw new Error('--expect-min 仅用于 list');
+    return {positional, tabId, ids, batchSize, strictBackground, expectMin};
 }
 
 async function acquireActiveTabLock(mode) {
@@ -1051,7 +1137,7 @@ async function visitTab(info, tabId, url, background, strictBackground, settle, 
 
 async function main() {
     if (typeof WebSocket !== 'function') throw new Error('直连桌面 Chrome 需要支持 WebSocket 的 Node.js 22+');
-    const {positional, tabId, ids, batchSize, strictBackground} = parseCli(process.argv.slice(2));
+    const {positional, tabId, ids, batchSize, strictBackground, expectMin} = parseCli(process.argv.slice(2));
     const [mode, arg1, arg2, arg3] = positional;
     if (mode === 'probe') {
         const attempts = arg1 === 'wait' ? 10 : 1;
@@ -1092,12 +1178,12 @@ async function main() {
         if (!likes && (!['list', 'media'].includes(mode) || !arg1 || !arg2 || (arg3 && (mode !== 'list' || !/^[1-9]\d*$/.test(arg3))))) {
             throw new Error('用法：browser_collect.js probe | verify <凭证.json> [URL] | list|media <网页链接> <输出 JSON> [条数] [--tab <tabId>] | covers <批次JSON> <输出目录> --ids <id1,id2> | likes <过程批次.json>');
         }
-        const notReady = requireMachineReady();
-        if (notReady) {
-            console.log(JSON.stringify(notReady));
-            process.exitCode = 2;
-            return;
-        }
+    }
+    const notReady = requireMachineReady();
+    if (notReady) {
+        console.log(JSON.stringify(notReady));
+        process.exitCode = 2;
+        return;
     }
     const info = await chromeEndpoint();
     const media = mode === 'media';
@@ -1109,7 +1195,7 @@ async function main() {
         await visitTab(info, tabId, target?.url, background, strictBackground || media, 650, tab => {
             if (likes) return collectLikes(tab, output, deadline);
             if (covers) return renderCoverSheets(tab, arg1, arg2, ids, batchSize);
-            return collect(tab, target.url, target.platform, mode, output, Number(arg3) || null);
+            return collect(tab, target.url, target.platform, mode, output, Number(arg3) || null, expectMin, deadline, arg1);
         });
     } finally { releaseLock(); }
 }

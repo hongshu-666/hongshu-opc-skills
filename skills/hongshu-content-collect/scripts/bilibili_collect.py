@@ -20,7 +20,7 @@ from media_common import (
     acquisition_denied, cancel_pending_acquisition, clean_topic_title, default_work_root,
     download_bilibili_audio, executable, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, probe_media,
-    read_json, record_manifest, retarget_prepared, run, run_asr, safe_error, transcribe_and_merge, write_draft, write_json,
+    read_json, record_manifest, retarget_prepared, safe_error, transcribe_and_merge, write_draft, write_json,
 )
 
 CUE_TIME_RE = re.compile(r"^(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})")
@@ -217,7 +217,7 @@ def prepare_one(
         if sub_hit is not None:
             asr_path, asr, info = sub_hit
             duration = float(info.get("duration") or 0) or None
-            body, speaker_count = merge_transcript(asr, None, duration, include_timestamps=False)
+            body, speaker_count = merge_transcript(asr, None, duration)
             draft = work / "draft.txt"
             quality = write_draft(draft, body)
             media_str, subtitle_source, asr_str = "", (asr.get("subtitle_file") or "bilibili_subtitle"), str(asr_path)
@@ -275,7 +275,7 @@ def prepare_one(
             reuse_sub = existing_asr if (speakers and not replacing_media and state.get("subtitle_source") and existing_asr.is_file()) else None
             exp_dur = float(info.get("duration") or 0) or probe_media(media, require_audio=True).get("duration")
             try:
-                tx = transcribe_and_merge(media, work, speakers=speakers, expected_duration=exp_dur, replacing=replacing_media, reuse_asr=reuse_sub, runner=run_asr)
+                tx = transcribe_and_merge(media, work, speakers=speakers, expected_duration=exp_dur, replacing=replacing_media, reuse_asr=reuse_sub)
             except NoSpeechDetected as exc:
                 raw_title = str(info.get("title") or key)
                 record_manifest(manifest, read_json(manifest), status="no_speech",

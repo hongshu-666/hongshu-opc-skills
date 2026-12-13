@@ -15,7 +15,7 @@ from media_common import (
     clean_topic_title, default_work_root,
     executable, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     explicit_media_changed, image_draft_body, is_environment_error, media_signature, probe_media, read_json, run,
-    record_manifest, retarget_prepared, run_asr, safe_error, transcribe_and_merge, write_draft, write_json,
+    record_manifest, retarget_prepared, safe_error, transcribe_and_merge, write_draft, write_json,
 )
 
 ID_RE = re.compile(r"/(?:explore|discovery/item|user/profile/[0-9a-f]{24})/([0-9a-f]{24})(?:[/?#]|$)", re.I)
@@ -184,9 +184,8 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
         data.setdefault("started_at_epoch", time.time())
         timings["download"] = round(time.perf_counter() - stage, 3)
 
-        raw_exp = data.get("duration") if isinstance(data.get("duration"), (int, float)) and data["duration"] > 0 else None
         try:
-            tx = transcribe_and_merge(media, work, speakers=use_speakers, expected_duration=float(raw_exp) if raw_exp else None, replacing=replacing_media, runner=run_asr)
+            tx = transcribe_and_merge(media, work, speakers=use_speakers, expected_duration=float(raw_exp) if raw_exp else None, replacing=replacing_media)
         except NoSpeechDetected as exc:
             timings["prepare_total"] = round(time.perf_counter() - started, 3)
             record_manifest(manifest, data, status="no_speech", media=str(media), media_sig=media_signature(media),
@@ -235,9 +234,10 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
 
 def finalize(manifest: Path, reviewed: Path, tags: list[str] | None = None, output_dir: Path | None = None, title_override: str | None = None, verified_silence: bool = False) -> dict:
     data = read_json(manifest)
-    target_dir = Path(output_dir or data.get("output_dir") or "").expanduser().resolve()
-    if not str(target_dir):
+    target = output_dir if output_dir is not None else data.get("output_dir")
+    if not target or not str(target).strip():
         raise ValueError("保存到哪个文件夹？")
+    target_dir = Path(target).expanduser().resolve()
     existing = find_existing_work(target_dir, data["url"])
     replace = replacement({**data, "output_dir": str(target_dir)}, existing)
     return finalize_manifest_note(manifest, reviewed, platform="小红书", output_dir=target_dir, tags=tags, title_override=title_override, verified_silence=verified_silence, replace_path=replace)
