@@ -780,6 +780,10 @@ def _mlx_segments(samples, runtime, recovery, bypass_vad):
             end = a + (int(np.argmin(np.convolve(power, np.ones(10), "valid"))) + 5) * 320
         clip = samples[start:end]
         rms = float(np.sqrt(np.mean(clip ** 2)))
+        if rms == 0.0:
+            chunks.append(dict(sample_start=start, sample_end=end, rms=rms, tokens=0, language=[None]))
+            start = end
+            continue
         cap = 256 if len(clip) <= 16 * SR else 8192
         result = model.generate(clip, language=None, temperature=0.0, max_tokens=cap)
         if result.generation_tokens >= cap:
@@ -1100,6 +1104,9 @@ def _ensure_subtitle_audio(manifest_path: Path, data: dict, work: Path, purpose:
         acquisition(manifest_path, "finish", outcome="success", media=media)
         return media, None
     except Exception as exc:
+        if is_environment_error(exc):
+            cancel_pending_acquisition(manifest_path)
+            raise EnvironmentBlocked(f"本地补取音频受阻，请检查环境与目录权限：{safe_error(exc)}") from None
         denied = acquisition_denied(exc, unauthenticated_cli=True)
         acquisition(manifest_path, "finish", outcome="denied" if denied else "failed", detail=safe_error(exc))
         if denied:
@@ -1400,9 +1407,18 @@ def image_draft_body(text, images: list, *, heading: bool) -> str:
     return "\n\n".join(block.strip() for block in blocks)
 
 
-def write_draft(path: Path, body: str, duration: float | None = None) -> dict:
+def write_draft(path: Path, body: str, duration: float | None = None, *, quality=None) -> dict:
     path.write_text(body + "\n", encoding="utf-8")
-    return inspect_draft_quality(body, duration)
+    return {**(quality or inspect_draft_quality(body, duration)), "draft_sha256": _sha256(path)}
+
+
+def checked_draft(data: dict) -> str | None:
+    path = Path(data.get("draft") or "")
+    raw = path.read_bytes() if path.is_file() else None
+    quality = data.get("draft_quality") or {}
+    if "draft_sha256" in quality and (raw is None or hashlib.sha256(raw).hexdigest() != quality["draft_sha256"]):
+        raise ValueError("原始底稿缺失或已改动，请保留现场并核对原稿，校对需使用副本")
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n") if raw is not None else None
 
 
 def record_manifest(path: Path, data: dict, **fields) -> dict:
@@ -1411,13 +1427,24 @@ def record_manifest(path: Path, data: dict, **fields) -> dict:
     return data
 
 
-def _has_repetition_loop(text: str) -> str | None:
+_HAN = r"\u3400-\u9fff\U00020000-\U000323af"
+
+
+def _repetition_loops(text: str):
     compact = re.sub(r"[\s，,。．.！？!?、；;：:…—\-~～()（）\[\]【】「」『』“”\"'‘’]+", "", text)
-    single = re.search(r"(.)\1{11,}", compact)
-    if single:
-        return single.group(0)[:12]
-    match = re.search(r"(.{2,30}?)\1{3,}", compact)
-    return match.group(1) if match and len(set(match.group(1))) >= 2 else None
+    # 只消费达标片段，短重复不能吞掉相邻循环的起字。相同两字按单字计。
+    han = f"[{_HAN}]"
+    pair = rf"(?!{han}{{2}})(?!(?P<same>.)(?P=same)).."
+    triple = rf"(?!{han}{{3}})..."
+    pattern = (r"(.)\1{11,}" rf"|({han}{{2}})\2{{5,}}|({han}{{3}})\3{{4,}}"
+               rf"|({pair}|{triple}|.{{4,30}}?)\4{{3,}}")
+    for match in re.finditer(pattern, compact):
+        unit = match[match.lastindex]
+        yield unit, len(match[0]) // len(unit)
+
+
+def _has_repetition_loop(text: str) -> str | None:
+    return next((unit * 12 if len(unit) == 1 else unit for unit, _ in _repetition_loops(text)), None)
 
 
 def _low_text_ratio(effective: int, duration: float | None) -> str | None:
@@ -1453,12 +1480,11 @@ def inspect_draft_quality(text: str, duration: float | None = None) -> dict:
 def _effective_chars(text: str, *, dedupe_loops: bool = False) -> int:
     cleaned = re.sub(r"\[\d+(?:\.\d+)?[–-]\d+(?:\.\d+)?s\]", "", str(text or ""))
     cleaned = re.sub(r"(?m)^说话人\d+[：:]\s*", "", cleaned)
-    cleaned = re.sub(r"【(?:未覆盖[^】]*|空文本)】", "", cleaned)
+    cleaned = re.sub(r"【(?:(?:未覆盖|跨说话人待复核)[^】]*|空文本)】", "", cleaned)
+    total = len(re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", cleaned))
     if dedupe_loops:
-        for _ in range(3):
-            cleaned = re.sub(r"(.)\1{11,}", r"\1", cleaned)
-            cleaned = re.sub(r"(.{2,30}?)(?:[\s，,。．.！？!?、；;：:…]*\1){3,}", r"\1", cleaned)
-    return len(re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", cleaned))
+        total -= sum((n - 1) * _effective_chars(unit) for unit, n in _repetition_loops(cleaned))
+    return total
 
 
 def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcript: bool = True, *, verified_gaps: list[tuple[float, float]] | None = None, verified_silence: bool = False, duration: float | None = None) -> dict:
@@ -1512,10 +1538,9 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
                 commas = s.count("，") + s.count(",")
                 if len(s) > 240 or (len(s) >= 160 and commas >= 16):
                     raise ValueError(f"第 {idx} 段存在连续 {len(s)} 字（{commas} 个逗号）无句末标点（。！？），疑似连写或一逗到底；请补齐句末标点并合理断句")
-            han = r"\u3400-\u9fff\U00020000-\U000323af"
             # Punctuation inside an inline code span cannot mark a pause in the spoken text.
-            clauses = re.sub(r"\x60+([^\x60\n]+)\x60+", lambda m: re.sub(f"[^{han}]", "", m[1]), spans)
-            longest = max(len(re.findall(f"[{han}]", clause)) for clause in
+            clauses = re.sub(r"\x60+([^\x60\n]+)\x60+", lambda m: re.sub(f"[^{_HAN}]", "", m[1]), spans)
+            longest = max(len(re.findall(f"[{_HAN}]", clause)) for clause in
                           re.split(r"""[，。！？、；：,.!?;:（）()《》“”"'‘’]""", clauses))
             if longest > 90:
                 raise ValueError(f"第 {idx} 段连续 {longest} 个汉字无停顿标点，请按语义核对并补齐标点")
@@ -1540,11 +1565,10 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
             gap_len = gb - ga
             if covered_len < min(max(0.5, gap_len - 2.0), gap_len * 0.8):
                 unverified.append((ga, gb))
-        added_eff = body_eff - (draft_eff or 0)
-        if unverified and added_eff < max(12, int(sum(gb - ga for ga, gb in unverified) * 1.2)):
+        if unverified:
             ga, gb = unverified[0]
             raise ValueError(
-                f"草稿存在长空档（{ga:.1f}–{gb:.1f}s）仅删除提示但未见有效完成且覆盖缺口的补转记录或补齐口播；请先调 retry-excerpt --clip {ga:.1f} {gb:.1f} 核实，若确系纯配乐/静音可在 finalize 加 --verified-silence 登记放行"
+                f"草稿存在长空档（{ga:.1f}–{gb:.1f}s）缺少覆盖该时段的有效补转记录；请先调 retry-excerpt --clip {ga:.1f} {gb:.1f} 核实，若确系纯配乐/静音可在 finalize 加 --verified-silence 登记放行"
             )
 
     if is_transcript and not verified_silence and (warning := _low_text_ratio(body_eff, duration)):
@@ -1741,7 +1765,7 @@ def transcribe_and_merge(
     duration = duration or asr.get("audio_duration")
     body, speaker_count = merge_transcript(asr, rows, duration)
     timings["merge"] = round(time.perf_counter() - merge_tick, 3)
-    quality = inspect_draft_quality(body, duration)
+    quality = inspect_draft_quality(body, duration) if replacing else None
     if replacing:
         if not quality["usable"]:
             bad = work / "draft-replace-invalid.txt"
@@ -1758,7 +1782,7 @@ def transcribe_and_merge(
             (work / "speakers.json").unlink(missing_ok=True)
         shutil.rmtree(asr_work, ignore_errors=True)
     draft = work / "draft.txt"
-    draft.write_text(body + "\n", encoding="utf-8")
+    quality = write_draft(draft, body, duration, quality=quality)
     return {
         "replaced_invalid": False, "asr": str(asr_path), "draft": str(draft), "body": body,
         "draft_quality": quality, "speaker_count": speaker_count, "duration": duration, "timings": timings,
@@ -1815,14 +1839,16 @@ def finalize_manifest_note(
     data = read_json(manifest_path)
     if data.get("status") == "needs_image_ocr":
         raise ValueError("图文尚未核齐，按原图序补齐 image_texts 后重跑 prepare")
-    body = sys.stdin.buffer.read().decode("utf-8") if str(reviewed_path) == "-" else reviewed_path.read_text(encoding="utf-8")
+    if data.get("status") in ("needs_media", "failed", "environment_blocked", "invalid_draft") or (data.get("draft_quality") or {}).get("usable") is False:
+        raise ValueError("当前任务未就绪或底稿质量不合格，请先核实并恢复原稿")
+    draft_text = checked_draft(data)
+    body = (sys.stdin.buffer.read().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            if str(reviewed_path) == "-" else reviewed_path.read_text(encoding="utf-8"))
     final_tags = tags if tags is not None else data.get("tags")
     raw_dir = output_dir or data.get("process_root") or data.get("output_dir") or ""
     if not str(raw_dir):
         raise ValueError("请提供 --output-dir 或在 manifest 中指定输出目录")
     target_dir = Path(raw_dir).expanduser().resolve()
-    draft_path = Path(data["draft"]) if data.get("draft") else None
-    draft_text = draft_path.read_text(encoding="utf-8") if draft_path and draft_path.is_file() else None
     if published_override is not None:
         raw_pub = published_override
     elif data.get("date_kind") == "edited" and platform != "小红书":
@@ -1956,6 +1982,14 @@ def audit_batch(directory: Path, source_list=None, selection=None) -> dict:
                 counts[state if state in counts else "failed"] += 1
                 issues["unfinished"].append(item)
                 continue
+            quality = data.get("draft_quality") or {}
+            if quality.get("usable") is False:
+                issues["draft_quality"].append(item)
+            if "draft_sha256" in quality:
+                try:
+                    checked_draft(data)
+                except (ValueError, OSError):
+                    issues["draft_sha256"].append(item)
             output = Path(data["output"])
             raw = output.read_bytes()
             text = raw.decode("utf-8-sig").replace("\r\n", "\n")
@@ -1992,7 +2026,7 @@ def audit_batch(directory: Path, source_list=None, selection=None) -> dict:
             if keys:
                 issues[name] = sorted(keys)
     hold = defaultdict(list)
-    for reason in ("unfinished", "invalid", "doubtful", "uncovered", "low_text_ratio"):
+    for reason in ("unfinished", "invalid", "draft_sha256", "draft_quality", "doubtful", "uncovered", "low_text_ratio"):
         for entry in issues.get(reason, []):
             hold[entry if isinstance(entry, str) else entry["manifest"]].append(reason)
     stamp = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat(timespec="milliseconds")

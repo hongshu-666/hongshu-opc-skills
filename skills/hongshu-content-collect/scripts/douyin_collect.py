@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
     media_commands, run_media_cli, source_prepare_args,
-    NoSpeechDetected, acquisition, cancel_pending_acquisition, clean_topic_title, diarize_existing,
+    NoSpeechDetected, acquisition, cancel_pending_acquisition, checked_draft, clean_topic_title, diarize_existing,
     executable, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, normalize_published_date,
     image_draft_body, probe_media, read_json, record_manifest, retarget_prepared, run_asr, safe_error,
@@ -308,14 +308,18 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         if (prior.get("id") and str(prior["id"]) != iid) or (prior.get("work_dir") and Path(prior["work_dir"]).resolve() != work.resolve()):
             raise RuntimeError("现有结果与本次作品不匹配")
         replacing_media = explicit_media is not None and explicit_media_changed(explicit_media, prior)
+        previous_quality = prior.get("draft_quality") or {}
+        # Rebuild image drafts from current page order, including old description-only caches.
+        check_images = image_texts or image_urls or info.get("expected_image_count") or prior.get("expected_image_count")
+        draft = checked_draft(prior) if not replacing_media and not check_images and prior.get("status") in ("prepared", "saved") else None
         if prior.get("id") and (prior.get("process_root") != str(target_out) or prior.get("output_dir") != str(target_out)):
             retarget_prepared(manifest, prior, target_out, process_root=True)
         if not replacing_media:
-            # Rebuild image drafts from current page order, including old description-only caches.
-            check_images = image_texts or image_urls or info.get("expected_image_count") or prior.get("expected_image_count")
-            if not check_images and prior.get("status") == "prepared" and Path(prior.get("draft", "")).is_file():
+            if not check_images and prior.get("status") == "prepared" and draft is not None:
                 duration = None if prior.get("content_type") in ("图文", "纯文字") else prior.get("duration")
-                quality = inspect_draft_quality(Path(prior["draft"]).read_text(encoding="utf-8"), duration)
+                quality = inspect_draft_quality(draft, duration)
+                if "draft_sha256" in previous_quality:
+                    quality["draft_sha256"] = previous_quality["draft_sha256"]
                 if not quality["usable"]:
                     return record_manifest(manifest, prior, status="invalid_draft", draft_quality=quality)
                 if quality != prior.get("draft_quality"):
