@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
     media_commands, run_media_cli, source_prepare_args,
-    NoSpeechDetected, acquisition, cancel_pending_acquisition, checked_draft, clean_topic_title, diarize_existing,
+    NoSpeechDetected, acquisition, cancel_pending_acquisition, checked_draft, clean_douyin_author, clean_topic_title, diarize_existing,
     executable, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, normalize_published_date,
     image_draft_body, probe_media, read_json, record_manifest, retarget_prepared, run_asr, safe_error,
@@ -311,6 +311,14 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         previous_quality = prior.get("draft_quality") or {}
         # Rebuild image drafts from current page order, including old description-only caches.
         check_images = image_texts or image_urls or info.get("expected_image_count") or prior.get("expected_image_count")
+        if not replacing_media and not check_images and prior.get("status") == "invalid_draft":
+            issues, digest = previous_quality.get("issues"), previous_quality.get("draft_sha256")
+            if digest and issues and all(re.fullmatch(r"repetition_loop\(.+\)", issue) for issue in issues):
+                quality = inspect_draft_quality(checked_draft(prior), prior.get("duration"))
+                if quality["usable"]:
+                    return record_manifest(manifest, prior, status="prepared", draft_quality=dict(quality, draft_sha256=digest),
+                                           process_root=str(target_out), output_dir=str(target_out))
+            return prior
         draft = checked_draft(prior) if not replacing_media and not check_images and prior.get("status") in ("prepared", "saved") else None
         if prior.get("id") and (prior.get("process_root") != str(target_out) or prior.get("output_dir") != str(target_out)):
             retarget_prepared(manifest, prior, target_out, process_root=True)
@@ -335,7 +343,8 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
     raw_title = str(info.get("item_title") or info.get("title") or "")
     title = clean_topic_title(raw_title) or raw_title.strip()
     description = str(info.get("description") or info.get("text") or "")
-    author = str(info.get("channel") or info.get("uploader") or info.get("artist") or info.get("author") or "")
+    names = (clean_douyin_author(info.get(k)) for k in ("channel", "uploader", "artist", "author"))
+    author = next((name for name in names if name), "")
     pub_val, _, _ = normalize_published_date(info.get("timestamp") if info.get("timestamp") not in (None, "") else (info.get("upload_date") or info.get("published")))
     expected = info.get("expected_image_count")
     if type(expected) is not int or expected <= 0:

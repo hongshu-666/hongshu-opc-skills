@@ -13,7 +13,7 @@ import sys
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from media_common import clean_topic_title, read_json as load, yaml_line
+from media_common import clean_douyin_author, clean_topic_title, read_json as load, yaml_line
 
 FIELDS = {"title": "title", "likes": "likes_display"}
 PLATFORMS = {"douyin": "抖音", "bilibili": "B站", "xiaohongshu": "小红书"}
@@ -294,6 +294,8 @@ def render_list(result: dict, config: dict, with_date: bool = False, clean_title
                      if key and homepage_key(saved["payload"]["source"].get("url") or "") == key]
         names = (str(saved["payload"]["source"].get("account_name") or "").strip() for _path, saved in same_home)
         author = next((name for name in names if name), "") or str(config.get("account_name") or meta.get("account_name") or "").strip()
+        if meta["platform"] == "douyin":
+            author = clean_douyin_author(author)
         lines.extend([
             "---", yaml_line("作者", author), yaml_line("平台", PLATFORMS[meta["platform"]]),
             yaml_line("采集日期", _first_collected_day(same_home)), yaml_line("原文链接", homepage),

@@ -236,7 +236,9 @@ def process(args):
         return {"status": "ok" if valid else "issues", "total": len(rows), "columns": labels, "unique": True,
                 "numbered": sequence, "likes_desc": ordered, "invalid_likes": invalid}
     if action == "select":
-        selected = []
+        entries = args.exclude_file.read_text(encoding="utf-8-sig").splitlines() if args.exclude_file else ()
+        excluded = {work_identity(url) for line in entries if (url := line.strip()) and not url.startswith("#")}
+        selected, skipped = [], 0
         counts = {"视频": 0, "图文": 0, "待页面确认": 0}
         for key, item in zip(rows, records(rows)):
             value, plus = rank(key)
@@ -245,6 +247,9 @@ def process(args):
             if args.min_likes is not None and value < args.min_likes:
                 continue
             if args.gt_likes is not None and (value, plus) <= (args.gt_likes, False):
+                continue
+            if key in excluded:
+                skipped += 1
                 continue
             kind = "待页面确认"
             if key[0] == "douyin":
@@ -257,6 +262,8 @@ def process(args):
             if len(selected) == args.limit:
                 break
         result = {"status": "selected", "count": len(selected), "records": selected, "type_counts": counts}
+        if args.exclude_file:
+            result["excluded_count"] = skipped
         if args.save:
             write_file(args.save, ad.raw(result))
         return result
@@ -337,6 +344,7 @@ if __name__ == "__main__":
             threshold.add_argument("--gt-likes", type=int)
             sub.add_argument("--unrecorded", action="store_true")
             sub.add_argument("--limit", type=int)
+            sub.add_argument("--exclude-file", type=Path, help="暂缓作品链接，每行一条")
             sub.add_argument("--save", type=Path)
         if name == "update":
             sub.add_argument("--input", type=Path, required=True)

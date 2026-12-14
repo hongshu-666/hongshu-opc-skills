@@ -420,9 +420,12 @@ function accountStep(platform, home, pull) {
             ...(coverUrl ? {cover_url: coverUrl} : {}),
         });
     }
+    const profile = xhs ? null : document.querySelector('[data-e2e="user-info"]')?.cloneNode(true);
+    profile?.querySelectorAll('br, [aria-label^="认证徽章"], [title^="认证徽章"], [data-e2e="verify-badge"], [data-e2e="verify-info"]').forEach(node => node.replaceWith('\n'));
     const accountName = xhs
         ? (textOf(document.querySelector('.user-name, .info-part .user-nickname')) || document.title.replace(/\s*[-_|｜]\s*小红书\s*$/, '').trim())
-        : (textOf(document.querySelector('[data-e2e="user-info"] h1, h1')) || document.title.replace(/\s*的抖音\s*[-_|｜]\s*抖音\s*$/, '').replace(/\s*[-_|｜]\s*抖音\s*$/, '').trim());
+        : (textOf(profile?.querySelector('[data-e2e="user-nickname"]')) || textOf(profile?.querySelector('h1'))
+            || document.title.replace(/\s*的抖音\s*[-_|｜]\s*抖音\s*$/, '').replace(/\s*[-_|｜]\s*抖音\s*$/, '').trim());
     const countText = textOf(document.querySelector('[data-e2e="user-tab-post"], [data-e2e="user-post-tab"]'))
         || [...document.querySelectorAll('button, [role="tab"], span')].map(textOf).find(text => /^作品\s*\d+$/.test(text))
         || '';
@@ -463,6 +466,14 @@ function playerEvidence(platform, targetHost, expectedId) {
     };
     const otherWork = u => u.searchParams.getAll('__vid').some(id => id !== expectedId);
     const likeSelector = '[data-e2e="detail-video-digg-count"], [data-e2e="video-like-count"], [data-e2e="video-player-digg"], [aria-label^="点赞"]';
+    const nickname = el => {
+        const copy = el.cloneNode(true);
+        const badges = copy.querySelectorAll('br, [aria-label^="认证徽章"], [title^="认证徽章"], [data-e2e="verify-badge"], [data-e2e="verify-info"]');
+        if (!badges.length) return (el.innerText || el.textContent || '').trim();
+        badges.forEach(node => node.replaceWith('\n'));
+        return copy.textContent.trim();
+    };
+    let authorText = '';
     const likesOf = el => metric(el?.textContent) || metric(el?.getAttribute('aria-label')?.replace(/^点赞\s*/, ''));
     const dateOf = raw => /(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/.exec(raw)
         ?.slice(1).map(n => n.padStart(2, '0')).join('-') || '';
@@ -480,6 +491,9 @@ function playerEvidence(platform, targetHost, expectedId) {
             return false;
         };
         const pick = (sel, root = scope) => [...(root?.querySelectorAll(sel) || [])].find(belongs);
+        const nameOf = sel => [...(scope?.querySelectorAll(sel) || [])].filter(belongs).map(nickname).find(Boolean);
+        authorText = nameOf('[data-e2e="detail-video-author-name"]')
+            || nameOf('[data-e2e="detail-video-info"] [data-e2e="user-nickname"]');
         const player = pick('[data-e2e="player-container"]') || (belongs(main) ? main : scope);
         const gallery = pick('[data-e2e="note-image-list"], [data-e2e="image-list"], [data-e2e="photo-slide"], .xgplayer-playswitch-images', player);
         if (notePath || gallery?.getClientRects().length) {
@@ -518,10 +532,11 @@ function playerEvidence(platform, targetHost, expectedId) {
             const caption = pick('[data-e2e="note-desc"], [data-e2e="video-desc"], [data-e2e="detail-video-desc"]');
             const desc = [caption, stamp?.parentElement?.previousElementSibling]
                 .filter(n => belongs(n) && n.tagName !== 'H1').map(read).find(Boolean) || '';
-            const author = text('[data-e2e="user-info"] [data-click-from="title"]') || text('a[href*="/user/"]')
-                || text('[data-e2e="detail-video-author-name"], [data-e2e="user-nickname"], [data-e2e="note-author"]');
+            const author = authorText || nameOf('[data-e2e="note-author"], [data-e2e="user-nickname"]')
+                || nameOf('[data-e2e="user-info"] [data-click-from="title"]') || nameOf('[data-e2e="user-info"] a[href*="/user/"]')
+                || nameOf('a[href*="/user/"]') || '';
             return {url: location.href, content_type: '图文', text: desc, title: text('h1, [data-e2e="note-title"]') || desc,
-                author: author.replace(/^@/, ''), published, like_count: likesOf(pick('[data-e2e="video-player-digg"]') || pick(likeSelector)),
+                author, published, like_count: likesOf(pick('[data-e2e="video-player-digg"]') || pick(likeSelector)),
                 expected_image_count: urls.length, image_urls: urls};
         }
     }
@@ -585,16 +600,14 @@ function playerEvidence(platform, targetHost, expectedId) {
     if (platform === 'douyin') {
         const rawTitle = textOf('[data-e2e="detail-video-info"] h1, [data-e2e="video-desc"], h1') || document.title.replace(/\s*[-_|｜]\s*抖音\s*$/, '').trim();
         if (rawTitle) meta.title = rawTitle;
-        const authorText = textOf('[data-e2e="detail-video-author-name"]', detail)
-            || textOf('[data-e2e="detail-video-info"] [data-e2e="user-nickname"]', detail)
-            || [...(detail?.querySelectorAll('[data-e2e="related-video"] > [data-e2e="user-info"] a[href*="/user/"]') || [])]
-                .map(el => el.textContent.trim()).find(Boolean) || '';
         const metaDesc = document.querySelector('meta[name="description"]')?.getAttribute('content') || '';
         const beforePub = /([\s\S]+?)于\d{8}发布在抖音/.exec(metaDesc)?.[1] || '';
         const metaSegs = beforePub.split(/\s+-\s+/).map(s => s.trim()).filter(Boolean);
         const metaTail = metaSegs.length >= 2 ? metaSegs[metaSegs.length - 1] : '';
         const metaAuthor = (metaTail && metaTail.length <= 40 && !/[，。！？!?：:；;、]/.test(metaTail)) ? metaTail : '';
-        const author = (authorText.replace(/^@/, '').trim().split(/\r?\n/)[0].trim()) || metaAuthor;
+        const author = authorText || metaAuthor
+            || [...(detail?.querySelectorAll('[data-e2e="related-video"] > [data-e2e="user-info"] a[href*="/user/"]') || [])]
+                .map(nickname).find(Boolean);
         if (author) meta.author = author;
         const pubRaw = textOf('[data-e2e="detail-video-publish-time"], [data-e2e="video-publish-time"]')
             || (/发布时间[：:]\s*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}(?:日)?(?:\s+\d{1,2}:\d{2})?)/.exec(bodyText)?.[1] || '');
@@ -722,6 +735,12 @@ async function verifyBrowser(tab, endpointInfo, output, customUrl) {
     return proof;
 }
 
+function cleanDouyinAuthor(value) {
+    const name = String(value ?? '').trim().replace(/^@/, '').trim().split(/[\r\n\u2028\u2029]/, 1)[0].trim();
+    const badge = name.indexOf('认证徽章');
+    return badge > 0 ? name.slice(0, badge).trimEnd() : name;
+}
+
 async function collect(tab, address, platform, mode, output, limit, expectMin = 0, deadline = Date.now() + 480000, inputUrl = address.href) {
     const expectedPath = address.pathname.replace(/\/$/, '');
     if (mode === 'media') {
@@ -736,6 +755,7 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
                 reason = error.code;
                 scriptError = error.message;
             }
+            if (platform === 'douyin' && result?.author) result.author = cleanDouyinAuthor(result.author);
             const sameWork = result?.url && workId(new URL(result.url), platform) === workId(address, platform);
             const mediaReady = sameWork && (result.content_type === '图文' || (platform === 'xiaohongshu'
                 ? (result.content_type !== '视频' || result.note_stream_count || attempt >= 5)
@@ -777,6 +797,7 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
         batch = {source: {url: address.href, column: '账号作品', observed_at: new Date().toISOString(), evidence: '主页作品卡片'}, records: []};
     }
     if (inputUrl !== address.href && shortHost.has(new URL(inputUrl).hostname)) batch.source.input_url = inputUrl;
+    if (platform === 'douyin' && batch.source.account_name) batch.source.account_name = cleanDouyinAuthor(batch.source.account_name);
     const captured = new Map(batch.records.map(item => [item.id, item]));
     if (batch.coverage) delete batch.coverage.displayed;
     const seen = new Set(); // 续采时，旧缓存不能代替这一轮实际看见的作品。
@@ -802,7 +823,8 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
             if (JSON.stringify(old) !== JSON.stringify(current)) changed = true;
             captured.set(item.id, current);
         }
-        if (page.accountName && !batch.source.account_name) batch.source.account_name = page.accountName;
+        if (page.accountName && !batch.source.account_name)
+            batch.source.account_name = platform === 'douyin' ? cleanDouyinAuthor(page.accountName) : page.accountName;
         if (page.count) batch.coverage = {...batch.coverage, displayed: Number(page.count)};
         const grew = page.scrollHeight > scrollHeight;
         scrollHeight = page.scrollHeight ?? scrollHeight;

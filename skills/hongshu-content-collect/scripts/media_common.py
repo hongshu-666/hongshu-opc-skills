@@ -1432,15 +1432,44 @@ _HAN = r"\u3400-\u9fff\U00020000-\U000323af"
 
 def _repetition_loops(text: str):
     compact = re.sub(r"[\s，,。．.！？!?、；;：:…—\-~～()（）\[\]【】「」『』“”\"'‘’]+", "", text)
-    # 只消费达标片段，短重复不能吞掉相邻循环的起字。相同两字按单字计。
-    han = f"[{_HAN}]"
-    pair = rf"(?!{han}{{2}})(?!(?P<same>.)(?P=same)).."
-    triple = rf"(?!{han}{{3}})..."
-    pattern = (r"(.)\1{11,}" rf"|({han}{{2}})\2{{5,}}|({han}{{3}})\3{{4,}}"
-               rf"|({pair}|{triple}|.{{4,30}}?)\4{{3,}}")
-    for match in re.finditer(pattern, compact):
-        unit = match[match.lastindex]
-        yield unit, len(match[0]) // len(unit)
+    # 倍增排名支持两侧等长块精确比较。两种字典序的最近较小后缀给出最短周期（Lyndon 根）。
+    n, ranks, levels, runs = len(compact), list(map(ord, compact)), [], set()
+    while len(set(ranks)) < n:
+        width = 1 << len(levels)
+        levels.append((width, ranks))
+        pairs = list(zip(ranks, ranks[width:] + [-1] * width))
+        order = {pair: i for i, pair in enumerate(sorted(set(pairs)))}
+        ranks = [order[pair] for pair in pairs]
+    for sign in (1, -1):
+        stack = []
+        for j, rank in enumerate(ranks):
+            while stack and sign * ranks[stack[-1]] > sign * rank:
+                i = stack.pop()
+                period, left, right = j - i, i, i
+                for w, block in reversed(levels):
+                    if left >= w and block[left - w] == block[left - w + period]:
+                        left -= w
+                    if right + period + w <= n and block[right] == block[right + period]:
+                        right += w
+                if right - left >= period:
+                    runs.add((left, period, right + period))
+            stack.append(j)
+    consumed = 0
+    for left, size, end in sorted(runs):
+        start = max(consumed, left)
+        count = (end - start) // size
+        if count < 2 or (size > 30 and size * count < 150):
+            continue
+        unit = compact[start:start + size]
+        if size == 1:
+            minimum = 40 if unit == "哈" else 16
+        elif size <= 6 and (re.fullmatch(f"[{_HAN}]+", unit) or re.fullmatch("[A-Za-z]{4,6}", unit)):
+            minimum = 8 if size == 2 else 6
+        else:
+            minimum = 4 if size <= 30 else 2
+        if count >= minimum and (size <= 30 or count * _effective_chars(unit) >= 150):
+            yield unit, count
+            consumed = start + size * count
 
 
 def _has_repetition_loop(text: str) -> str | None:
@@ -1630,6 +1659,12 @@ def find_existing_work(directory: Path, url: str) -> Path | None:
     return None
 
 
+def clean_douyin_author(value) -> str:
+    name = str(value if value is not None else "").strip().removeprefix("@").strip()
+    name = re.split(r"[\r\n\u2028\u2029]", name, maxsplit=1)[0].strip()
+    return name.partition("认证徽章")[0].rstrip() or name
+
+
 def yaml_line(key: str, value) -> str:
     return f"{key}:" if value is None or value == "" else f"{key}: {json.dumps(value, ensure_ascii=False)}"
 
@@ -1677,6 +1712,8 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
     output_dir.mkdir(parents=True, exist_ok=True)
     final_title = clean_topic_title(title) if clean_title_flag else re.sub(r"\s+", " ", str(title or "")).strip()
     pub_value, fname_date, used_entry_date = normalize_published_date(published, allow_edited=(platform == "小红书"))
+    if platform == "抖音":
+        author = clean_douyin_author(author)
     frontmatter = [
         "---", yaml_line("发布日期", pub_value), f"平台: {platform}", yaml_line("原文链接", url),
         yaml_line("作者", str(author or "")), yaml_line("点赞数", "" if like_count is None else like_count),
