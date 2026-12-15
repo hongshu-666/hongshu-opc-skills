@@ -19,7 +19,7 @@
 | **洪树 · 口喷式写作** | [skills/hongshu-talk-to-write](skills/hongshu-talk-to-write/SKILL.md) | `0.0.6` | 保住原汁原味口语感，去啰嗦、顺逻辑并单独列核查结果 | 语音转写稿 / 口述文字 |
 | **洪树 · 一键采集** | [skills/hongshu-content-collect](skills/hongshu-content-collect/SKILL.md) | `0.13.0` | 采集作品选题清单，并将视频/图文/文章转为干净 Markdown | 抖音 / B站 / 小红书 / 微信公众号 |
 | **洪树 · 一键拆号** | [skills/hongshu-account-analysis](skills/hongshu-account-analysis/SKILL.md) | `0.0.5` | 深度分析单账号内容主题、产品、用户反馈、人群与人设 | 公开自媒体账号（搭配一键采集或已有文稿） |
-| **洪树 · 一键违规复盘** | [skills/hongshu-violation-review](skills/hongshu-violation-review/SKILL.md) | `0.2.1` | 结合通知、字幕、录屏和音频排查直播违规原因并起草申诉 | 抖音 / 视频号 / 小红书（直播内容与电商） |
+| **洪树 · 一键违规复盘** | [skills/hongshu-violation-review](skills/hongshu-violation-review/SKILL.md) | `0.2.2` | 结合通知、字幕、录屏和音频排查直播违规原因并起草申诉 | 抖音 / 视频号 / 小红书（直播内容与电商） |
 | **洪树 · 一键图文** | [skills/hongshu-social-graphics](skills/hongshu-social-graphics/SKILL.md) | `0.18.0` | 自动匹配 6 种版式，先出预览图再导出高清图文与文案 | 小红书 / 小绿书 / 抖音 |
 | **洪树 · 一键分发** | [skills/hongshu-cross-post](skills/hongshu-cross-post/SKILL.md) | `0.8.0` | 跨平台批量发布视频和图文、定时预约、公众号发表或存草稿 | 抖音 / 视频号 / 小红书 / B站 / 微信公众号 |
 
@@ -38,7 +38,7 @@
 
 【直播合规复盘】
   一键违规复盘 (hongshu-violation-review)
-     通知截图 + 字幕/录屏本地转写与画面抽帧 ──▶ 六部分复盘报告 + 重点删改确认 + 申诉草稿
+     通知截图 + 字幕/录屏本地转写与画面抽帧 ──▶ 六部分复盘报告 + 问题和改法确认 + 申诉草稿
 ```
 
 ---
@@ -151,14 +151,14 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 📄 完整说明：[skills/hongshu-violation-review/SKILL.md](skills/hongshu-violation-review/SKILL.md)
 
-直播突然被掐或收到违规通知时，把通知截图和字幕、录屏或音频发给它，支持本地转写与画面核查，帮你查清踩了哪条红线、给出重点删改建议，再起草申诉稿，做直播时很实用。
+直播突然被掐或收到违规通知时，把通知截图和字幕、录屏或音频发给它，支持本地转写与画面核查，帮你查清踩了哪条红线、先和你确认问题和改法，再起草申诉稿，做直播时很实用。
 
 - **多模态取证与倒计时排查**：支持违规通知截图、字幕/逐字稿，也可直接对直播录屏或官方反馈视频进行本地离线语音转写（与 `hongshu-content-collect` 共享本地模型免重复下载）和关键画面抽帧核查，按时间窗精准定位风险点。
-- **先确认问题、再拟申诉稿**：输出标准化六部分复盘报告，先与你逐项确认风险原因与最小删改句，再按本案实际处罚与平台字数上限起草申诉草稿，不编造规则、不替你擅自提交。
+- **先确认问题、再拟申诉稿**：输出标准化六部分复盘报告，先与你逐项确认风险原因、问题与改法，再按本案实际处罚与平台字数上限起草申诉草稿，不编造规则、不替你擅自提交。
 
 **直接对 AI 这样说：**
 
-> 请根据违规通知和直播录屏排查原因，先和我确认重点删改，再拟申诉。
+> 请根据违规通知和直播录屏排查原因，先和我确认问题和改法，再拟申诉。
 
 **使用前准备：** 准备违规通知与字幕、录屏或音频。需要读图、网页查询和 Python。音视频处理支持 Apple Silicon Mac 和 Windows x64，首次可确认配齐本地转写环境。申诉由你提交。
 
