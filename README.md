@@ -2,7 +2,7 @@
 
 聚焦 AI 超级个体，一个人在家用 AI 赚点小钱。—— 洪树自研自媒体工作流 AI 技能库
 
-5 项原创开源 Skill · MIT License · [官网一键下载](https://hongshuskill.pages.dev/)
+6 项原创开源 Skill · MIT License · [官网一键下载](https://hongshuskill.pages.dev/)
 
 > [!TIP]
 > **如果你不熟悉 Git / 命令行，或者因为网络环境不方便稳定访问 GitHub**：
@@ -12,13 +12,14 @@
 
 ## 技能总览
 
-本仓库收录洪树已打磨完成并公开开源的 **5 项自研自媒体核心 Skill**：
+本仓库收录洪树已打磨完成并公开开源的 **6 项自研自媒体核心 Skill**：
 
 | 技能名称 | 目录与说明 | 版本 | 核心用途 | 适用平台 / 输入 |
 |---|---|---|---|---|
 | **洪树 · 口喷式写作** | [skills/hongshu-talk-to-write](skills/hongshu-talk-to-write/SKILL.md) | `0.0.6` | 保住原汁原味口语感，去啰嗦、顺逻辑并单独列核查结果 | 语音转写稿 / 口述文字 |
 | **洪树 · 一键采集** | [skills/hongshu-content-collect](skills/hongshu-content-collect/SKILL.md) | `0.13.0` | 采集作品选题清单，并将视频/图文/文章转为干净 Markdown | 抖音 / B站 / 小红书 / 微信公众号 |
 | **洪树 · 一键拆号** | [skills/hongshu-account-analysis](skills/hongshu-account-analysis/SKILL.md) | `0.0.5` | 深度分析单账号内容主题、产品、用户反馈、人群与人设 | 公开自媒体账号（搭配一键采集或已有文稿） |
+| **洪树 · 一键违规复盘** | [skills/hongshu-violation-review](skills/hongshu-violation-review/SKILL.md) | `0.2.1` | 结合通知、字幕、录屏和音频排查直播违规原因并起草申诉 | 抖音 / 视频号 / 小红书（直播内容与电商） |
 | **洪树 · 一键图文** | [skills/hongshu-social-graphics](skills/hongshu-social-graphics/SKILL.md) | `0.18.0` | 自动匹配 6 种版式，先出预览图再导出高清图文与文案 | 小红书 / 小绿书 / 抖音 |
 | **洪树 · 一键分发** | [skills/hongshu-cross-post](skills/hongshu-cross-post/SKILL.md) | `0.8.0` | 跨平台批量发布视频和图文、定时预约、公众号发表或存草稿 | 抖音 / 视频号 / 小红书 / B站 / 微信公众号 |
 
@@ -34,6 +35,10 @@
 【内容生产与多平台发布】
   口喷式写作 (hongshu-talk-to-write) ──▶ 一键图文 (hongshu-social-graphics) ──▶ 一键分发 (hongshu-cross-post)
      语音转写稿去重顺逻辑 + 事实核查             自动选版式预览并生成高清多页图文           批量预约/分发 + 公众号草稿或发表
+
+【直播合规复盘】
+  一键违规复盘 (hongshu-violation-review)
+     通知截图 + 字幕/录屏本地转写与画面抽帧 ──▶ 六部分复盘报告 + 重点删改确认 + 申诉草稿
 ```
 
 ---
@@ -54,7 +59,7 @@
 
 ### 方式二：CLI 一行命令安装（开发者 / 终端用户）
 
-安装仓库内全部 5 项技能：
+安装仓库内全部 6 项技能：
 
 ```sh
 npx skills add hongshu-666/hongshu-opc-skills
@@ -66,6 +71,7 @@ npx skills add hongshu-666/hongshu-opc-skills
 npx skills add hongshu-666/hongshu-opc-skills --skill hongshu-talk-to-write
 npx skills add hongshu-666/hongshu-opc-skills --skill hongshu-content-collect
 npx skills add hongshu-666/hongshu-opc-skills --skill hongshu-account-analysis
+npx skills add hongshu-666/hongshu-opc-skills --skill hongshu-violation-review
 npx skills add hongshu-666/hongshu-opc-skills --skill hongshu-social-graphics
 npx skills add hongshu-666/hongshu-opc-skills --skill hongshu-cross-post
 ```
@@ -141,7 +147,24 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 ---
 
-### 4. 洪树 · 一键图文（`hongshu-social-graphics`）
+### 4. 洪树 · 一键违规复盘（`hongshu-violation-review`）
+
+📄 完整说明：[skills/hongshu-violation-review/SKILL.md](skills/hongshu-violation-review/SKILL.md)
+
+直播突然被掐或收到违规通知时，把通知截图和字幕、录屏或音频发给它，支持本地转写与画面核查，帮你查清踩了哪条红线、给出重点删改建议，再起草申诉稿，做直播时很实用。
+
+- **多模态取证与倒计时排查**：支持违规通知截图、字幕/逐字稿，也可直接对直播录屏或官方反馈视频进行本地离线语音转写（与 `hongshu-content-collect` 共享本地模型免重复下载）和关键画面抽帧核查，按时间窗精准定位风险点。
+- **先确认问题、再拟申诉稿**：输出标准化六部分复盘报告，先与你逐项确认风险原因与最小删改句，再按本案实际处罚与平台字数上限起草申诉草稿，不编造规则、不替你擅自提交。
+
+**直接对 AI 这样说：**
+
+> 请根据违规通知和直播录屏排查原因，先和我确认重点删改，再拟申诉。
+
+**使用前准备：** 准备违规通知与字幕、录屏或音频。需要读图、网页查询和 Python。音视频处理支持 Apple Silicon Mac 和 Windows x64，首次可确认配齐本地转写环境。申诉由你提交。
+
+---
+
+### 5. 洪树 · 一键图文（`hongshu-social-graphics`）
 
 📄 完整说明：[skills/hongshu-social-graphics/SKILL.md](skills/hongshu-social-graphics/SKILL.md)
 
@@ -159,7 +182,7 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 ---
 
-### 5. 洪树 · 一键分发（`hongshu-cross-post`）
+### 6. 洪树 · 一键分发（`hongshu-cross-post`）
 
 📄 完整说明：[skills/hongshu-cross-post/SKILL.md](skills/hongshu-cross-post/SKILL.md)
 
@@ -178,7 +201,7 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 ## 更多技能与关注洪树
 
-- **完整 29 项技能工具箱**：前往 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 下载完整技能包，除上述 5 项自研核心技能外，还收录了精选的飞书办公、Obsidian 知识库、PPT 生成、文案去 AI 味、网页正文提取与效率工具，以及对应第三方原始许可证。
+- **完整 29 项技能工具箱**：前往 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 下载完整技能包，除上述 6 项自研核心技能外，还收录了精选的飞书办公、Obsidian 知识库、PPT 生成、文案去 AI 味、网页正文提取与效率工具，以及对应第三方原始许可证。
 - **关注洪树获取教程与更新**：
   - 抖音：[洪树的抖音主页](https://www.douyin.com/user/MS4wLjABAAAAJkMFatR9HAnpypRQCs3P5xOeGZjfCGys5IvUeAzTpWbHND7EVPjtEcfMKWkj3fTs)
   - 小红书：[洪树的小红书主页](https://www.xiaohongshu.com/user/profile/62cadf51000000000303fe09)
