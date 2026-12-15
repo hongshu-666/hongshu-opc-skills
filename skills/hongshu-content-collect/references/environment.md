@@ -33,14 +33,14 @@
 
 - **官方 Google Chrome**：始终提供大陆免翻墙官方页 `https://www.google.cn/chrome/`；获准后可代装——macOS 已有 Homebrew 用 `brew install --cask google-chrome`（无 Homebrew 时可直接从官网下 `.dmg` 拖入“应用程序”，或提前说明装 Homebrew 需管理员密码），Windows 用 `winget install --id Google.Chrome -e`。
 - **Node.js 22+**：已有实测通过的 WorkBuddy 内置 Node 直接复用其绝对路径；否则 macOS 用 `brew install node`，Windows 用 `winget install --id OpenJS.NodeJS.LTS -e`（装完直接定位 `%ProgramFiles%\nodejs\node.exe`，不依赖未刷新 `PATH`）。
-- **转写环境**放在用户目录的 `.cache/reach-tools/<后端>`，模型放在 `.cache/reach-models/` 下。单独建虚拟环境，安装慢可用 `-i https://pypi.tuna.tsinghua.edu.cn/simple`。支持 `REACH_ASR_PYTHON`、`REACH_ASR_MODEL` 和本平台的 `REACH_ALIGNER_MODEL`（目录）或 `REACH_VAD_MODEL`（文件）指定已核实的本地路径。
+- **目录分层与环境变量**：全新安装或升级时，本地转写环境放 `~/.cache/hongshu-shared/runtimes/<后端>`，模型放 `~/.cache/hongshu-shared/models/`，共享转写凭证写 `~/.cache/hongshu-shared/state/asr-ready.json`，本技能私有浏览器与工具记录写 `~/.cache/hongshu-shared/state/hongshu-content-collect.json`（根目录写 `PROTECTED.txt` 保护，勿按普通缓存清理或移动虚拟环境）。老环境已有 `~/.cache/reach-tools/` 与 `~/.cache/reach-models/` 时自动原地复用、零重下。过程缓存统一放 `~/.cache/hongshu-work/hongshu-content-collect/`（空闲可整目录清理，禁放公共资产、凭证或交付成稿）。单独建虚拟环境，安装慢可用 `-i https://pypi.tuna.tsinghua.edu.cn/simple`。支持 `HONGSHU_ASR_PYTHON`、`HONGSHU_ASR_MODEL` 和本平台的 `HONGSHU_ALIGNER_MODEL`（目录）或 `HONGSHU_VAD_MODEL`（文件）指定已核实的本地路径（向后兼容旧 `REACH_*`）。
 - **Apple Silicon Mac** 用 Python 3.12+ 和 FFmpeg（如 `brew install python@3.12 ffmpeg`）。在 `mlx-audio` 环境装 `mlx-audio==0.6.10 yt-dlp`。用 huggingface_hub 按下列 revision 下载两套各 9 个文件（权重及索引、合词表、词表、配置、生成配置、预处理配置、分词配置、聊天模板），慢可设 `HF_ENDPOINT=https://hf-mirror.com`。完整检查核验权重大小和 SHA-256。
   - `mlx-community/Qwen3-ASR-1.7B-8bit` 固定 `a8379a2e2f9e313c9292cdf1af4055ab56d50d55`，落到 `qwen3-asr-1.7b-8bit`（权重 2463307541 字节）。
   - `mlx-community/Qwen3-ForcedAligner-0.6B-8bit` 固定 `0e1a68e91d815300c7c9754b2a7639378b23db15`，落到 `qwen3-forced-aligner-0.6b-8bit`（权重 1271924386 字节）。
 - **Windows x64** 用 Python 3.12 与 FFmpeg（`winget install --id Python.Python.3.12 -e` 和 `winget install --id Gyan.FFmpeg -e`）。在 `sherpa-onnx` 环境装 `sherpa-onnx==2.0.4 sherpa-onnx-core==2.0.4 numpy huggingface_hub yt-dlp tzdata`，主脚本也用该环境的 `Scripts\python.exe`。从 `https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/` 下载以下两个文件，国内可用可信同字节镜像，均先用 `Get-FileHash -Algorithm SHA256` 核验，不符即停止。
   - `sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2`，`393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96`，解压至 `qwen3-asr-0.6b-int8`，三份 ONNX 和 `tokenizer/` 直接在该目录下。
   - `silero_vad.onnx`，`9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6`，放入 `silero-vad/`。
-- **可选声纹（不纳入首次必装）**：`~/.cache/reach-tools/pyannote-community-1` 与 `~/.cache/reach-models/pyannote-community-1` 为多人声纹选配项；未配不影响单人转写或多人问答语义分段交付。
+- **可选声纹（不纳入首次必装）**：`~/.cache/hongshu-shared/runtimes/pyannote-community-1` 与 `~/.cache/hongshu-shared/models/pyannote-community-1`（原地兼容旧 `~/.cache/reach-tools/pyannote-community-1` 与 `~/.cache/reach-models/pyannote-community-1`，支持 `HONGSHU_DIARIZATION_PYTHON`/`HONGSHU_DIARIZATION_MODEL` 及旧 `REACH_*`）为多人声纹选配项；未配不影响单人转写或多人问答语义分段交付。
 
 ## 3. 桌面浏览器（统一入口、三态探测与独立持久配置）
 
@@ -50,7 +50,7 @@
 
 ## 4. 两项最小实跑验收与写入就绪记录（两项全过才标就绪）
 
-同一会话检验浏览器读写和中文短音频，两项通过才登记。凭证放系统临时目录。若使用宿主桌面浏览器，需要同等证明 `channel:"host-browser"`、`status:"verified"`、`browser_connected`、`page_read_ok`、`file_write_ok`、`url_checked`、`page_title`。
+同一会话检验浏览器读写和中文短音频，两项通过才登记。凭证放系统临时目录。若本机已由同系技能完成转写验收（存在有效 `~/.cache/hongshu-shared/state/asr-ready.json`），浏览器验收后可直接用 `--reuse-machine-asr` 复用，无需重下或重跑短音频。若使用宿主桌面浏览器，需要同等证明 `channel:"host-browser"`、`status:"verified"`、`browser_connected`、`page_read_ok`、`file_write_ok`、`url_checked`、`page_title`。
 
 ```sh
 "$NODE" "$SKILL_DIR/scripts/browser_collect.js" verify "<临时浏览器凭证.json>"

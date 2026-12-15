@@ -4,7 +4,7 @@
 按页义选`diagram.kind`，相邻页宜换型。必填字段如下，方括号内可选，`--check`核对数值与原文（“个”转具体计数词时核实指代）：
 - `columns`、`timeline` 用 `items[].title` [`sub/highlight`，分栏可加`caption`]。`branch` 用 `root` 和 `branches[].title` [`sub/highlight`]。
 - `versus` 用 `left.title` 和 `right.title` [各自`tag/sub`，居中`op`]。左✕右✓只用于误区与正解，纯故事反转或中性对照用`columns`或`branch`。
-- `funnel` 用≥2层 `layers[].title` [`note`]。`venn` 用 `center`（≤8字）和2–3项 `items`（字符串或含`title`对象）。`cycle` 用3–4项 `items[].title` [`highlight`，中心`center`]。
+- `funnel` 用≥2层 `layers[].title` [`note`]。`venn` 用 `center`（≤8字）和2–3项 `items`（字符串或含`title`对象）。`cycle` 用3–4项 `items[].title` [`highlight`，中心`center`建议≤8字]。
 - `bars` 用 `cols[].header/value` [`sub/highlight`]，限同单位真实可比数值，按值算柱高。`image` 用 `image` [`caption`]，另记提示词。
 全套内页正文统一70–84px；`--check`列字号和决定字号的成品页码。70px仍超高时按句拆续页、保原文顺序，并给续页补选原句高亮。
 

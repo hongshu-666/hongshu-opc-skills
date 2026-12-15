@@ -3,7 +3,7 @@ name: hongshu-content-collect
 description: 采集抖音、B站、小红书作品清单与视频图文，录入微信公众号文章，交付 Markdown。所有账号分析与拆解均交 hongshu-account-analysis。不遍历公众号账号，不采B站专栏动态。
 metadata:
   short-description: 把视频、图文和文章整理成文字资料，批量保存到你指定的位置。支持抖音、B站、小红书和微信公众号，方便后续阅读、学习和内容研究。
-  version: "0.12.4"
+  version: "0.13.0"
   origin: hongshu
 ---
 

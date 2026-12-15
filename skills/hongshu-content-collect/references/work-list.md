@@ -4,7 +4,7 @@
 
 ## 采集与输出
 
-PowerShell 用 `& $NODE` / `& $PYTHON`。抖音／小红书在专用 Chrome 活动页翻页，抖音分享短链交脚本解析，禁直接用浏览器打开。**交付目录只放最终 `.md`**。在 `~/.cache/reach-tools/work/lists/` 按账号和范围隔离 `run.json`、`batches/` 等过程文件。`init` 用本批核实后的 `source.url`。采全部不限量，仅「最近 N 条」在 `list` 末尾加 `N`。B 站从获授权的投稿批次走 `init / save / export`。保留链接访问参数。
+PowerShell 用 `& $NODE` / `& $PYTHON`。抖音／小红书在专用 Chrome 活动页翻页，抖音分享短链交脚本解析，禁直接用浏览器打开。**交付目录只放最终 `.md`**。在 `~/.cache/hongshu-work/hongshu-content-collect/lists/` 按账号和范围隔离 `run.json`、`batches/` 等过程文件。`init` 用本批核实后的 `source.url`。采全部不限量，仅「最近 N 条」在 `list` 末尾加 `N`。B 站从获授权的投稿批次走 `init / save / export`。保留链接访问参数。
 
 - `limit_reached / count_reached / explicit_end` 直接保存、按要求排序并导出。
 - `bottom_stable` 直接保存导出，禁重跑 `list`、提高上限或自写浏览器／CDP 脚本探查。报「实收 N 条，已到页面底部，平台未提供全量证明」，已知总数不足时报 N/M。

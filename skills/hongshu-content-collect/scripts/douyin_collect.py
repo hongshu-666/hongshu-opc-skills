@@ -270,8 +270,9 @@ def _resolve_work_dir(iid: str, target_out: Path, work_dir: Path | None, info: d
     legacy = target_out / ".douyin-reach" / iid
     if (legacy / "manifest.json").is_file():
         return legacy
-    cache = Path(os.environ.get("REACH_DOUYIN_CACHE", "~/.cache/reach-douyin")).expanduser() / iid
-    return work_dir_with_fallback(cache, Path("reach-douyin") / iid, resolve_first=True)
+    raw_cache = (os.environ.get("HONGSHU_DOUYIN_CACHE") or "").strip() or (os.environ.get("REACH_DOUYIN_CACHE") or "").strip()
+    cache = Path(raw_cache or "~/.cache/hongshu-work/hongshu-content-collect/douyin").expanduser() / iid
+    return work_dir_with_fallback(cache, Path("hongshu-work/hongshu-content-collect/douyin") / iid, resolve_first=True)
 
 
 

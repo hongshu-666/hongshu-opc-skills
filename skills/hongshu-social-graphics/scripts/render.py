@@ -2202,7 +2202,9 @@ def _norm_unit(prefix_sym, unit_str):
 
 
 def parse_bar_value(raw):
-    m = _BAR_VAL_RE.match(str(raw or ''))
+    if raw is None or isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
+        return None
+    m = _BAR_VAL_RE.match(str(raw))
     if not m:
         return None
     sym, num_s, scale, tail_digit, unit_s = m.groups()
@@ -2358,7 +2360,7 @@ def check_diagram_numbers(spec, warnings):
 
     for p_idx, page in enumerate(spec.get('pages', []), 2 if _has_diagram_cover(spec) else 1):
         diag = page.get('diagram') or {}
-        dkind = diag.get('kind')
+        dkind = InfographicLayout.canonical_diagram_kind(diag.get('kind')) if diag else None
         cols = diag.get('cols', []) if dkind == 'bars' else []
         fields = walk_fields(diag, 'diagram')
         for idx, para in enumerate(page.get('upper', [])):
@@ -2469,6 +2471,22 @@ def prepare_spec(spec_file):
             raise ValueError('图解使用reuse_body换封面时须提供封面照片。')
     config, personal = load_personal(spec, spec_file.parent)
     apply_personal(spec, mode, config, personal)
+    if mode == '图解':
+        for page in spec.get('pages', []) or []:
+            diag = page.get('diagram') or {}
+            if not isinstance(diag, dict) or not diag:
+                continue
+            if InfographicLayout.canonical_diagram_kind(diag.get('kind')) != 'bars':
+                continue
+            for col in diag.get('cols') or []:
+                if isinstance(col, dict) and 'value' in col:
+                    raw = col['value']
+                    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+                        if isinstance(raw, int):
+                            col['value'] = str(raw)
+                        else:
+                            text = format(raw, 'f').rstrip('0').rstrip('.') or '0'
+                            col['value'] = '0' if text == '-0' else text
     return spec_file, spec, mode, reuse, config, personal
 
 

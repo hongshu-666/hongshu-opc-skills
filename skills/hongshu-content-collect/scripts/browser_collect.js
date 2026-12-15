@@ -48,11 +48,17 @@ async function webPage(input, mode) {
     return {url, platform};
 }
 
-function readReadyStamp() {
+function readJsonFile(filePath) {
     try {
-        const data = JSON.parse(readFileSync(join(homedir(), '.cache', 'reach-tools', 'env-ready.json'), 'utf8'));
+        const data = JSON.parse(readFileSync(filePath, 'utf8'));
         return data && typeof data === 'object' ? data : null;
     } catch { return null; }
+}
+
+function readReadyStamp() {
+    const cache = join(homedir(), '.cache');
+    return readJsonFile(join(cache, 'hongshu-shared', 'state', 'hongshu-content-collect.json'))
+        || readJsonFile(join(cache, 'reach-tools', 'env-ready.json'));
 }
 
 function persistentAppDir() {
@@ -83,15 +89,21 @@ function requireMachineReady() {
         return {status: 'needs_env_ready', missing: ['browser_verify'],
             message: '首次使用须先完成浏览器读写与固定中文短音频转写验收'};
     }
+    const cache = join(homedir(), '.cache');
     const backend = process.platform === 'darwin' ? 'mlx-audio' : 'sherpa-onnx';
-    if (stamp.backend !== backend || !stamp.runtime_fingerprint || stamp.asr_smoke_verified !== true) {
+    const asr = readJsonFile(join(cache, 'hongshu-shared', 'state', 'asr-ready.json'))
+        || (stamp.asr_smoke_verified === true ? stamp : readJsonFile(join(cache, 'reach-tools', 'env-ready.json')));
+    const asrPy = asr?.asr_python || asr?.tools?.asr_runtime;
+    const smokeOk = asr?.asr_smoke && typeof asr.asr_smoke === 'object' && asr.asr_smoke.passed !== false;
+    if (asr?.backend !== backend || asr?.asr_smoke_verified !== true || !smokeOk
+        || !asrPy || !asr?.model_path || !asr?.aligner_or_vad_path) {
         return {status: 'asr_upgrade_required', message: '保留浏览器验收，仅升级转写组件并验证中文短音频'};
     }
     return null;
 }
 
 async function chromeEndpoint() {
-    const explicit = process.env.REACH_CHROME_URL;
+    const explicit = process.env.HONGSHU_CHROME_URL || process.env.REACH_CHROME_URL;
     const stamp = readReadyStamp();
     const profiles = dedicatedChromeProfiles(stamp);
     const activePorts = [];
@@ -1071,7 +1083,7 @@ function parseCli(argv) {
     let tabId = '', expectMin;
     let ids = [];
     let batchSize = 16;
-    let strictBackground = process.env.REACH_STRICT_BACKGROUND === '1';
+    let strictBackground = (process.env.HONGSHU_STRICT_BACKGROUND?.trim() || process.env.REACH_STRICT_BACKGROUND?.trim()) === '1';
     const positional = [];
     for (let i = 0; i < argv.length; i++) {
         if (argv[i] === '--tab') {
@@ -1101,10 +1113,11 @@ function parseCli(argv) {
 async function acquireActiveTabLock(mode) {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
     const lockName = `hongshu-reach-chrome-active-tab-${uid}.lock`;
+    const fallbackLockDir = join(homedir(), '.cache', 'hongshu-shared', 'state');
     const dirs = [...new Set(
         process.platform === 'win32'
-            ? [tmpdir(), join(homedir(), '.cache', 'reach-tools')]
-            : ['/tmp', tmpdir(), join(homedir(), '.cache', 'reach-tools')]
+            ? [tmpdir(), fallbackLockDir]
+            : ['/tmp', tmpdir(), fallbackLockDir]
     )];
     const deadline = Date.now() + 180000;
     const isAlive = pid => {

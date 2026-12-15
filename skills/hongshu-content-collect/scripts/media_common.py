@@ -86,10 +86,58 @@ def run(argv: list) -> subprocess.CompletedProcess[str]:
 
 SMOKE_KEYWORDS = ("环境", "测试", "通过")
 TOOL_PROBES = {"ffmpeg": ["-version"], "ffprobe": ["-version"], "curl": ["--fail-with-body", "--version"], "yt-dlp": ["--version"]}
+PROTECTED_TEXT = (
+    "PROTECTED: 洪树跨 Skill 受保护公共资产目录（models/、runtimes/、state/）。\n"
+    "请勿作为普通缓存清理或移动虚拟环境；如需释放过程缓存，请清理 ~/.cache/hongshu-work/。\n"
+)
+
+
+def shared_root() -> Path:
+    return Path.home() / ".cache/hongshu-shared"
+
+
+def shared_asr_path() -> Path:
+    return shared_root() / "state/asr-ready.json"
 
 
 def env_ready_path() -> Path:
+    return shared_root() / "state/hongshu-content-collect.json"
+
+
+def legacy_env_ready_path() -> Path:
     return Path.home() / ".cache/reach-tools/env-ready.json"
+
+
+def _inside(path: Path, root: Path) -> bool:
+    p, r = path.resolve(), root.resolve()
+    return p == r or r in p.parents
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as handle:
+            tmp = Path(handle.name)
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(path)
+    except BaseException:
+        if tmp and tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _save_state(path: Path, data: dict) -> None:
+    cache = Path.home() / ".cache"
+    for forbidden in (cache / "reach-tools", cache / "reach-models", cache / "hongshu-work"):
+        if _inside(path, forbidden):
+            raise ValueError("旧共享或过程缓存目录禁止写入凭证")
+    sroot = shared_root()
+    if _inside(path, sroot) and not (sroot / "PROTECTED.txt").is_file():
+        _write_atomic(sroot / "PROTECTED.txt", PROTECTED_TEXT)
+    _write_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
 def persistent_app_dir() -> Path:
@@ -148,6 +196,8 @@ def work_dir_with_fallback(target: Path, fallback_dir: Path, *, resolve_first: b
         if resolve_first:
             target = target.resolve()
         target.mkdir(parents=True, exist_ok=True)
+        if not os.access(target, os.W_OK):
+            raise PermissionError(f"目录不可写：{target}")
         return target if resolve_first else target.resolve()
     except OSError:
         fallback = Path(tempfile.gettempdir()).resolve() / fallback_dir
@@ -157,14 +207,17 @@ def work_dir_with_fallback(target: Path, fallback_dir: Path, *, resolve_first: b
 
 def default_work_root(platform_key: str, item_key: str = "") -> Path:
     suffix = Path(platform_key) / item_key
-    return work_dir_with_fallback(Path.home() / ".cache/reach-tools/work" / suffix, Path("reach-tools-work") / suffix)
+    return work_dir_with_fallback(
+        Path.home() / ".cache/hongshu-work/hongshu-content-collect" / suffix,
+        Path("hongshu-work/hongshu-content-collect") / suffix,
+    )
 
 
 def _probe_local_chrome(node: str, *, wait_for_launch: bool = False) -> dict:
     cmd = [node, str(Path(__file__).with_name("browser_collect.js")), "probe"]
     if wait_for_launch:
         cmd.append("wait")
-    env = {k: v for k, v in os.environ.items() if k != "REACH_CHROME_URL"}
+    env = {k: v for k, v in os.environ.items() if k not in ("HONGSHU_CHROME_URL", "REACH_CHROME_URL")}
     result = subprocess.run(cmd, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=40)
     if not result.stdout.strip():
         raise EnvironmentBlocked(safe_error(RuntimeError(result.stderr or "无法核验专用浏览器")))
@@ -311,8 +364,7 @@ def smoke_audio_path() -> Path:
     return Path(__file__).resolve().parents[1] / "assets/asr-smoke.wav"
 
 
-def _recorded_env() -> dict:
-    path = env_ready_path()
+def _read_state(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
@@ -322,9 +374,27 @@ def _recorded_env() -> dict:
         return {}
 
 
+def _rec_path(rec: dict, key: str) -> str:
+    if not isinstance(rec, dict):
+        return ""
+    tools = rec.get("tools") if isinstance(rec.get("tools"), dict) else {}
+    resolved = rec.get("resolved_tools") if isinstance(rec.get("resolved_tools"), dict) else {}
+    tool_key = "asr_runtime" if key == "asr_python" else key
+    val = rec.get(key) or tools.get(tool_key) or resolved.get(tool_key)
+    return str(Path(val).expanduser()) if isinstance(val, str) and val.strip() else ""
+
+
+def _recorded_env() -> dict:
+    return _read_state(env_ready_path()) or _read_state(legacy_env_ready_path())
+
+
 def _recorded_tool(name: str) -> str | None:
-    recorded = (_recorded_env().get("tools") or {}).get(name)
-    return str(recorded) if recorded and Path(recorded).is_file() else None
+    key = "asr_python" if name == "asr_runtime" else name
+    sources = (shared_asr_path(), env_ready_path(), legacy_env_ready_path()) if key in ("ffmpeg", "ffprobe", "asr_python") else (env_ready_path(), legacy_env_ready_path())
+    for path in sources:
+        if (recorded := _rec_path(_read_state(path), key)) and Path(recorded).is_file():
+            return recorded
+    return None
 
 
 MLX_FILES = ("config.json", "generation_config.json", "chat_template.json", "merges.txt", "vocab.json",
@@ -340,41 +410,66 @@ def _sha256(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def _asr_required_files(runtime: dict) -> list[Path]:
+    model, aux = runtime["model"], runtime["aux"]
+    if runtime["backend"] == "mlx-audio":
+        return [root / name for root in (model, aux) for name in MLX_FILES]
+    return [model / name for name in ONNX_FILES] + [aux]
+
+
+def _asr_paths_ready(runtime: dict) -> bool:
+    try:
+        return all(f.is_file() and f.stat().st_size > 0 for f in [Path(runtime["asr_python"]), *_asr_required_files(runtime)])
+    except OSError:
+        return False
+
+
 def asr_identity(runtime, *, full=False):
     model, aux, backend = runtime["model"], runtime["aux"], runtime["backend"]
-    if backend == "mlx-audio":
-        files = [root / name for root in (model, aux) for name in MLX_FILES]
-        for root, size, digest in (
-            (model, 2463307541, "bf304b009cc7eca79283056f787b44c952d24ac22cec787b39732bba3c23c13c"),
-            (aux, 1271924386, "be19ef8ac4326d032e7673342930b14c2df30bd68c1632493b0f563e30829f91"),
-        ):
-            weight = root / "model.safetensors"
-            if weight.stat().st_size != size or (full and _sha256(weight) != digest):
-                raise EnvironmentBlocked(f"权重大小或散列不符：{root.name}")
-    else:
-        files = [model / name for name in ONNX_FILES] + [aux]
-        if full and _sha256(aux) != VAD_SHA256:
+    if full:
+        if backend == "mlx-audio":
+            for root, size, digest in (
+                (model, 2463307541, "bf304b009cc7eca79283056f787b44c952d24ac22cec787b39732bba3c23c13c"),
+                (aux, 1271924386, "be19ef8ac4326d032e7673342930b14c2df30bd68c1632493b0f563e30829f91"),
+            ):
+                weight = root / "model.safetensors"
+                if not weight.is_file() or weight.stat().st_size != size or _sha256(weight) != digest:
+                    raise EnvironmentBlocked(f"权重大小或散列不符：{root.name}")
+        elif not aux.is_file() or _sha256(aux) != VAD_SHA256:
             raise EnvironmentBlocked("Silero VAD 模型 SHA-256 不符")
-    python = Path(runtime["asr_python"])
-    signature = [ASR_VERSIONS[backend]]
-    lib = "lib/python*/site-packages" if backend == "mlx-audio" else "Lib/site-packages"
-    for pkg in (("mlx_audio", "mlx") if backend == "mlx-audio" else ("sherpa_onnx", "sherpa_onnx_core")):
-        files.extend(sorted(python.parent.parent.glob(f"{lib}/{pkg}-*.dist-info/METADATA")))
-    for file in [python, *files]:
-        stat = file.stat()
-        if not file.is_file() or not stat.st_size:
+    for file in [Path(runtime["asr_python"]), *_asr_required_files(runtime)]:
+        if not file.is_file() or not file.stat().st_size:
             raise EnvironmentBlocked(f"缺少完整运行文件：{file.name}")
         if full:
             readable_model_file(file)
-        signature.append((str(file), stat.st_size, stat.st_mtime_ns))
-    return {**{k: runtime[k] for k in ("os", "arch", "backend")}, "model_path": str(model),
-            "aligner_or_vad_path": str(aux), "runtime_fingerprint": hashlib.sha256(json.dumps(signature).encode()).hexdigest()}
+    return {
+        **{k: runtime[k] for k in ("os", "arch", "backend", "asr_python")},
+        "model_path": str(model),
+        "aligner_or_vad_path": str(aux),
+    }
 
 
-def same_asr(proof, runtime):
+def same_asr(proof, runtime, *, require_smoke_passed: bool = False) -> bool:
+    if not isinstance(proof, dict) or proof.get("asr_smoke_verified") is not True:
+        return False
+    smoke = proof.get("asr_smoke")
+    if not isinstance(smoke, dict) or (smoke.get("passed") is not True if require_smoke_passed else smoke.get("passed") is False):
+        return False
+    if any(proof.get(k) != runtime[k] for k in ("os", "arch", "backend")):
+        return False
+    py, model, aux, ff, fp = (_rec_path(proof, k) for k in ("asr_python", "model_path", "aligner_or_vad_path", "ffmpeg", "ffprobe"))
+    if not all((py, model, aux, ff, fp)):
+        return False
     try:
-        return all(proof.get(k) == v for k, v in asr_identity(runtime).items())
-    except (OSError, EnvironmentBlocked):
+        return (
+            os.path.abspath(py) == os.path.abspath(runtime["asr_python"])
+            and Path(model).resolve() == runtime["model"]
+            and Path(aux).resolve() == runtime["aux"]
+            and Path(ff).is_file()
+            and Path(fp).is_file()
+            and _asr_paths_ready(runtime)
+        )
+    except OSError:
         return False
 
 
@@ -384,10 +479,21 @@ def executable(name: str) -> str:
     home = Path.home()
     is_win = platform.system() == "Windows"
     suffixes = (".exe", ".cmd", "") if is_win else ("",)
-    search_dirs = (
-        [home / ".cache/reach-tools/sherpa-onnx/Scripts", home / ".local/bin", *([Path(local_app) / "Microsoft/WinGet/Links"] if (local_app := os.environ.get("LOCALAPPDATA")) else [])]
+    asr_dir = [Path(p).parent] if (p := _recorded_tool("asr_python")) else []
+    search_dirs = asr_dir + (
+        [
+            shared_root() / "runtimes/sherpa-onnx/Scripts",
+            home / ".cache/reach-tools/sherpa-onnx/Scripts",
+            home / ".local/bin",
+            *([Path(local_app) / "Microsoft/WinGet/Links"] if (local_app := os.environ.get("LOCALAPPDATA")) else []),
+        ]
         if is_win
-        else [home / ".cache/reach-tools/mlx-audio/bin", home / ".local/bin", Path("/opt/homebrew/bin")]
+        else [
+            shared_root() / "runtimes/mlx-audio/bin",
+            home / ".cache/reach-tools/mlx-audio/bin",
+            home / ".local/bin",
+            Path("/opt/homebrew/bin"),
+        ]
     )
     for directory in search_dirs:
         for suffix in suffixes:
@@ -448,6 +554,10 @@ def same_work(left: str, right: str) -> bool:
         return False
 
 
+def _env_first(*names: str) -> str:
+    return next((v.strip() for n in names if (v := os.getenv(n)) and v.strip()), "")
+
+
 def reach_runtime() -> dict:
     system, arch = platform.system(), platform.machine().lower()
     processor = platform.processor().strip() or "未知"
@@ -457,28 +567,60 @@ def reach_runtime() -> dict:
     )
     if not (apple or portable):
         raise EnvironmentBlocked(f"未配置支持的系统/运行架构：{system}/{arch}；不自动换后端或启用模拟层")
-    home = Path.home() / ".cache"
+    cache = Path.home() / ".cache"
+    sroot, ltools, lmodels = shared_root(), cache / "reach-tools", cache / "reach-models"
     python_tail = Path("Scripts/python.exe" if system == "Windows" else "bin/python")
     backend = "mlx-audio" if apple else "sherpa-onnx"
-    recorded = _recorded_env()
-    if (recorded.get("os"), recorded.get("arch"), recorded.get("backend")) != (system, arch, backend):
-        recorded = {}
-    models = home / "reach-models"
     main = "qwen3-asr-1.7b-8bit" if apple else "qwen3-asr-0.6b-int8"
     aux = "qwen3-forced-aligner-0.6b-8bit" if apple else "silero-vad/silero_vad.onnx"
-    chosen_asr_py = (os.getenv("REACH_ASR_PYTHON") or (recorded.get("tools") or {}).get("asr_runtime")
-                     or home / "reach-tools" / backend / python_tail)
-    chosen_model = os.getenv("REACH_ASR_MODEL") or recorded.get("model_path") or models / main
-    chosen_aux = os.getenv("REACH_ALIGNER_MODEL" if apple else "REACH_VAD_MODEL") or recorded.get("aligner_or_vad_path") or models / aux
+
+    proof = {}
+    shared_rec = _read_state(shared_asr_path())
+    for rec in (shared_rec, _read_state(legacy_env_ready_path())):
+        if not (rec and rec.get("asr_smoke_verified") is True
+                and (rec.get("os"), rec.get("arch"), rec.get("backend")) == (system, arch, backend)):
+            continue
+        py_c, m_c, a_c = _rec_path(rec, "asr_python"), _rec_path(rec, "model_path"), _rec_path(rec, "aligner_or_vad_path")
+        if py_c and m_c and a_c and _asr_paths_ready({"backend": backend, "asr_python": py_c, "model": Path(m_c).resolve(), "aux": Path(a_c).resolve()}):
+            proof = rec
+            break
+
+    diar = proof.get("diarization") if isinstance(proof.get("diarization"), dict) else (
+        shared_rec.get("diarization")
+        if isinstance(shared_rec.get("diarization"), dict) and (shared_rec.get("os"), shared_rec.get("arch")) == (system, arch)
+        else {}
+    )
+    diar_py = next((str(Path(v).expanduser()) for k in ("python", "speaker_python", "diarization_python") if isinstance(v := diar.get(k), str) and v.strip()), "")
+    diar_model = next((str(Path(v).expanduser()) for k in ("model_path", "model", "speaker_model", "diarization_model") if isinstance(v := diar.get(k), str) and v.strip()), "")
+
+    def pick(env_p: str, proof_p: str, shared_p: Path, legacy_p: Path, is_file: bool = False) -> Path:
+        exists = (lambda p: p.is_file()) if is_file else (lambda p: p.exists())
+        if env_p:
+            return Path(env_p).expanduser()
+        for cand in ([Path(proof_p)] if proof_p else []) + [shared_p, legacy_p]:
+            if exists(cand):
+                return cand
+        return shared_p
+
+    chosen_asr_py = pick(_env_first("HONGSHU_ASR_PYTHON", "REACH_ASR_PYTHON"), _rec_path(proof, "asr_python"),
+                         sroot / "runtimes" / backend / python_tail, ltools / backend / python_tail, True)
+    chosen_model = pick(_env_first("HONGSHU_ASR_MODEL", "REACH_ASR_MODEL"), _rec_path(proof, "model_path"),
+                        sroot / "models" / main, lmodels / main)
+    chosen_aux = pick(_env_first("HONGSHU_ALIGNER_MODEL", "REACH_ALIGNER_MODEL") if apple else _env_first("HONGSHU_VAD_MODEL", "REACH_VAD_MODEL"),
+                      _rec_path(proof, "aligner_or_vad_path"), sroot / "models" / aux, lmodels / aux, not apple)
+    chosen_spk_py = pick(_env_first("HONGSHU_DIARIZATION_PYTHON", "REACH_DIARIZATION_PYTHON"), diar_py,
+                         sroot / "runtimes/pyannote-community-1" / python_tail, ltools / "pyannote-community-1" / python_tail, True)
+    chosen_spk_model = pick(_env_first("HONGSHU_DIARIZATION_MODEL", "REACH_DIARIZATION_MODEL"), diar_model,
+                            sroot / "models/pyannote-community-1", lmodels / "pyannote-community-1")
     return {
         "os": system, "arch": arch, "processor": processor,
         "cpu_class": "Apple Silicon" if apple else "x86-64（按运行架构）" if arch in ("x86_64", "amd64") else "ARM64（按运行架构）",
         "backend": backend,
-        "asr_python": str(Path(chosen_asr_py).expanduser()),
-        "aux": Path(chosen_aux).expanduser().resolve(),
-        "model": Path(chosen_model).expanduser().resolve(),
-        "speaker_python": str(Path(os.environ.get("REACH_DIARIZATION_PYTHON") or home / "reach-tools/pyannote-community-1" / python_tail).expanduser()),
-        "speaker_model": Path(os.environ.get("REACH_DIARIZATION_MODEL") or home / "reach-models/pyannote-community-1").expanduser().resolve(),
+        "asr_python": str(chosen_asr_py),
+        "aux": chosen_aux.resolve(),
+        "model": chosen_model.resolve(),
+        "speaker_python": str(chosen_spk_py),
+        "speaker_model": chosen_spk_model.resolve(),
         "speaker_device": "mps" if apple else "cpu",
     }
 
@@ -638,6 +780,8 @@ def check_runtime(directories: list, lookup=executable, speakers: bool = False, 
         raise EnvironmentBlocked("完整后端检查未通过；先说明用途和拟配置并取得授权，不自动安装或下载：\n" + "\n".join(errors))
     return {
         "status": "ready", **asr_identity(runtime),
+        "ffmpeg": resolved_tools.get("ffmpeg"), "ffprobe": resolved_tools.get("ffprobe"),
+        **({"asr_smoke_verified": True, "asr_smoke": details["asr_smoke"]} if smoke else {}),
         "processor": runtime["processor"], "cpu_class": runtime["cpu_class"], "speakers_checked": speakers,
         "resolved_tools": resolved_tools, "checks": details,
         "desktop_browser_note": "抖音／小红书批量清单与媒体取源通过 browser_collect.js 连接本机已运行的专用桌面 Chrome；浏览器连接与读写需另由 browser_collect.js verify 独立验证",
@@ -648,31 +792,86 @@ def check_runtime(directories: list, lookup=executable, speakers: bool = False, 
 SHARED_TOOL_KEYS = ("chrome", *TOOL_PROBES, "asr_runtime")
 
 
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _asr_payload(runtime: dict, tools: dict, smoke: dict, *, diarization: dict | None = None, updated_at: str | None = None) -> dict:
+    data = {
+        "schema_version": 1, "os": runtime["os"], "arch": runtime["arch"], "backend": runtime["backend"],
+        "asr_python": runtime["asr_python"], "model_path": str(runtime["model"]), "aligner_or_vad_path": str(runtime["aux"]),
+        "ffmpeg": tools["ffmpeg"], "ffprobe": tools["ffprobe"], "asr_smoke_verified": True,
+        "asr_smoke": smoke, "updated_at": updated_at or _utc_now(),
+    }
+    if isinstance(diarization, dict):
+        data["diarization"] = diarization
+    return data
+
+
+def _local_payload(runtime: dict, tools: dict, *, agents: dict, chrome_profile: str, chrome_launcher: str, updated_at: str | None = None) -> dict:
+    return {
+        "schema_version": 1, "skill": "hongshu-content-collect", "os": runtime["os"], "arch": runtime["arch"],
+        "browser_verified": True, "chrome": tools["chrome"], "chrome_profile": chrome_profile,
+        "chrome_launcher": chrome_launcher, "node": tools.get("node", ""), "python": tools.get("python", ""),
+        "curl": tools["curl"], "yt-dlp": tools["yt-dlp"], "agents": agents,
+        "shared_asr_state": str(shared_asr_path()), "updated_at": updated_at or _utc_now(),
+    }
+
+
+def _merge_tools(browser_rec: dict, asr_rec: dict) -> dict:
+    tools = {}
+    for key in ("chrome", "node", "python", "curl", "yt-dlp"):
+        if val := _rec_path(browser_rec, key):
+            tools[key] = val
+    for key, src_key in (("ffmpeg", "ffmpeg"), ("ffprobe", "ffprobe"), ("asr_runtime", "asr_python")):
+        if val := (_rec_path(asr_rec, src_key) or _rec_path(browser_rec, src_key)):
+            tools[key] = val
+    return tools
+
+
 def same_browser(data, runtime):
-    return (data.get("browser_verified") is True and all(data.get(k) == runtime[k] for k in ("os", "arch"))
-            and Path((data.get("tools") or {}).get("chrome") or "").is_file())
+    chrome = _rec_path(data, "chrome")
+    return (isinstance(data, dict) and data.get("browser_verified") is True
+            and all(data.get(k) == runtime[k] for k in ("os", "arch"))
+            and bool(chrome) and Path(chrome).is_file())
 
 
 def env_status(agent: str | None = None) -> dict:
     path = env_ready_path()
     try:
-        data = _recorded_env()
         runtime = reach_runtime()
+        local_rec = _read_state(path)
+        shared_asr_rec = _read_state(shared_asr_path())
+        legacy_rec = _read_state(legacy_env_ready_path())
     except Exception as exc:
         return {"status": "not_ready", "reason": safe_error(exc), "path": str(path)}
-    if not same_browser(data, runtime):
+    browser_rec = local_rec if same_browser(local_rec, runtime) else (legacy_rec if same_browser(legacy_rec, runtime) else {})
+    if not browser_rec:
         return {"status": "not_ready", "reason": "未找到本机有效浏览器验收记录", "path": str(path)}
-    tools = data["tools"]
-    if data.get("asr_smoke_verified") is not True or not same_asr(data, runtime):
+    asr_rec = shared_asr_rec if same_asr(shared_asr_rec, runtime) else (legacy_rec if same_asr(legacy_rec, runtime) else {})
+    tools = _merge_tools(browser_rec, asr_rec)
+    if not asr_rec:
         return {"status": "asr_upgrade_required", "reason": "保留浏览器验收，仅升级转写组件并验证中文短音频",
-                "tools": {k: tools.get(k) for k in ("chrome", "node", "python")}, "agents": list(data.get("agents") or {})}
+                "tools": {k: tools.get(k) for k in ("chrome", "node", "python")}, "agents": list(browser_rec.get("agents") or {})}
     check_keys = SHARED_TOOL_KEYS if agent else (*SHARED_TOOL_KEYS, "node", "python")
     missing = [key for key in check_keys if not tools.get(key) or not Path(tools[key]).is_file()]
     if missing:
         return {"status": "not_ready", "reason": f"登记路径无效：{', '.join(missing)}", "missing": missing}
+    chrome_profile = browser_rec.get("chrome_profile") or str(dedicated_chrome_profile())
+    chrome_launcher = browser_rec.get("chrome_launcher") or str(dedicated_chrome_launcher())
+    try:
+        if not same_asr(shared_asr_rec, runtime):
+            _save_state(shared_asr_path(), _asr_payload(runtime, tools, asr_rec["asr_smoke"], diarization=asr_rec.get("diarization")))
+        if not same_browser(local_rec, runtime):
+            _save_state(path, _local_payload(runtime, tools, agents=dict(browser_rec.get("agents") or {}),
+                                             chrome_profile=chrome_profile, chrome_launcher=chrome_launcher))
+        elif not (shared_root() / "PROTECTED.txt").is_file():
+            _write_atomic(shared_root() / "PROTECTED.txt", PROTECTED_TEXT)
+    except OSError:
+        pass
     status, effective_tools = "ready", dict(tools)
     if agent:
-        entry = (data.get("agents") or {}).get(agent) or {}
+        entry = (browser_rec.get("agents") or {}).get(agent) or {}
         agent_tools = {key: entry.get(key) or tools.get(key) for key in ("node", "python")}
         if entry.get("browser_verified") and entry.get("tools_verified") and all(p and Path(p).is_file() for p in agent_tools.values()):
             effective_tools.update(agent_tools)
@@ -680,20 +879,23 @@ def env_status(agent: str | None = None) -> dict:
             status = "needs_agent_verify"
             effective_tools = {key: tools[key] for key in SHARED_TOOL_KEYS}
     return {
-        "status": status, "machine_ready": True, "agent": agent, "tools": effective_tools, "model_path": data["model_path"],
-        "chrome_profile": data.get("chrome_profile") or str(dedicated_chrome_profile()),
-        "chrome_launcher": data.get("chrome_launcher") or str(dedicated_chrome_launcher()), "path": str(path),
+        "status": status, "machine_ready": True, "agent": agent, "tools": effective_tools, "model_path": str(runtime["model"]),
+        "chrome_profile": chrome_profile, "chrome_launcher": chrome_launcher,
+        "path": str(path if path.is_file() else legacy_env_ready_path()),
     }
 
 
 def env_mark_ready(browser_proof_path, asr_proof_path, reuse_machine_asr, agent, chrome_path, node_path, reuse_machine_browser=False):
-    runtime, stamp_path, existing = reach_runtime(), env_ready_path(), _recorded_env()
-    known = same_browser(existing, runtime)
+    runtime, stamp_path = reach_runtime(), env_ready_path()
+    local_existing, legacy_existing = _read_state(stamp_path), _read_state(legacy_env_ready_path())
+    shared_asr = _read_state(shared_asr_path())
+    existing = local_existing if same_browser(local_existing, runtime) else (legacy_existing if same_browser(legacy_existing, runtime) else {})
+    known = bool(existing)
     agents = dict(existing.get("agents") or {}) if known else {}
     if reuse_machine_browser:
         if not known or browser_proof_path or not asr_proof_path:
             raise EnvironmentBlocked("轻升级须有本机浏览器验收记录和新转写凭证")
-        chrome_path, node_path = (existing["tools"].get(key) or "" for key in ("chrome", "node"))
+        chrome_path, node_path = (_rec_path(existing, key) for key in ("chrome", "node"))
     else:
         browser = read_json(browser_proof_path)
         channel = str(browser.get("channel") or "cdp-script")
@@ -701,38 +903,42 @@ def env_mark_ready(browser_proof_path, asr_proof_path, reuse_machine_asr, agent,
                 and all(browser.get(k) is True for k in ("browser_connected", "page_read_ok", "file_write_ok"))
                 and all(str(browser.get(k) or "").strip() for k in ("page_title", "url_checked"))):
             raise EnvironmentBlocked("浏览器读写验收凭证未通过，拒绝写入就绪记录")
-        if known and Path(chrome_path).resolve() != Path(existing["tools"]["chrome"]).resolve():
+        if known and Path(chrome_path).resolve() != Path(_rec_path(existing, "chrome")).resolve():
             agents = {}
     if bool(asr_proof_path) == bool(reuse_machine_asr):
         raise ValueError("请提供 --asr-proof 或 --reuse-machine-asr，二选一")
+    existing_diar = shared_asr.get("diarization") if isinstance(shared_asr.get("diarization"), dict) else None
     if reuse_machine_asr:
-        if existing.get("asr_smoke_verified") is not True or not same_asr(existing, runtime):
+        asr_source = shared_asr if same_asr(shared_asr, runtime) else (legacy_existing if same_asr(legacy_existing, runtime) else {})
+        if not asr_source:
             raise EnvironmentBlocked("缺少本机新引擎的有效验收记录，无法跳过转写验收")
         ZoneInfo("Asia/Shanghai")
         resolved = {"python": sys.executable}
         for name in TOOL_PROBES:
             probe_tool(name, resolved, executable, check_version=False)
         probe_asr_runtime(runtime, resolved)
-        smoke_info = existing["asr_smoke"]
+        smoke_info = asr_source["asr_smoke"]
+        diar = existing_diar or (asr_source.get("diarization") if isinstance(asr_source.get("diarization"), dict) else None)
     else:
         asr = read_json(asr_proof_path)
-        smoke_info = (asr.get("checks") or {}).get("asr_smoke") or {}
-        resolved = asr.get("resolved_tools") or {}
-        if not (asr.get("status") == "ready" and smoke_info.get("passed") is True and same_asr(asr, runtime)
-                and resolved.get("asr_runtime") == runtime["asr_python"]):
+        smoke_info = asr.get("asr_smoke") or (asr.get("checks") or {}).get("asr_smoke") or {}
+        resolved = dict(asr.get("resolved_tools") or {})
+        if not (asr.get("status") == "ready" and smoke_info.get("passed") is True
+                and same_asr(asr, runtime, require_smoke_passed=True)):
             raise EnvironmentBlocked("中文短音频验收未通过或引擎、模型、运行环境与凭证不符")
+        diar = (asr.get("diarization") if isinstance(asr.get("diarization"), dict) else None) or existing_diar
     tools = {**resolved, "chrome": chrome_path if reuse_machine_browser else str(Path(chrome_path).resolve()),
              "node": node_path if reuse_machine_browser else str(Path(node_path).resolve())}
     missing = [k for k in (*SHARED_TOOL_KEYS, "node", "python") if not tools.get(k) or not Path(tools[k]).is_file()]
     if missing:
         raise EnvironmentBlocked(f"就绪登记缺少有效可执行路径：{', '.join(missing)}")
-    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    now = _utc_now()
     if reuse_machine_browser:
-        old_tools = existing["tools"]
+        old_py, old_asr_py = _rec_path(existing, "python"), _rec_path(existing, "asr_python")
         for entry in agents.values():
             old = entry.get("python")
-            if old and (runtime["os"] == "Windows" or old == old_tools.get("python") or not Path(old).is_file()
-                        or Path(old).parent == Path(old_tools.get("asr_runtime") or "").parent):
+            if old and (runtime["os"] == "Windows" or old == old_py or not Path(old).is_file()
+                        or Path(old).parent == Path(old_asr_py or "").parent):
                 entry["python"] = tools["python"]
     else:
         agents[agent] = {
@@ -740,19 +946,13 @@ def env_mark_ready(browser_proof_path, asr_proof_path, reuse_machine_asr, agent,
             "node": tools["node"], "python": tools["python"],
             "verified_at": now, "endpoint": browser.get("endpoint"), "browser": browser.get("browser"),
         }
-    record = {
-        "schema_version": 2, **asr_identity(runtime),
-        "browser_verified": True, "asr_smoke_verified": True, "asr_smoke": smoke_info,
-        "chrome_profile": existing.get("chrome_profile") if reuse_machine_browser else str(dedicated_chrome_profile()),
-        "chrome_launcher": existing.get("chrome_launcher") if reuse_machine_browser else str(dedicated_chrome_launcher()),
-        "tools": tools, "agents": agents, "updated_at": now,
-    }
-    stamp_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=stamp_path.parent) as td:
-        staged = Path(td) / stamp_path.name
-        write_json(staged, record)
-        staged.replace(stamp_path)
-    return {"status": "ready", "path": str(stamp_path), "agent": agent, "tools": tools}
+    if not reuse_machine_asr or not same_asr(shared_asr, runtime):
+        _save_state(shared_asr_path(), _asr_payload(runtime, tools, smoke_info, diarization=diar, updated_at=now))
+    chrome_profile = existing.get("chrome_profile") if reuse_machine_browser else str(dedicated_chrome_profile())
+    chrome_launcher = existing.get("chrome_launcher") if reuse_machine_browser else str(dedicated_chrome_launcher())
+    _save_state(stamp_path, _local_payload(runtime, tools, agents=agents, chrome_profile=chrome_profile,
+                                           chrome_launcher=chrome_launcher, updated_at=now))
+    return {"status": "ready", "path": str(stamp_path), "shared_asr_state": str(shared_asr_path()), "agent": agent, "tools": tools}
 
 
 def is_environment_error(exc: Exception) -> bool:
