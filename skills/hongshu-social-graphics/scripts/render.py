@@ -93,6 +93,7 @@ def discover_fonts(win_fonts=WIN_FONTS, linux_dirs=LINUX_FONT_DIRS, mac_root=Pat
 SYS_FONTS = discover_fonts()
 
 VALID_MODES = ('朋友圈', '字幕', '图解', '备忘录', '长文', '刊物')
+FOLIO_COVER_STYLES = ('folio',)
 
 MEMO_CHROME = dict(
     bar_h=320, bar_cy=164, cap_r=96, bar_margin=104, right_pill_w=456,
@@ -473,6 +474,137 @@ def journal_paper(size=(W, H), base_hex=None, seed=202605):
     im = Image.merge('RGB', (combined.point(lut(r0, 0.96)), combined.point(lut(g0, 1.00)), combined.point(lut(b0, 1.08))))
     _JOURNAL_PAPER_CACHE[key] = im
     return im.copy()
+
+
+def draw_journal_folio(im, top=None):
+    """Draw the warm-paper lifted-corner folio bottom half on `im`.
+
+    Reuses the journal_paper base already on `im`; only a local peel bounding
+    box (~1050x870) is drawn at 2x, keeping memory low and never offsetting
+    across image borders.
+    """
+    top = JOURNAL_STYLE['illo_top'] if top is None else top
+    bh_ = H - top
+    paper, ink, terra = (246, 239, 231), (42, 17, 13), (140, 59, 43)
+    warm_red, copper = (168, 74, 50), (184, 115, 51)
+    mix = lambda a, b, t: tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+    x0, y0, S = 1110, 410, 2
+    bw, bh = W - x0, bh_ - y0
+    bw2, bh2 = bw * S, bh * S
+
+    def loc(p):
+        return ((p[0] - x0) * S, (p[1] - y0) * S)
+
+    def grad(stops, pa, pb):
+        lw, lh = 48, 40
+        g = Image.new('RGB', (lw, lh))
+        px = g.load()
+        dx, dy = pb[0] - pa[0], pb[1] - pa[1]
+        inv = 1.0 / max(1e-6, dx * dx + dy * dy)
+        for yy in range(lh):
+            gy = (yy + 0.5) / lh * bh2
+            for xx in range(lw):
+                gx = (xx + 0.5) / lw * bw2
+                t = min(1.0, max(0.0, ((gx - pa[0]) * dx + (gy - pa[1]) * dy) * inv))
+                for (t0, c0), (t1, c1) in zip(stops[:-1], stops[1:]):
+                    if t <= t1:
+                        px[xx, yy] = mix(c0, c1, (t - t0) / max(1e-6, t1 - t0))
+                        break
+                else:
+                    px[xx, yy] = stops[-1][1]
+        return g.resize((bw2, bh2), Image.Resampling.BICUBIC)
+
+    # RGB filled with local paper tone (alpha 0) avoids dark fringes on resize.
+    layer = im.crop((x0, top + y0, x0 + bw, top + y0 + bh)).resize(
+        (bw2, bh2), Image.Resampling.BICUBIC).convert('RGBA')
+    layer.putalpha(0)
+
+    def mask(fn):
+        m = Image.new('L', (bw2, bh2), 0)
+        fn(ImageDraw.Draw(m))
+        return m
+
+    def comp(m, color=None, grad_img=None, alpha=255):
+        if alpha < 255:
+            m = m.point(lambda v: int(v * alpha / 255))
+        if grad_img is not None:
+            lay = grad_img.convert('RGBA')
+            lay.putalpha(m)
+        else:
+            lay = Image.new('RGBA', layer.size, tuple(color) + (0,))
+            lay.putalpha(m)
+        layer.alpha_composite(lay)
+
+    def bez(p0, p1, p2, n=32):
+        out = []
+        for i in range(n + 1):
+            t, u = i / n, 1 - i / n
+            out.append((u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+                        u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]))
+        return out
+
+    P1, P2, corner = (W * 0.580, bh_), (W, bh_ * 0.445), (W, bh_)
+    M = ((P1[0] + P2[0]) / 2, (P1[1] + P2[1]) / 2)
+    dx, dy = P2[0] - P1[0], P2[1] - P1[1]
+    tp = ((corner[0] - P1[0]) * dx + (corner[1] - P1[1]) * dy) / (dx * dx + dy * dy)
+    proj = (P1[0] + tp * dx, P1[1] + tp * dy)
+    cref = (2 * proj[0] - corner[0], 2 * proj[1] - corner[1])
+    tip = (M[0] + (cref[0] - M[0]) * 0.78, M[1] + (cref[1] - M[1]) * 0.78)
+    p1, p2, pc, ptip = loc(P1), loc(P2), loc(corner), loc(tip)
+    ca = (p1[0] + (ptip[0] - p1[0]) * 0.56 + (p2[0] - p1[0]) * 0.08,
+          p1[1] + (ptip[1] - p1[1]) * 0.56 + (p2[1] - p1[1]) * 0.08)
+    cb = (p2[0] + (ptip[0] - p2[0]) * 0.56 + (p1[0] - p2[0]) * 0.08,
+          p2[1] + (ptip[1] - p2[1]) * 0.56 + (p1[1] - p2[1]) * 0.08)
+    edge_a = bez(p1, ca, ptip)
+    flap_pts = edge_a + bez(ptip, cb, p2) + [p1]
+
+    copper_mask = mask(lambda d: d.polygon([p1, pc, p2], fill=255))
+    comp(copper_mask, grad_img=grad([(0.0, mix(copper, paper, 0.42)), (0.36, mix(copper, paper, 0.18)),
+                                     (0.72, mix(copper, warm_red, 0.16)), (1.0, mix(copper, terra, 0.34))], p1, p2))
+    blur = lambda m, r: m.filter(ImageFilter.GaussianBlur(radius=r))
+    for a, b in ((p1, pc), (pc, p2)):
+        em = mask(lambda d, a=a, b=b: d.line((a, b), fill=255, width=10 * S))
+        comp(ImageChops.multiply(blur(em, 7 * S), copper_mask),
+             color=mix(ink, terra, 0.4), alpha=105)
+    flap_mask = mask(lambda d: d.polygon(flap_pts, fill=255))
+    sh_col = mix(ink, terra, 0.3)
+    for ox, oy, brad, alpha in ((20 * S, 24 * S, 26 * S, 145), (8 * S, 10 * S, 10 * S, 90)):
+        sm = Image.new('L', flap_mask.size, 0)
+        sm.paste(flap_mask, (ox, oy))
+        comp(blur(sm, brad), color=sh_col, alpha=alpha)
+    comp(flap_mask, grad_img=grad([(0.0, mix(paper, copper, 0.22)), (0.48, mix(paper, copper, 0.30)),
+                                   (0.80, mix(paper, warm_red, 0.16)), (1.0, mix(copper, paper, 0.22))], p1, p2))
+    comp(blur(mask(lambda d: d.line((p1, p2), fill=255, width=int(3.2 * S))), 0.8 * S), color=ink, alpha=165)
+    curl = mask(lambda d: d.line(edge_a, fill=255, width=int(2.6 * S), joint='curve'))
+    comp(blur(curl, 0.5 * S), color=(250, 243, 234), alpha=190)
+    fedge = mask(lambda d: d.line(flap_pts + [flap_pts[0]], fill=255, width=int(1.8 * S), joint='curve'))
+    comp(blur(fedge, 0.5 * S), color=ink, alpha=105)
+    lip = mask(lambda d: d.line((p1[0] + 3 * S, p1[1] - 2 * S, p2[0] - 2 * S, p2[1] + 3 * S),
+                                fill=255, width=int(1.4 * S)))
+    comp(blur(lip, 0.4 * S), color=mix(paper, copper, 0.35), alpha=90)
+
+    small = layer.resize((bw, bh), Image.Resampling.LANCZOS)
+    alpha = small.getchannel('A').point(lambda v: int(v * 0.94))
+    im.paste(small.convert('RGB'), (x0, top + y0), alpha)
+
+    # quiet blind hinge crease on the warm paper cover (left)
+    hx, sw = int(round(W * 0.175)), 48
+    strip2 = Image.new('RGBA', (sw * 2, bh_ * S), (0, 0, 0, 0))
+    cx = sw
+    dm = Image.new('L', strip2.size, 0)
+    ImageDraw.Draw(dm).line((cx, 0, cx, bh_ * S), fill=255, width=4 * S)
+    dm = blur(dm, 1.4 * S)
+    lm = Image.new('L', strip2.size, 0)
+    ImageDraw.Draw(lm).line((cx + 4 * S, 0, cx + 4 * S, bh_ * S), fill=255, width=int(1.8 * S))
+    lm = blur(lm, 0.6 * S)
+    dark = Image.new('RGBA', strip2.size, sh_col + (0,))
+    dark.putalpha(dm.point(lambda v: int(v * 58 / 255)))
+    light = Image.new('RGBA', strip2.size, (250, 244, 236, 0))
+    light.putalpha(lm.point(lambda v: int(v * 120 / 255)))
+    strip2.alpha_composite(dark)
+    strip2.alpha_composite(light)
+    strip = strip2.resize((sw, bh_), Image.Resampling.LANCZOS)
+    im.paste(strip.convert('RGB'), (hx - sw // 2, top), strip.getchannel('A'))
 
 
 def _draw_journal_tracked(draw, cx, cy, text, face, spacing, fill, align='center'):
@@ -1908,7 +2040,10 @@ class TextLayout:
                     draw_mixed(d, mx, ly, lead_info['lead'][a:z], lead_info['cn_f'], j['ink'], self.lang)
                     ly += 94
 
-        im.paste(fit_image(spec['cover'], (W, H-illo_top), spec.get('cover_crop')), (0, illo_top))
+        if spec.get('cover_style') == 'folio':
+            draw_journal_folio(im, illo_top)
+        else:
+            im.paste(fit_image(spec['cover'], (W, H-illo_top), spec.get('cover_crop')), (0, illo_top))
         return widths
 
     def draw_journal_inner_chrome(self, im, physical, total, body_bottom=None):
@@ -1977,8 +2112,13 @@ class TextLayout:
             im = journal_paper()
             if cover:
                 self.cover_widths = self.draw_journal_cover(im)
-                return im, dict(kind='cover', physical_page=1, title_size=self.title_record['size'],
-                                photo_box=self.title_record['photo_box'], photo_source=self.spec['cover'])
+                record = dict(kind='cover', physical_page=1, title_size=self.title_record['size'],
+                              photo_box=self.title_record['photo_box'])
+                if self.spec.get('cover_style') == 'folio':
+                    record['cover_style'] = 'folio'
+                else:
+                    record['photo_source'] = self.spec['cover']
+                return im, record
             if plan['kind'] == 'bilingual_body':
                 self.draw_bilingual_body(im, plan)
                 self.draw_journal_inner_chrome(im, physical, total, plan.get('bottom'))
@@ -2087,6 +2227,10 @@ def _write_preview_lock(lock_path, payload):
 @contextmanager
 def select_photo(spec, mode, base, config=None, personal=None, commit_gallery=True, preview_lock_path=None):
     if mode == '备忘录' or (mode == '图解' and not spec.get('gallery_request') and 'cover' not in spec):
+        yield
+        return
+    if mode == '刊物' and spec.get('cover_style'):
+        spec.pop('gallery_id', None)
         yield
         return
     key = 'background' if mode in ('朋友圈', '字幕') else 'cover'
@@ -2432,11 +2576,31 @@ def check_diagram_numbers(spec, warnings):
     return errors
 
 
+def _validate_cover_style(spec, mode):
+    if 'cover_style' not in spec:
+        return
+    if mode != '刊物':
+        raise ValueError('仅刊物版式支持 cover_style。')
+    if not isinstance(spec['cover_style'], str) or spec['cover_style'] not in FOLIO_COVER_STYLES:
+        raise ValueError('cover_style 仅支持 "folio"。')
+    conflicts = [key for key in ('cover', 'cover_crop', 'user_selected_photo', 'gallery_request') if key in spec]
+    if conflicts:
+        raise ValueError('cover_style 与 ' + '、'.join(conflicts) + ' 不能同时传入。')
+
+
+def _validate_cover_source(spec, mode):
+    _validate_cover_style(spec, mode)
+    if mode == '刊物' and not any(key in spec for key in ('cover', 'gallery_request', 'cover_style')):
+        raise ValueError('刊物需显式指定封面来源：cover_style: "folio"、cover 或 gallery_request。')
+
+
 def prepare_spec(spec_file):
     spec_file = Path(spec_file).resolve()
     spec = json.loads(spec_file.read_text(encoding='utf-8-sig'))
     mode = canonical_mode(spec['mode'])
     spec['mode'] = mode
+    input_keys = set(spec)
+    _validate_cover_style(spec, mode)
     resolve = lambda name: resolved(spec_file.parent, name)
     for key in ('screenshot', 'background', 'cover', 'reuse_body', 'reuse_record'):
         if key in spec:
@@ -2452,18 +2616,32 @@ def prepare_spec(spec_file):
         record = Path(spec.get('reuse_record', Path(reuse[0]).parent/'制作记录.json'))
         if record.is_file():
             old = json.loads(record.read_text(encoding='utf-8-sig'))
-            for key in ('source_text', 'blocks', 'pairs', 'bilingual', 'paragraph_separator', 'fonts', 'cover', 'cover_crop',
-                        'cover_title_offset_y', 'footer', 'channel_label', 'cover_subtitle',
-                        'cover_kicker', 'cover_lead', 'cover_lead_en', 'header_title', 'header_title_en'):
+            style_input = 'cover_style' in input_keys
+            gallery_input = 'gallery_request' in input_keys
+            photo_input = bool(input_keys & {'cover', 'cover_crop', 'gallery_request'})
+            inherit_keys = ('source_text', 'blocks', 'pairs', 'bilingual', 'paragraph_separator', 'fonts',
+                            'cover', 'cover_crop', 'cover_title_offset_y', 'footer', 'channel_label', 'cover_subtitle',
+                            'cover_kicker', 'cover_lead', 'cover_lead_en', 'header_title', 'header_title_en',
+                            'publish_copy', 'publish_title', 'user_selected_photo', 'title', 'title_lines', 'cover_style')
+            for key in inherit_keys:
+                if key in spec or key not in old:
+                    continue
+                if key == 'cover_style' and (photo_input or 'user_selected_photo' in input_keys):
+                    continue
+                if key in ('cover', 'cover_crop') and (style_input or gallery_input):
+                    continue
                 if key == 'cover_crop' and ('cover' not in old or spec.get('cover') != resolved(record.parent, old['cover'])):
                     continue
-                if key not in spec and key in old:
-                    value = old[key]
-                    if key == 'cover':
-                        value = resolved(record.parent, value)
-                    elif key == 'fonts':
-                        value = font_paths(value, record.parent)
-                    spec[key] = value
+                if key == 'user_selected_photo' and (style_input or gallery_input):
+                    continue
+                if key == 'title_lines' and 'title' in input_keys and old.get('title') != spec.get('title'):
+                    continue
+                value = old[key]
+                if key == 'cover':
+                    value = resolved(record.parent, value)
+                elif key == 'fonts':
+                    value = font_paths(value, record.parent)
+                spec[key] = value
             spec['reuse_record'] = str(record.resolve())
         elif mode == '长文' and not spec.get('blocks'):
             raise ValueError('复用正文请提供原制作记录reuse_record。')
@@ -2471,6 +2649,7 @@ def prepare_spec(spec_file):
             raise ValueError('图解使用reuse_body换封面时须提供封面照片。')
     config, personal = load_personal(spec, spec_file.parent)
     apply_personal(spec, mode, config, personal)
+    _validate_cover_source(spec, mode)
     if mode == '图解':
         for page in spec.get('pages', []) or []:
             diag = page.get('diagram') or {}
@@ -2786,11 +2965,14 @@ def render(spec_file, output, preview=False):
         preview_path.parent.mkdir(parents=True, exist_ok=True)
         preview_im.save(preview_path)
         photo_key = 'background' if mode in ('朋友圈', '字幕') else 'cover'
-        return dict(
+        preview_info = dict(
             preview=str(preview_path), mode=mode, total_pages=len(images), pixels=list(preview_im.size),
             gallery_id=spec.get('gallery_id'), photo=spec.get(photo_key), body_size=result.get('body_size'),
             warnings=warnings,
         )
+        if spec.get('cover_style'):
+            preview_info['cover_style'] = spec['cover_style']
+        return preview_info
     theme = re.sub(r'[/\\:\x00]', '-', spec.get('theme', '图文'))
     version = re.sub(r'[/\\:\x00]', '-', spec.get('version', '初稿01'))
     images = []

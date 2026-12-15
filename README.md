@@ -6,7 +6,7 @@
 
 > [!TIP]
 > **如果你不熟悉 Git / 命令行，或者因为网络环境不方便稳定访问 GitHub**：
-> 请直接前往官网 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 一键下载单项或全部 29 项技能的 ZIP 压缩包，无需登录 GitHub，直连即可顺畅下载。
+> 请直接前往官网 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 一键下载单项或全部 28 项技能的 ZIP 压缩包，无需登录 GitHub，直连即可顺畅下载。
 
 ---
 
@@ -20,7 +20,7 @@
 | **洪树 · 一键采集** | [skills/hongshu-content-collect](skills/hongshu-content-collect/SKILL.md) | `0.13.0` | 采集作品选题清单，并将视频/图文/文章转为干净 Markdown | 抖音 / B站 / 小红书 / 微信公众号 |
 | **洪树 · 一键拆号** | [skills/hongshu-account-analysis](skills/hongshu-account-analysis/SKILL.md) | `0.0.5` | 深度分析单账号内容主题、产品、用户反馈、人群与人设 | 公开自媒体账号（搭配一键采集或已有文稿） |
 | **洪树 · 一键违规复盘** | [skills/hongshu-violation-review](skills/hongshu-violation-review/SKILL.md) | `0.2.2` | 结合通知、字幕、录屏和音频排查直播违规原因并起草申诉 | 抖音 / 视频号 / 小红书（直播内容与电商） |
-| **洪树 · 一键图文** | [skills/hongshu-social-graphics](skills/hongshu-social-graphics/SKILL.md) | `0.18.0` | 自动匹配 6 种版式，先出预览图再导出高清图文与文案 | 小红书 / 小绿书 / 抖音 |
+| **洪树 · 一键图文** | [skills/hongshu-social-graphics](skills/hongshu-social-graphics/SKILL.md) | `0.19.0` | 自动匹配 6 种版式，含刊物无图纸本装帧封面，先出预览图再导出高清图文与文案 | 小红书 / 小绿书 / 抖音 |
 | **洪树 · 一键分发** | [skills/hongshu-cross-post](skills/hongshu-cross-post/SKILL.md) | `0.8.0` | 跨平台批量发布视频和图文、定时预约、公众号发表或存草稿 | 抖音 / 视频号 / 小红书 / B站 / 微信公众号 |
 
 ---
@@ -170,7 +170,8 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 把文案发给它，会自动看懂内容帮你匹配合适的图文风格，也能展示多种风格样图让你挑。先出预览图确认，再导高清图并配好发布文案，非常适合搭配「一键分发」一起用。
 
-- **6 种实用版式自动匹配**：朋友圈截图风、电影字幕风、对比/流程/数值图解风、手机备忘录纯文字风、深度长文分页风、刊物排版风。
+- **6 种实用版式自动匹配**：朋友圈截图风、电影字幕风、对比/流程/数值图解风、手机备忘录纯文字风、深度长文分页风、刊物排版风（支持复古杂志与暖纸掀页纸本装帧）。
+- **无图纸本装帧**：刊物无需自备照片，自动生成暖纸掀页纸本装帧封面；支持生图时还可生成主题插画。其他带图版式首次提供一张清晰照片即可开始。
 - **先预览、再出高清**：首轮先生成轻量总览预览图确认版式、封面照和文案，确认后再导出 2160×2880 高清 PNG 与配套发布文案，且全程不改动你原本的核心文字语感。
 - **免浏览器纯本地渲染**：不依赖 Chrome，发来文字、文档或清晰截图即可开始。
 
@@ -178,7 +179,7 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 > 把这段内容做成适合小红书或抖音的图文，按内容帮我选最合适的版式，先出预览图给我看。
 
-**使用前准备：** 支持 macOS、Windows x64 与 Linux。需要 Python 3、Pillow 及必需中文字体（macOS 自动复用系统字体；Windows/Linux 缺失时按提示获取思源字体；处理 HEIC 照片按需补 `pillow-heif`）；仅需要 AI 扩图或生成配图时才需另配生图能力。
+**使用前准备：** 支持 macOS、Windows x64 与 Linux。需要 Python 3、Pillow 及必需中文字体（macOS 自动复用系统字体；Windows/Linux 缺失时按提示获取思源字体；处理 HEIC 照片按需补 `pillow-heif`）；仅需要 AI 扩图、刊物 AI 叙事插画或生成配图时才需另配生图能力。
 
 ---
 
@@ -201,7 +202,7 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 ## 更多技能与关注洪树
 
-- **完整 29 项技能工具箱**：前往 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 下载完整技能包，除上述 6 项自研核心技能外，还收录了精选的飞书办公、Obsidian 知识库、PPT 生成、文案去 AI 味、网页正文提取与效率工具，以及对应第三方原始许可证。
+- **完整 28 项技能工具箱**：前往 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 下载完整技能包，除上述 6 项自研核心技能外，还收录了精选的飞书办公、Obsidian 知识库、PPT 生成、网页正文提取与效率工具，以及对应第三方原始许可证。
 - **关注洪树获取教程与更新**：
   - 抖音：[洪树的抖音主页](https://www.douyin.com/user/MS4wLjABAAAAJkMFatR9HAnpypRQCs3P5xOeGZjfCGys5IvUeAzTpWbHND7EVPjtEcfMKWkj3fTs)
   - 小红书：[洪树的小红书主页](https://www.xiaohongshu.com/user/profile/62cadf51000000000303fe09)
