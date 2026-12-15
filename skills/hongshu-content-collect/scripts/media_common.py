@@ -771,10 +771,10 @@ def _mlx_segments(samples, runtime, recovery, bypass_vad):
 
     model, aligner = load(str(runtime["model"])), load(str(runtime["aux"]))
     low, high, tail = (60, 80, 90) if recovery else (105, 130, 145)
-    chunks, words, start = [], [], 0
+    chunks, words, pending, start = [], [], [], 0
     while start < len(samples):
-        end = len(samples)
-        if end - start > tail * SR:
+        end, depth = pending.pop() if pending else (len(samples), 0)
+        if not depth and end - start > tail * SR:
             a = start + low * SR
             power = np.square(samples[a:start + high * SR].reshape(-1, 320)).mean(axis=1)
             end = a + (int(np.argmin(np.convolve(power, np.ones(10), "valid"))) + 5) * 320
@@ -787,7 +787,11 @@ def _mlx_segments(samples, runtime, recovery, bypass_vad):
         cap = 256 if len(clip) <= 16 * SR else 8192
         result = model.generate(clip, language=None, temperature=0.0, max_tokens=cap)
         if result.generation_tokens >= cap:
-            raise RuntimeError(f"转写触及生成上限，疑似截断（{start/SR:.2f}s）")
+            if depth >= 2 or end - start < 50 * SR:
+                raise RuntimeError(f"转写触及生成上限，疑似截断（{start/SR:.2f}–{end/SR:.2f}s）")
+            # LIFO: start advances only after a child succeeds.
+            pending.extend(((end, depth + 1), ((start + end) // 2, depth + 1)))
+            continue
         chunks.append(dict(sample_start=start, sample_end=end, rms=rms, tokens=result.generation_tokens, language=result.language))
         text = result.text
         empty = not text.strip()
@@ -798,14 +802,26 @@ def _mlx_segments(samples, runtime, recovery, bypass_vad):
             continue
         # Align the original text without normalizing away punctuation, spaces or zero-length units.
         items = aligner.generate(clip, text=text, language="Chinese").items
+        # A trailing timestamp can overshoot the clip. Realign the same suffix once, never re-decode.
+        split, offset = len(items), 0
+        if items and items[-1].end_time > len(clip)/SR + 0.1:
+            split = next((k for k, w in enumerate(items) if len(clip)/SR - 20 <= w.start_time < len(clip)/SR), 0)
+            sample = round(items[split].start_time * SR) if split else 0
+            offset = sample/SR
+            suffix = [w.text for w in items[split:]]
+            retry = aligner.generate(clip[sample:], text=" ".join(suffix), language="Chinese").items
+            if [w.text for w in retry] != suffix or any(w.start_time < 0 for w in retry):
+                raise RuntimeError("重对齐词序不一致")
+            items = [*items[:split], *retry]
         pos, first = 0, len(words)
-        for item in items:
+        for k, item in enumerate(items):
             i = text.find(item.text, pos)
             if not item.text or i < 0 or re.search(r"[^\W_]", text[pos:i]):
                 raise RuntimeError("对齐词与转写原文不一致")
             if len(words) > first:
                 words[-1]["word"] += text[pos:i]
-            left, right = item.start_time, item.end_time
+            shift = offset if k >= split else 0
+            left, right = item.start_time + shift, item.end_time + shift
             if not 0 <= left <= right <= len(clip)/SR + 0.1 or (words and start/SR+left < words[-1]["start"]):
                 raise RuntimeError("词级时间轴倒退或越界")
             pos = i + len(item.text)
@@ -1401,6 +1417,15 @@ def retarget_prepared(manifest: Path, data: dict, output: Path, *, process_root:
     write_json(manifest, data)
 
 
+def image_count(data):
+    count = data.get("expected_image_count")
+    return max(count if type(count) is int else 0, len(data.get("image_urls") or []))
+
+
+def image_text_count(texts):
+    return len(texts) if isinstance(texts, list) and all(isinstance(t, str) for t in texts) else -1
+
+
 def image_draft_body(text, images: list, *, heading: bool) -> str:
     blocks = [f"## 笔记正文\n\n{text.strip()}" if heading else str(text)] if str(text).strip() else []
     blocks.extend(f"## 【图{i}】\n\n{str(value).strip()}" for i, value in enumerate(images, 1) if str(value).strip())
@@ -1421,6 +1446,19 @@ def checked_draft(data: dict) -> str | None:
     return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n") if raw is not None else None
 
 
+def reassess_repetition(manifest, prior, output, **fields):
+    previous = prior.get("draft_quality") or {}
+    issues, digest = previous.get("issues"), previous.get("draft_sha256")
+    if digest and issues and all(re.fullmatch(r"repetition_loop\(.+\)", issue) for issue in issues):
+        if prior.get("media_sig") and recorded_media_evidence(prior)[0] != prior["media_sig"]:
+            raise ValueError("缓存媒体已变动，不能复用原底稿")
+        quality = inspect_draft_quality(checked_draft(prior), prior.get("duration"))
+        if quality["usable"]:
+            return record_manifest(manifest, prior, status="prepared", draft_quality=dict(quality, draft_sha256=digest),
+                                   output_dir=str(output), **fields)
+    return prior
+
+
 def record_manifest(path: Path, data: dict, **fields) -> dict:
     data.update(fields)
     write_json(path, data)
@@ -1437,7 +1475,8 @@ def _repetition_loops(text: str):
     while len(set(ranks)) < n:
         width = 1 << len(levels)
         levels.append((width, ranks))
-        pairs = list(zip(ranks, ranks[width:] + [-1] * width))
+        base = max(ranks) + 2  # Pack rank pairs in lexicographic order, including the -1 sentinel.
+        pairs = [x * base + y for x, y in zip(ranks, ranks[width:] + [-1] * width)]
         order = {pair: i for i, pair in enumerate(sorted(set(pairs)))}
         ranks = [order[pair] for pair in pairs]
     for sign in (1, -1):
@@ -1463,7 +1502,7 @@ def _repetition_loops(text: str):
         unit = compact[start:start + size]
         if size == 1:
             minimum = 40 if unit == "哈" else 16
-        elif size <= 6 and (re.fullmatch(f"[{_HAN}]+", unit) or re.fullmatch("[A-Za-z]{4,6}", unit)):
+        elif size <= 6 and (re.fullmatch(f"[{_HAN}]+", unit) or re.fullmatch("[A-Za-z]{2,6}", unit)):
             minimum = 8 if size == 2 else 6
         else:
             minimum = 4 if size <= 30 else 2
@@ -1876,9 +1915,16 @@ def finalize_manifest_note(
     data = read_json(manifest_path)
     if data.get("status") == "needs_image_ocr":
         raise ValueError("图文尚未核齐，按原图序补齐 image_texts 后重跑 prepare")
-    if data.get("status") in ("needs_media", "failed", "environment_blocked", "invalid_draft") or (data.get("draft_quality") or {}).get("usable") is False:
+    if data.get("status") in ("acquiring", "preparing", "needs_media", "failed", "environment_blocked", "invalid_draft") or (data.get("draft_quality") or {}).get("usable") is False:
         raise ValueError("当前任务未就绪或底稿质量不合格，请先核实并恢复原稿")
     draft_text = checked_draft(data)
+    if data.get("status") == "prepared":
+        if draft_text is None or not data.get("draft_quality"):
+            raise ValueError("底稿文件或质量凭证缺失，请先重跑 prepare")
+        if data.get("content_type") == "图文" and (expected := image_count(data)):
+            count = data.get("provided_image_count") if platform == "抖音" else image_text_count(data.get("image_texts"))
+            if count != expected:
+                raise ValueError("图文尚未核齐，按原图序补齐 image_texts 后重跑 prepare")
     body = (sys.stdin.buffer.read().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
             if str(reviewed_path) == "-" else reviewed_path.read_text(encoding="utf-8"))
     final_tags = tags if tags is not None else data.get("tags")

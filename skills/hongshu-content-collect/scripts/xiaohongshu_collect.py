@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
     media_commands, run_media_cli, source_prepare_args,
     EnvironmentBlocked, NoSpeechDetected, _next_acquisition_route, acquisition, acquisition_denied, cancel_pending_acquisition,
-    clean_topic_title, default_work_root,
+    checked_draft, clean_topic_title, default_work_root, image_count, image_text_count, reassess_repetition,
     executable, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     explicit_media_changed, image_draft_body, is_environment_error, media_signature, probe_media, read_json, run,
     record_manifest, retarget_prepared, safe_error, transcribe_and_merge, write_draft, write_json,
@@ -97,17 +97,28 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
     manifest = work / "manifest.json"
     explicit_media = Path(data["media"]).expanduser().resolve() if data.get("media") else None
     replacing_media = False
+    expected = image_count(data) if data["content_type"] == "图文" else 0
     if manifest.exists():
         previous = read_json(manifest)
         if note_id(previous.get("url", "")) != data["id"]:
             raise ValueError("现有状态与作品不匹配")
         replacing_media = explicit_media is not None and explicit_media_changed(explicit_media, previous)
-        if Path(previous.get("output_dir", "")).resolve() != output_dir:
+        if data["content_type"] == "图文":
+            expected = expected or image_count(previous)
+        if not replacing_media and not expected:
+            if previous.get("status") == "invalid_draft" and data["content_type"] == previous.get("content_type") == "视频":
+                result = reassess_repetition(manifest, previous, output_dir)
+                return {"status": result["status"], "manifest": str(manifest), "draft": result.get("draft"),
+                        "draft_quality": result.get("draft_quality"), "reused": True}
+            if previous.get("status") in ("prepared", "saved"):
+                checked_draft(previous)
+        moved = Path(previous.get("output_dir", "")).resolve() != output_dir
+        if not expected and moved and not replacing_media:
             retarget_prepared(manifest, previous, output_dir)
         if not replacing_media:
-            if previous.get("status") == "saved" and Path(previous.get("output", "")).is_file():
+            if not moved and previous.get("status") == "saved" and Path(previous.get("output", "")).is_file():
                 return {"status": "existing_needs_format_review", "output": previous["output"]}
-            if previous.get("status") == "prepared" and Path(previous.get("draft", "")).is_file():
+            if not expected and previous.get("status") == "prepared" and Path(previous.get("draft", "")).is_file():
                 return {"status": "prepared", "manifest": str(manifest), "draft": previous["draft"], "reused": True}
             if previous.get("status") == "no_speech":
                 return previous
@@ -118,7 +129,7 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
     hint = has_multi_speaker_hint(raw_title, chosen_title, data.get("text") or "")
     data.update(title=clean_title, multi_speaker_hint=hint)
     use_speakers = bool(speakers or data.get("speakers"))
-    timings, extra_warnings = {}, []
+    timings = {}
 
     if direct_input and data["content_type"] == "视频":
         write_json(source_path, data)
@@ -205,11 +216,13 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
         draft, quality = Path(tx["draft"]), tx["draft_quality"]
         data.update(media=str(media), media_sig=media_signature(media), duration=tx["duration"], asr=tx["asr"], speaker_count=tx["speaker_count"], diarized=use_speakers)
     elif data["content_type"] in ("图文", "纯文字"):
-        image_texts, expected_imgs = data.get("image_texts") or [], data.get("expected_image_count")
-        if isinstance(expected_imgs, int) and expected_imgs > 0 and len(image_texts) != expected_imgs:
-            extra_warnings.append(f"图文张数提示：预期 {expected_imgs} 张，传入 {len(image_texts)} 项，请核对首图封面与图序")
-        if data["content_type"] != "图文":
-            image_texts = []
+        image_texts = data.get("image_texts", []) if data["content_type"] == "图文" else []
+        if expected:
+            data["expected_image_count"] = expected
+        if image_text_count(image_texts) < 0 or (expected and len(image_texts) != expected):
+            warning = f'请按图序补齐 image_texts 字符串列表（预期 {expected} 张，无字图用 "" 占位），重跑 prepare'
+            record_manifest(manifest, data, status="needs_image_ocr", warnings=[warning])
+            return {"status": data["status"], "manifest": str(manifest), "message": warning, "image_urls": data.get("image_urls", [])}
         body = image_draft_body(data.get("text") or "", image_texts, heading=bool(image_texts))
         if not body:
             raise ValueError("没有取得正文")
@@ -220,14 +233,12 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
         raise ValueError("content_type 只能为视频、图文或纯文字")
 
     data.update(status="prepared" if quality["usable"] else "invalid_draft", draft=str(draft), draft_quality=quality, work_dir=str(work), timings=timings)
-    if extra_warnings:
-        data["warnings"] = extra_warnings
     write_json(manifest, data)
     ref_text = str(data.get("text") or "").strip()
     return {
         "status": data["status"], "manifest": str(manifest), "draft": str(draft),
         "multi_speaker_hint": data["multi_speaker_hint"], "draft_quality": quality,
-        "warnings": extra_warnings, "timings": data["timings"],
+        "warnings": [], "timings": data["timings"],
         **({"reference_text": ref_text[:500]} if ref_text else {}),
     }
 

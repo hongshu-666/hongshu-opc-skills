@@ -643,10 +643,18 @@ function playerEvidence(platform, targetHost, expectedId) {
         if (likes) meta.like_count = likes;
     }
     if (imageNote) {
-        const slides = noteScope.querySelectorAll('[data-swiper-slide-index], .swiper-slide');
-        if (!meta.text && ![...slides].some(el => el.querySelector('img')?.getClientRects().length)) return {reason: 'page_pending'};
-        const indices = new Set([...slides].map((el, i) => el.getAttribute('data-swiper-slide-index') ?? i));
-        return {url: location.href, ...meta, content_type: '图文', expected_image_count: note.imageList?.length || indices.size};
+        const images = note.imageList || [], slides = new Map();
+        for (const el of noteScope.querySelectorAll('[data-swiper-slide-index]')) {
+            const index = el.getAttribute('data-swiper-slide-index'), img = el.querySelector('img');
+            const url = mediaUrl(img?.currentSrc, true) || mediaUrl(img?.src, true);
+            if (/^(0|[1-9]\d*)$/.test(index) && !slides.get(+index)) slides.set(+index, url?.href);
+        }
+        const count = images.length || slides.size;
+        if ([...slides.keys()].some(i => i >= count)) return {reason: 'page_pending'};
+        const urls = Array.from({length: count}, (_, i) =>
+            (mediaUrl(images[i]?.urlDefault, true) || mediaUrl(images[i]?.urlPre, true))?.href || slides.get(i));
+        if (!count || urls.some(url => !url)) return {reason: 'page_pending'};
+        return {url: location.href, ...meta, content_type: '图文', expected_image_count: count, image_urls: urls};
     }
     return {url: location.href, ...meta, videos, duration,
         ...(xhs ? {content_type: '视频', stream_urls: bound, note_stream_count: variants.length} : {audioUrls: perfAudio, douyinFast})};

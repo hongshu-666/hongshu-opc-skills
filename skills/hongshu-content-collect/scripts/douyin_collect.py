@@ -20,7 +20,7 @@ from media_common import (
     NoSpeechDetected, acquisition, cancel_pending_acquisition, checked_draft, clean_douyin_author, clean_topic_title, diarize_existing,
     executable, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, normalize_published_date,
-    image_draft_body, probe_media, read_json, record_manifest, retarget_prepared, run_asr, safe_error,
+    image_count, image_text_count, reassess_repetition, image_draft_body, probe_media, read_json, record_manifest, retarget_prepared, run_asr, safe_error,
     transcribe_and_merge, work_dir_with_fallback, work_identity, write_draft, write_json,
 )
 
@@ -310,15 +310,11 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         replacing_media = explicit_media is not None and explicit_media_changed(explicit_media, prior)
         previous_quality = prior.get("draft_quality") or {}
         # Rebuild image drafts from current page order, including old description-only caches.
-        check_images = image_texts or image_urls or info.get("expected_image_count") or prior.get("expected_image_count")
+        check_images = image_texts or image_count(info) or image_count(prior)
         if not replacing_media and not check_images and prior.get("status") == "invalid_draft":
-            issues, digest = previous_quality.get("issues"), previous_quality.get("draft_sha256")
-            if digest and issues and all(re.fullmatch(r"repetition_loop\(.+\)", issue) for issue in issues):
-                quality = inspect_draft_quality(checked_draft(prior), prior.get("duration"))
-                if quality["usable"]:
-                    return record_manifest(manifest, prior, status="prepared", draft_quality=dict(quality, draft_sha256=digest),
-                                           process_root=str(target_out), output_dir=str(target_out))
-            return prior
+            if prior.get("content_type", "视频") != "视频" or info.get("content_type", "视频") != "视频":
+                return prior
+            return reassess_repetition(manifest, prior, target_out, process_root=str(target_out))
         draft = checked_draft(prior) if not replacing_media and not check_images and prior.get("status") in ("prepared", "saved") else None
         if prior.get("id") and (prior.get("process_root") != str(target_out) or prior.get("output_dir") != str(target_out)):
             retarget_prepared(manifest, prior, target_out, process_root=True)
@@ -346,9 +342,7 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
     names = (clean_douyin_author(info.get(k)) for k in ("channel", "uploader", "artist", "author"))
     author = next((name for name in names if name), "")
     pub_val, _, _ = normalize_published_date(info.get("timestamp") if info.get("timestamp") not in (None, "") else (info.get("upload_date") or info.get("published")))
-    expected = info.get("expected_image_count")
-    if type(expected) is not int or expected <= 0:
-        expected = prior.get("expected_image_count") or len(image_urls)
+    expected = image_count(info) or image_count(prior)
     content_type = info.get("content_type") or ("图文" if (expected or image_texts) and not info.get("media") else "视频")
     if content_type not in ("视频", "图文", "纯文字"):
         raise RuntimeError("content_type 只能为视频、图文或纯文字")
@@ -356,7 +350,7 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
     timings: dict[str, float] = {}
     result: dict[str, Any] = {
         **prior, **({"acquisition": info["acquisition"]} if "acquisition" in info and "acquisition" not in prior else {}),
-        "status": "prepared", "id": iid, "url": canon_url, "title": title,
+        "status": "acquiring", "id": iid, "url": canon_url, "title": title,
         "title_evidence": info.get("title_evidence") or raw_title, "title_generated": bool(info.get("title_generated", False)),
         "description": description, "author": author, "published": pub_val,
         "content_type": "视频" if content_type == "视频" else "图文", "like_count": info.get("like_count"),
@@ -365,10 +359,11 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         **({"tags": info["tags"]} if info.get("tags") else {}),
     }
 
+    result.pop("error", None)
     if content_type in ("图文", "纯文字"):
-        if not isinstance(image_texts, list) or not all(isinstance(t, str) for t in image_texts):
+        if image_text_count(image_texts) < 0:
             raise ValueError('image_texts 必须按图序提供字符串列表，无字图用 "" 占位')
-        if content_type == "图文" and type(expected) is int and expected > 0:
+        if content_type == "图文" and expected:
             result.update(expected_image_count=expected, provided_image_count=len(image_texts))
             if len(image_texts) != expected:
                 result.pop("draft", None)
@@ -384,7 +379,8 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         draft = work / "draft.txt"
         quality = write_draft(draft, body)
         timings["prepare_total"] = round(time.perf_counter() - started, 3)
-        return record_manifest(manifest, result, draft=str(draft), draft_quality=quality, timings=timings)
+        return record_manifest(manifest, result, status="prepared" if quality["usable"] else "invalid_draft",
+                               draft=str(draft), draft_quality=quality, timings=timings)
 
     active_video = _select_video(info, iid) if info.get("videos") else None
     raw_dur = info.get("duration") if isinstance(info.get("duration"), (int, float)) and info["duration"] > 0 else (
@@ -399,6 +395,8 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
             raise RuntimeError("替换媒体文件不存在或为空，保留原转写资料")
     elif prior.get("media") and Path(prior["media"]).is_file():
         media = Path(prior["media"]).resolve()
+        if prior.get("media_sig") and media_signature(media) != prior["media_sig"]:
+            raise ValueError("缓存媒体已变动，请核对原件或显式指定替换媒体")
     elif candidates:
         media = (work / ("media.m4a" if any("media-audio" in u for u in candidates) else "media.mp4")).resolve()
     else:
@@ -448,11 +446,18 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
 
     use_speakers = bool(speakers or info.get("speakers"))
     result.update(media_kind=media_kind, media=str(media), media_sig=media_signature(media), duration=result.get("duration") or expected_dur)
+    if not replacing_media:
+        write_json(manifest, result)
     try:
         tx = transcribe_and_merge(media, work, speakers=use_speakers, expected_duration=result["duration"], replacing=replacing_media)
     except NoSpeechDetected as exc:
         timings["prepare_total"] = round(time.perf_counter() - started, 3)
         return record_manifest(manifest, result, status="no_speech", note=str(exc), timings=timings)
+    except Exception as exc:
+        if not replacing_media:
+            status = "environment_blocked" if is_environment_error(exc) else "failed"
+            record_manifest(manifest, result, status=status, error=safe_error(exc))
+        raise
 
     timings.update(tx["timings"], prepare_total=round(time.perf_counter() - started, 3))
     if tx["replaced_invalid"]:
