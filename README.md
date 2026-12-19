@@ -6,7 +6,7 @@
 
 > [!TIP]
 > **如果你不熟悉 Git / 命令行，或者因为网络环境不方便稳定访问 GitHub**：
-> 请直接前往官网 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 一键下载单项或全部 28 项技能的 ZIP 压缩包，无需登录 GitHub，直连即可顺畅下载。
+> 请直接前往官网 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 一键下载单项或全部 29 项技能的 ZIP 压缩包，无需登录 GitHub，直连即可顺畅下载。
 
 ---
 
@@ -202,7 +202,7 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 ## 更多技能与关注洪树
 
-- **完整 28 项技能工具箱**：前往 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 下载完整技能包，除上述 6 项自研核心技能外，还收录了精选的飞书办公、Obsidian 知识库、PPT 生成、网页正文提取与效率工具，以及对应第三方原始许可证。
+- **完整 29 项技能工具箱**：前往 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 下载完整技能包，除上述 6 项自研核心技能外，还收录了精选的飞书办公、Obsidian 知识库、PPT 生成、网页正文提取与效率工具，以及对应第三方原始许可证。
 - **关注洪树获取教程与更新**：
   - 抖音：[洪树的抖音主页](https://www.douyin.com/user/MS4wLjABAAAAJkMFatR9HAnpypRQCs3P5xOeGZjfCGys5IvUeAzTpWbHND7EVPjtEcfMKWkj3fTs)
   - 小红书：[洪树的小红书主页](https://www.xiaohongshu.com/user/profile/62cadf51000000000303fe09)
