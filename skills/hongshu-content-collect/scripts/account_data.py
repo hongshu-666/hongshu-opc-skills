@@ -13,7 +13,7 @@ import sys
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from media_common import clean_douyin_author, clean_topic_title, read_json as load, yaml_line
+from media_common import clean_douyin_author, clean_topic_title, read_json as load, same_work, yaml_line
 
 FIELDS = {"title": "title", "likes": "likes_display"}
 PLATFORMS = {"douyin": "抖音", "bilibili": "B站", "xiaohongshu": "小红书"}
@@ -80,6 +80,9 @@ def likes(value) -> tuple[float | None, bool]:
 
 def merge(old: dict, update: dict) -> dict:
     row = {**old, **update}
+    if (old.get("id") == update.get("id") and all(isinstance(item.get("url"), str) for item in (old, row))
+            and urlsplit(old["url"]).query and not urlsplit(row["url"]).query and same_work(old["url"], row["url"])):
+        row["url"] = old["url"]
     for key in ("evidence", "notes"):
         incoming = update.get(key, {})
         if key == "notes" and isinstance(incoming, str):

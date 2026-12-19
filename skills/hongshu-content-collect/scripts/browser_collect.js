@@ -351,7 +351,7 @@ function pageGate() {
         || visibleBlocking('.captcha_verify_container, #captcha_container, .red-captcha, [id*="captcha"], [class*="captcha"], iframe[src*="captcha"], iframe[src*="verify"], iframe[src*="secsdk"]')) {
         return {gate: 'needs_verification', href};
     }
-    if (/(?:^|\.)xiaohongshu\.com$/i.test(location.hostname)) {
+    if (xhs) {
         const login = window.__INITIAL_STATE__?.user?.loggedIn;
         const loggedOut = (login?.value ?? login) === false;
         const profile = /^\/user\/profile\/[a-f0-9]{24}\/?$/i.test(location.pathname);
@@ -692,28 +692,33 @@ function save(path, result) {
     }
 }
 
-async function gateReply(tab, gate, extra = {}) {
+async function gateReply(tab, gate, input) {
     await tab.call('Page.bringToFront').catch(() => {});
-    const isLogin = gate.gate === 'needs_login';
-    const guidance = gate.gate === 'site_restricted' ? '暂停本平台批量访问，在保留页人工处理或切换账号后带 --tab 续跑'
-        : isLogin ? '请在刚打开的页面完成登录，确认后再带原标签页继续' : '需要你完成平台验证，完成后再带原标签页继续';
+    const restricted = gate.gate === 'site_restricted';
+    const url = new URL(gate.href);
+    const code = url.searchParams.get('error_code');
+    const missing = restricted && input ? !input.searchParams.get('xsec_token')?.trim() : undefined;
+    const guidance = missing ? '小红书限制了本次访问；当前输入链接缺少 xsec_token 访问参数，请先从原作品清单取完整带参链接重试，暂不能据此判断账号受限'
+        : restricted ? '请暂停本平台批量访问，保留页面供人工核查'
+        : gate.gate === 'needs_login' ? '请完成登录，确认后带原标签页继续' : '请完成平台验证后带原标签页继续';
     return {
         status: gate.gate,
         browser_connected: true,
         page_accessible: false,
-        platform_logged_in: isLogin ? false : null,
+        platform_logged_in: gate.gate === 'needs_login' ? false : null,
         tab_id: tab.id,
         tab_kept_open: true,
-        url: gate.href,
-        ...(gate.detail ? {detail: gate.detail} : {}),
-        message: [gate.detail, guidance].filter(Boolean).join('。'),
-        ...extra,
+        url: url.origin + url.pathname,
+        ...(restricted && /^\d{1,10}$/.test(code) ? {error_code: code} : {}),
+        missing_xsec_token: missing,
+        detail: gate.detail,
+        message: missing ? guidance : [gate.detail, guidance].filter(Boolean).join('。'),
     };
 }
 
-function pageInterruption(tab, gate) {
+function pageInterruption(tab, gate, input) {
     if (gate.gate === 'not_found') return {status: gate.gate, page_accessible: false, message: '此作品不存在、已删除或暂不可见，单列后继续其余作品'};
-    if (['needs_login', 'needs_verification', 'site_restricted'].includes(gate.gate)) return gateReply(tab, gate);
+    if (['needs_login', 'needs_verification', 'site_restricted'].includes(gate.gate)) return gateReply(tab, gate, input);
     return null;
 }
 
@@ -770,40 +775,43 @@ function cleanDouyinAuthor(value) {
 }
 
 async function collect(tab, address, platform, mode, output, limit, expectMin = 0, deadline = Date.now() + 480000, inputUrl = address.href) {
+    const accessible = {browser_connected: true, page_accessible: true, platform_logged_in: null};
     const expectedPath = address.pathname.replace(/\/$/, '');
     if (mode === 'media') {
         const maxAttempts = 16;
+        const id = workId(address, platform);
+        const input = platform === 'xiaohongshu' ? address : null;
         let reason = 'player_pending', scriptError, playbackSeen;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             let result;
             try {
-                result = await tab.evaluate(playerEvidence, platform, address.hostname, workId(address, platform));
+                result = await tab.evaluate(playerEvidence, platform, address.hostname, id);
             } catch (error) {
                 if (error.code !== 'page_script_error') throw error;
                 reason = error.code;
                 scriptError = error.message;
             }
             if (platform === 'douyin' && result?.author) result.author = cleanDouyinAuthor(result.author);
-            const sameWork = result?.url && workId(new URL(result.url), platform) === workId(address, platform);
+            const sameWork = result?.url && workId(new URL(result.url), platform) === id;
             const mediaReady = sameWork && (result.content_type === '图文' || (platform === 'xiaohongshu'
                 ? (result.content_type !== '视频' || result.note_stream_count || attempt >= 5)
                 : (result.douyinFast || attempt - (playbackSeen ??= attempt) >= 5 || attempt + 1 === maxAttempts)));
             const metadataReady = result?.title && result.author && (result.published || result.published_display)
                 && result.like_count != null;
             if (mediaReady || attempt >= 5) {
-                const blocked = pageInterruption(tab, await tab.evaluate(pageGate));
+                const blocked = pageInterruption(tab, await tab.evaluate(pageGate), input);
                 if (blocked) return blocked;
             }
             if (mediaReady && (metadataReady || result.content_type === '图文' || attempt >= 9)) {
                 delete result.douyinFast;
                 save(output, result);
-                return {status: 'ready', browser_connected: true, page_accessible: true, platform_logged_in: null, path: output};
+                return {status: 'ready', ...accessible, path: output};
             }
             if (result?.reason && reason !== 'page_script_error') reason = result.reason;
             await wait(500);
         }
         const gated = await tab.evaluate(pageGate);
-        const blocked = pageInterruption(tab, gated);
+        const blocked = pageInterruption(tab, gated, input);
         if (blocked) return blocked;
         if (gated.gate === 'blank_page') throw new Error('页面为空白页，未能加载目标作品');
         const failures = {
@@ -854,6 +862,11 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
             seen.add(item.id);
             const old = captured.get(item.id);
             const current = {...old, ...item, title: item.title || old?.title || ''};
+            if (old?.url && !new URL(item.url).search) {
+                const prior = URL.parse(old.url);
+                if (prior?.search && platformOf(prior) === platform && workId(prior, platform) === item.id
+                        && workId(new URL(item.url), platform) === item.id) current.url = old.url;
+            }
             if (JSON.stringify(old) !== JSON.stringify(current)) changed = true;
             captured.set(item.id, current);
         }
@@ -876,17 +889,11 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
         else if (stableEnd >= 3 && seen.size > 0 && displayed && progress >= displayed) reason = 'count_reached';
         else if (stableEnd >= 3 && !belowHistory && !displayed && page.endText) reason = 'explicit_end';
         reached = reason !== 'step_limit';
-        if (reached) {
-            const blocked = await interrupt(await tab.evaluate(pageGate));
-            if (blocked) return blocked;
-        }
-        if (changed || reached) checkpoint(reached, reached ? reason : undefined);
-        if (reached) break;
-        if (stale >= 4) {
+        if (reached || stale >= 4) {
             const gated = await tab.evaluate(pageGate);
             const blocked = await interrupt(gated);
             if (blocked) return blocked;
-            if (gated.gate === 'service_error' && !captured.size && !retriedServiceError) {
+            if (!reached && gated.gate === 'service_error' && !captured.size && !retriedServiceError) {
                 retriedServiceError = true;
                 stale = 0;
                 await tab.call('Page.reload', {ignoreCache: true}).catch(() => {});
@@ -894,6 +901,8 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
                 continue;
             }
         }
+        if (changed || reached) checkpoint(reached, reached ? reason : undefined);
+        if (reached) break;
         const long = Math.max(progress, displayed || 0, expectMin) > 300;
         if (long && stale === 4 && !page.end && page.records?.length && wakes < 2) {
             pull = true;
@@ -936,7 +945,7 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
     save(output, batch);
     return {
         ...(cardLikesAbsent ? {card_likes_absent: true} : {}),
-        status: reached ? 'complete' : 'partial', browser_connected: true, page_accessible: true, platform_logged_in: null,
+        status: reached ? 'complete' : 'partial', ...accessible,
         reason, message, coverage: batch.coverage, count: batch.records.length, ...(batch.source.account_name ? {account_name: batch.source.account_name} : {}), path: output,
     };
 }
@@ -946,13 +955,14 @@ const missingLikes = row => row.likes_display == null || String(row.likes_displa
 function likeBatch(path) {
     const batch = JSON.parse(readFileSync(path, 'utf8'));
     const home = new URL(batch?.source?.url || 'about:blank');
-    if (!Array.isArray(batch?.records) || Object.hasOwn(batch, 'payload_sha256') || platformOf(home) !== 'douyin'
-        || home.protocol !== 'https:' || home.port || home.username || home.password || !homePattern.douyin.test(home.pathname)
+    const valid = url => platformOf(url) === 'douyin' && url.protocol === 'https:'
+        && !url.port && !url.username && !url.password;
+    if (!Array.isArray(batch?.records) || Object.hasOwn(batch, 'payload_sha256')
+        || !valid(home) || !homePattern.douyin.test(home.pathname)
         || batch.records.some(row => {
             if (typeof row?.id !== 'string' || !/^\d{15,22}$/.test(row.id)) return true;
             const url = new URL(row.url);
-            return platformOf(url) !== 'douyin' || url.protocol !== 'https:' || url.port || url.username || url.password
-                || workId(url, 'douyin') !== row.id;
+            return !valid(url) || workId(url, 'douyin') !== row.id;
         })) throw new Error('补点赞只接受普通抖音主页过程批次及同篇作品链接');
     return {batch, home};
 }
@@ -1014,10 +1024,10 @@ async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
     const missingIds = [];
     for (const id of ids) {
         const rec = byId.get(id);
-        if (!rec || !rec.cover_url || !/^https:\/\//.test(rec.cover_url)) {
-            missingIds.push(id);
-        } else {
+        if (/^https:\/\//.test(rec?.cover_url)) {
             selected.push({id, cover_url: rec.cover_url});
+        } else {
+            missingIds.push(id);
         }
     }
     mkdirSync(resolve(outDir), {recursive: true});
@@ -1026,8 +1036,7 @@ async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
     for (let offset = 0; offset < selected.length; offset += batchSize) {
         const chunk = selected.slice(offset, offset + batchSize);
         const tilesHtml = chunk.map((item, i) => {
-            const idx = offset + i + 1;
-            return `<div class="tile" data-id="${esc(item.id)}"><div class="hdr">#${idx} · ${esc(item.id)}</div><div class="box"><img src="${esc(item.cover_url)}" referrerpolicy="no-referrer" /><div class="err">封面加载失败</div></div></div>`;
+            return `<div class="tile"><div class="hdr">#${offset + i + 1} · ${esc(item.id)}</div><div class="box"><img src="${esc(item.cover_url)}" referrerpolicy="no-referrer" /><div class="err">封面加载失败</div></div></div>`;
         }).join('');
         const sheetKey = '__coversDone_' + (sheets.length + 1);
         const html = `<!doctype html><html><head><meta charset="utf-8"><style>
@@ -1043,25 +1052,18 @@ async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
         </style></head><body><div class="grid">${tilesHtml}</div><script>
             (() => {
                 const key = ${JSON.stringify(sheetKey)};
-                window[key] = false;
-                const imgs = [...document.querySelectorAll('img')];
-                let left = imgs.length;
-                const finish = (img, ok) => {
-                    if (img.dataset.settled) return;
-                    img.dataset.settled = '1';
-                    if (!ok) img.parentElement.classList.add('failed');
-                    if (--left <= 0) window[key] = true;
+                const pending = new Set(document.querySelectorAll('img'));
+                window[key] = !pending.size;
+                const finish = img => {
+                    if (!pending.delete(img)) return;
+                    if (!img.complete || !img.naturalWidth) img.parentElement.classList.add('failed');
+                    window[key] = !pending.size;
                 };
-                if (!left) window[key] = true;
-                for (const img of imgs) {
-                    img.addEventListener('load', () => finish(img, img.naturalWidth > 0), {once: true});
-                    img.addEventListener('error', () => finish(img, false), {once: true});
-                    if (img.complete) finish(img, img.naturalWidth > 0);
+                for (const img of pending) {
+                    img.onload = img.onerror = () => finish(img);
+                    if (img.complete) finish(img);
                 }
-                setTimeout(() => {
-                    for (const img of imgs) finish(img, img.complete && img.naturalWidth > 0);
-                    window[key] = true;
-                }, 10000);
+                setTimeout(() => pending.forEach(finish), 10000);
             })();
         </script></body></html>`;
         const frameTree = await tab.call('Page.getFrameTree');
@@ -1071,13 +1073,8 @@ async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
             if (done) break;
             await wait(450);
         }
-        const states = await tab.evaluate(() => [...document.querySelectorAll('.tile')].map(el => {
-            const img = el.querySelector('img');
-            return {
-                id: el.getAttribute('data-id'),
-                loaded: Boolean(img && img.complete && img.naturalWidth > 0),
-            };
-        }));
+        const loaded = await tab.evaluate(() => [...document.querySelectorAll('.tile img')]
+            .map(img => img.complete && img.naturalWidth > 0));
         const shot = await tab.call('Page.captureScreenshot', {format: 'png', captureBeyondViewport: true});
         const sheetNum = String(sheets.length + 1).padStart(2, '0');
         const sheetPath = join(resolve(outDir), `covers-${sheetNum}.png`);
@@ -1087,7 +1084,7 @@ async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
             items: chunk.map((item, i) => ({
                 index: offset + i + 1,
                 id: item.id,
-                loaded: Boolean(states[i]?.loaded),
+                loaded: Boolean(loaded[i]),
             })),
         });
     }
@@ -1125,16 +1122,15 @@ function parseCli(argv) {
     return {positional, tabId, ids, batchSize, strictBackground, expectMin};
 }
 
-async function acquireActiveTabLock(mode) {
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
-    const lockName = `hongshu-reach-chrome-active-tab-${uid}.lock`;
+async function acquireBrowserLock(mode, scope = 'active-tab') {
+    const uid = process.getuid?.() ?? 'user';
+    const lockName = `hongshu-reach-chrome-${scope}-${uid}.lock`;
     const fallbackLockDir = join(homedir(), '.cache', 'hongshu-shared', 'state');
-    const dirs = [...new Set(
-        process.platform === 'win32'
-            ? [tmpdir(), fallbackLockDir]
-            : ['/tmp', tmpdir(), fallbackLockDir]
-    )];
+    const dirs = new Set(process.platform === 'win32'
+        ? [tmpdir(), fallbackLockDir]
+        : ['/tmp', tmpdir(), fallbackLockDir]);
     const deadline = Date.now() + 180000;
+    const abandoned = path => Date.now() - (statSync(path, {throwIfNoEntry: false})?.mtimeMs ?? Date.now()) > 15000;
     const isAlive = pid => {
         if (!Number.isInteger(pid) || pid <= 0) return false;
         try { process.kill(pid, 0); return true; }
@@ -1142,33 +1138,39 @@ async function acquireActiveTabLock(mode) {
     };
     for (const lockDir of dirs) {
         const lockPath = join(lockDir, lockName);
+        const claim = lockPath + '.check';
         try { mkdirSync(lockDir, {recursive: true}); } catch { continue; }
         while (Date.now() < deadline) {
             try {
                 writeFileSync(lockPath, JSON.stringify({pid: process.pid, mode, started_at: Date.now()}) + '\n', {flag: 'wx', mode: 0o600});
                 return () => {
-                    try {
-                        const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
-                        if (cur?.pid === process.pid) unlinkSync(lockPath);
-                    } catch {}
+                    if (readJsonFile(lockPath)?.pid === process.pid) {
+                        try { unlinkSync(lockPath); } catch {}
+                    }
                 };
             } catch (err) {
                 if (err?.code !== 'EEXIST') break;
-                let stale = false;
+                // 串行复核持有者，防止并发清退误删新锁。
                 try {
-                    const holder = JSON.parse(readFileSync(lockPath, 'utf8'));
-                    const age = Date.now() - Number(holder?.started_at || 0);
-                    if (!isAlive(Number(holder?.pid)) || age > 600000) stale = true;
-                } catch {
-                    try { if (Date.now() - statSync(lockPath).mtimeMs > 15000) stale = true; } catch { stale = true; }
+                    writeFileSync(claim, '', {flag: 'wx', mode: 0o600});
+                    try {
+                        const holder = readJsonFile(lockPath);
+                        if (holder ? !isAlive(holder.pid) : abandoned(lockPath)) {
+                            unlinkSync(lockPath);
+                            continue;
+                        }
+                    } finally { unlinkSync(claim); }
+                } catch (e) {
+                    if (e.code === 'ENOENT') continue;
+                    if (e.code === 'EEXIST' && abandoned(claim))
+                        try { unlinkSync(claim); } catch {}
                 }
-                if (stale) { try { unlinkSync(lockPath); } catch {} continue; }
                 await wait(400);
             }
         }
-        if (Date.now() >= deadline) throw new Error('等待其他浏览器采集任务释放活动标签页超时，请稍后重试');
+        if (Date.now() >= deadline) throw new Error('等待浏览器采集任务超时，请稍后重试');
     }
-    return () => {};
+    throw browserError('needs_permission', '无法建立浏览器采集锁，请检查临时目录权限');
 }
 
 async function visitTab(info, tabId, url, background, strictBackground, settle, visit) {
@@ -1227,15 +1229,12 @@ async function main() {
             console.log(JSON.stringify({status: 'complete', path: resolve(arg1), filled: 0, remaining: 0, unread_count: 0, unread_ids: [], not_attempted: 0}));
             return;
         }
-    }
-    if (covers) {
+    } else if (covers) {
         if (!arg1 || !arg2 || !ids.length) {
             throw new Error('用法：browser_collect.js covers <批次JSON> <输出目录> --ids <id1,id2,...> [--batch-size 16]');
         }
-    } else {
-        if (!likes && (!['list', 'media'].includes(mode) || !arg1 || !arg2 || (arg3 && (mode !== 'list' || !/^[1-9]\d*$/.test(arg3))))) {
-            throw new Error('用法：browser_collect.js probe | verify <凭证.json> [URL] | list|media <网页链接> <输出 JSON> [条数] [--tab <tabId>] | covers <批次JSON> <输出目录> --ids <id1,id2> | likes <过程批次.json>');
-        }
+    } else if (!['list', 'media'].includes(mode) || !arg1 || !arg2 || (arg3 && (mode !== 'list' || !/^[1-9]\d*$/.test(arg3)))) {
+        throw new Error('用法：browser_collect.js probe | verify <凭证.json> [URL] | list|media <网页链接> <输出 JSON> [条数] [--tab <tabId>] | covers <批次JSON> <输出目录> --ids <id1,id2> | likes <过程批次.json>');
     }
     const notReady = requireMachineReady();
     if (notReady) {
@@ -1247,7 +1246,7 @@ async function main() {
     const media = mode === 'media';
     const target = covers || likes ? null : await webPage(arg1, mode);
     const background = !likes && (media || strictBackground);
-    const releaseLock = background ? () => {} : await acquireActiveTabLock(mode);
+    const releaseLock = await acquireBrowserLock(mode, media ? 'media-' + target.platform : 'active-tab');
     try {
         const output = likes ? resolve(arg1) : covers ? null : resolve(arg2);
         await visitTab(info, tabId, target?.url, background, strictBackground || media, 650, tab => {

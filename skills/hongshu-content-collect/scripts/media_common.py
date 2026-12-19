@@ -33,6 +33,7 @@ NOTE_PLATFORMS = tuple(
     json.loads(path.read_text(encoding="utf-8"))
     for path in sorted(Path(__file__).resolve().parents[1].glob("*/*/platform.json"))
 )
+CANONICAL_FIELDS = ["发布日期", "平台", "原文链接", "作者", "点赞数", "内容类型", "标签"]
 VALID_PLATFORMS = {"抖音", "B站", "小红书", "微信公众号"} | {rule["name"] for rule in NOTE_PLATFORMS}
 MULTI_SPEAKER_RE = re.compile(r"对谈|访谈|专访|对话|连麦|采访|问答|街访|帮粉丝|播客|嘉宾|主持人|共创")
 BAD_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -1861,7 +1862,7 @@ def _visual_binding(data, verified_text):
     return dict(identity=list(key), media_sig=None if sub else sig, draft_sha256=draft, subtitle_sha256=_sha256(Path(data["asr"])) if sub else None)
 
 
-def video_parts(body, data, draft, *, verified_text=...):
+def video_parts(body, data, draft, *, verified_text=..., check_punctuation=False):
     parts, fence, name = {"": []}, "", ""
     for line in body.splitlines():
         if fence:
@@ -1875,6 +1876,8 @@ def video_parts(body, data, draft, *, verified_text=...):
                 raise ValueError("画面分区标题重复或格式错误")
             parts[name] = []
             continue
+        elif check_punctuation and name in ("", "背景音频") and re.search(r"[，；、]。|。，", line):
+            raise ValueError("口播出现冲突标点，请核对原句后再保存")
         parts[name].append(line)
     if fence:
         raise ValueError("代码围栏未闭合")
@@ -1910,7 +1913,7 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
     text = str(body or "").strip()
     mixed = False
     if is_transcript:
-        text, mixed = video_parts(text.lstrip("\ufeff").strip(), video_manifest, draft_text)
+        text, mixed = video_parts(text.lstrip("\ufeff").strip(), video_manifest, draft_text, check_punctuation=True)
         if mixed and not text:
             return {"reviewed_chars": len(body), "effective_chars": 0, "paragraphs": 0, "draft_effective_chars": None, "longest_unpunctuated_han": 0}
     if not text:
@@ -2071,10 +2074,8 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
     if content_type not in ("视频", "图文"):
         raise ValueError("内容类型只用 视频 或 图文")
     raw_tags = [str(t).strip() for t in (tags or [])]
-    if not raw_tags or any(not t for t in raw_tags):
-        raise ValueError("按正文提供 1–2 个非空主题 tags")
     clean_tags = list(dict.fromkeys(p.strip() for t in raw_tags for p in re.split(r"[,，、]", t) if p.strip()))
-    if not 1 <= len(clean_tags) <= 2:
+    if not all(raw_tags) or not 1 <= len(clean_tags) <= 2:
         raise ValueError("按正文提供 1–2 个非空主题 tags")
 
     checked_gaps: list[tuple[float, float]] = []
@@ -2112,20 +2113,22 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
     pub_value, fname_date, used_entry_date = normalize_published_date(published, allow_edited=(platform == "小红书"))
     if platform == "抖音":
         author = clean_douyin_author(author)
-    frontmatter = [
-        "---", yaml_line("发布日期", pub_value), f"平台: {platform}", yaml_line("原文链接", url),
-        yaml_line("作者", str(author or "")), yaml_line("点赞数", "" if like_count is None else like_count),
-        f"内容类型: {content_type}", "标签:", *(f"  - {json.dumps(t, ensure_ascii=False)}" for t in clean_tags), "---", "",
-    ]
+    values = (pub_value, platform, url, str(author or ""), like_count, content_type)
+    frontmatter = ["---", *(f"{k}: {v}" if k in ("平台", "内容类型") else yaml_line(k, v)
+                            for k, v in zip(CANONICAL_FIELDS, values)),
+                   CANONICAL_FIELDS[-1] + ":", *(f"  - {json.dumps(t, ensure_ascii=False)}" for t in clean_tags), "---", ""]
     content = "\n".join(frontmatter) + str(body).strip() + "\n"
+
+    def saved(path, raw):
+        return {"status": "saved", "output": str(path), "title": final_title, "published": pub_value,
+                "tags": clean_tags, "used_entry_date": used_entry_date, "review_stats": stats,
+                "output_sha256": hashlib.sha256(raw).hexdigest()}
 
     existing = find_existing_work(output_dir, url)
     if existing and not replace_path:
         raw = existing.read_bytes()
         if raw.decode("utf-8").replace("\r\n", "\n") == content:
-            return {"status": "saved", "output": str(existing), "title": final_title, "published": pub_value,
-                    "tags": clean_tags, "output_sha256": hashlib.sha256(raw).hexdigest(),
-                    "used_entry_date": used_entry_date, "review_stats": stats}
+            return saved(existing, raw)
         return {"status": "existing_needs_format_review", "output": str(existing)}
 
     if replace_path:
@@ -2158,11 +2161,7 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
     raw = target.read_bytes()
     if raw.decode("utf-8").replace("\r\n", "\n") != content:
         raise RuntimeError("保存回读不一致，保留现场")
-    return {
-        "status": "saved", "output": str(target), "title": final_title, "published": pub_value,
-        "tags": clean_tags, "used_entry_date": used_entry_date, "review_stats": stats,
-        "output_written": True, "output_sha256": hashlib.sha256(raw).hexdigest(),
-    }
+    return dict(saved(target, raw), output_written=True)
 
 
 def transcribe_and_merge(
@@ -2175,22 +2174,19 @@ def transcribe_and_merge(
         shutil.rmtree(asr_work, ignore_errors=True)
         asr_work.mkdir(parents=True, exist_ok=True)
     timings: dict[str, float] = {}
-    stage = time.perf_counter()
     try:
-        if speakers:
-            script_self = str(Path(__file__).resolve())
-            if reuse_asr and reuse_asr.is_file():
-                asr_path, asr_sec = reuse_asr, 0.0
-            else:
-                asr_path, asr_sec = run_asr(media, asr_work, executable)
-            speech = json.loads(run([reach_runtime()["speaker_python"], script_self, "_diarize", str(media), str(asr_work)]).stdout)
-            timings.update(asr=round(asr_sec, 3), diarization=round(speech["total"], 3))
-            duration = speech.get("duration") or expected_duration
-            rows = read_json(asr_work / "speakers.json")
+        if speakers and reuse_asr and reuse_asr.is_file():
+            asr_path, asr_sec = reuse_asr, 0.0
         else:
             asr_path, asr_sec = run_asr(media, asr_work, executable)
-            timings["asr"] = round(asr_sec, 3)
-            duration, rows = expected_duration, None
+        timings["asr"] = round(asr_sec, 3)
+        duration, rows = expected_duration, None
+        if speakers:
+            script_self = str(Path(__file__).resolve())
+            speech = json.loads(run([reach_runtime()["speaker_python"], script_self, "_diarize", str(media), str(asr_work)]).stdout)
+            timings["diarization"] = round(speech["total"], 3)
+            duration = speech.get("duration") or expected_duration
+            rows = read_json(asr_work / "speakers.json")
     except Exception as exc:
         if replacing:
             shutil.rmtree(asr_work, ignore_errors=True)
@@ -2305,7 +2301,7 @@ def finalize_manifest_note(
         raw_pub = ""
     else:
         raw_pub = data.get("date") if data.get("date") is not None else (data.get("published") or data.get("published_display") or "")
-    like_val = data.get("like_count") if "like_count" in data else data.get("likes", "")
+    like_val = data.get("like_count", data.get("likes", ""))
     content_type = "图文" if data.get("content_type") in ("图文", "纯文字") else "视频"
     cur_sig, stored_silence = recorded_media_evidence(data)
     allow_silence = bool(verified_silence or stored_silence)
@@ -2336,8 +2332,8 @@ def finalize_manifest_note(
     if allow_silence:
         data["verified_silence"] = True
         data["verified_silence_sig"] = cur_sig
-    data.update(status="saved", url=url, output=saved["output"], title=saved["title"], published=saved["published"], tags=saved.get("tags", final_tags), output_dir=str(target_dir))
-    data["output_sha256"] = saved["output_sha256"]
+    data.update(status="saved", url=url, output_dir=str(target_dir))
+    data.update((k, saved[k]) for k in ("output", "title", "published", "tags", "output_sha256"))
     data.pop("replace_sha256", None)
     timings = data.setdefault("timings", {})
     timings["finalize"] = round(time.perf_counter() - started, 3)
@@ -2418,7 +2414,6 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
     issues, seen = defaultdict(list), set()
     stages = dict(download=0.0, asr=0.0, prepare_total=0.0)
     starts, ends = [], []
-    fields = ["发布日期", "平台", "原文链接", "作者", "点赞数", "内容类型", "标签"]
     complete = matched = marked = 0
     for path in paths:
         item = str(path.relative_to(directory))
@@ -2482,7 +2477,7 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
         counts["saved"] += 1
         if audited is not None:
             audited[path] = data
-        if re.findall(r"^([^\s:]+):", header, re.M) == fields and re.search(r"^  - \S", header, re.M):
+        if re.findall(r"^([^\s:]+):", header, re.M) == CANONICAL_FIELDS and re.search(r"^  - \S", header, re.M):
             complete += 1
         else:
             issues["fields"].append(item)
