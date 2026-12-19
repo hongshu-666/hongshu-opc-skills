@@ -10,7 +10,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
-    media_commands, run_media_cli, source_prepare_args,
+    media_commands, prepare_result, run_media_cli, source_prepare_args,
     EnvironmentBlocked, NoSpeechDetected, _next_acquisition_route, acquisition, acquisition_denied, cancel_pending_acquisition,
     _sha256, checked_draft, clean_topic_title, default_work_root, image_count, image_text_count, reassess_repetition,
     executable, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
@@ -110,8 +110,8 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
         if not replacing_media and not expected:
             if previous.get("status") == "invalid_draft" and data["content_type"] == previous.get("content_type") == "视频":
                 result = reassess_repetition(manifest, previous, output_dir)
-                return {"status": result["status"], "manifest": str(manifest), "draft": result.get("draft"),
-                        "draft_quality": result.get("draft_quality"), "reused": True}
+                return prepare_result(result, status=result["status"], manifest=str(manifest), draft=result.get("draft"),
+                                      draft_quality=result.get("draft_quality"), reused=True)
             if previous.get("status") in ("prepared", "saved"):
                 checked_draft(previous)
         moved = Path(previous.get("output_dir", "")).resolve() != output_dir
@@ -123,9 +123,9 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
             if not expected and previous.get("status") == "prepared" and Path(previous.get("draft", "")).is_file():
                 if replace and not previous.get("replace_sha256"):
                     record_manifest(manifest, previous, replace=str(replace), **proof)
-                return {"status": "prepared", "manifest": str(manifest), "draft": previous["draft"], "reused": True}
+                return prepare_result(previous, status="prepared", manifest=str(manifest), draft=previous["draft"], reused=True)
             if previous.get("status") == "no_speech":
-                return previous
+                return prepare_result(previous)
 
     raw_title = str(data.get("raw_title") or data.get("title") or "")
     chosen_title = str(data.get("title") or raw_title)
@@ -205,7 +205,7 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
             timings["prepare_total"] = round(time.perf_counter() - started, 3)
             record_manifest(manifest, data, status="no_speech", media=str(media), media_sig=media_signature(media),
                             note=str(exc), timings=timings)
-            return {"status": "no_speech", "manifest": str(manifest), "id": data["id"], "note": str(exc)}
+            return prepare_result(data, status="no_speech", manifest=str(manifest), id=data["id"], note=str(exc))
         timings.update(tx["timings"], prepare_total=round(time.perf_counter() - started, 3))
         if tx["replaced_invalid"]:
             return {"status": "invalid_draft", "manifest": str(manifest), "attempted_media": str(media), "invalid_draft": tx["invalid_draft"], "draft_quality": tx["draft_quality"], "timings": timings}
@@ -239,12 +239,9 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
     data.update(status="prepared" if quality["usable"] else "invalid_draft", draft=str(draft), draft_quality=quality, work_dir=str(work), timings=timings)
     write_json(manifest, data)
     ref_text = str(data.get("text") or "").strip()
-    return {
-        "status": data["status"], "manifest": str(manifest), "draft": str(draft),
-        "multi_speaker_hint": data["multi_speaker_hint"], "draft_quality": quality,
-        "warnings": [], "timings": data["timings"],
-        **({"reference_text": ref_text[:500]} if ref_text else {}),
-    }
+    return prepare_result(data, status=data["status"], manifest=str(manifest), draft=str(draft),
+                          multi_speaker_hint=data["multi_speaker_hint"], draft_quality=quality,
+                          warnings=[], timings=data["timings"], **({"reference_text": ref_text[:500]} if ref_text else {}))
 
 
 def finalize(manifest: Path, reviewed: Path, tags: list[str] | None = None, output_dir: Path | None = None, title_override: str | None = None, verified_silence: bool = False) -> dict:
@@ -253,8 +250,9 @@ def finalize(manifest: Path, reviewed: Path, tags: list[str] | None = None, outp
     if not target or not str(target).strip():
         raise ValueError("保存到哪个文件夹？")
     target_dir = Path(target).expanduser().resolve()
-    existing = find_existing_work(target_dir, data["url"])
-    replace = replacement({**data, "output_dir": str(target_dir)}, existing)
+    replace = None
+    if data.get("replace"):
+        replace = replacement({**data, "output_dir": str(target_dir)}, find_existing_work(target_dir, data["url"]))
     return finalize_manifest_note(manifest, reviewed, platform="小红书", output_dir=target_dir, tags=tags, title_override=title_override, verified_silence=verified_silence, replace_path=replace)
 
 

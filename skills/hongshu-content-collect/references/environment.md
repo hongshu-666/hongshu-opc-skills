@@ -1,6 +1,6 @@
 # 环境体检、首次配齐与桌面浏览器连接
 
-支持 Apple Silicon Mac 和 Windows x64。沿用 `env status --agent` 实测路径。命令以 macOS 为例，PowerShell 用 `& $PYTHON` 或 `& $NODE`。
+适用 Apple Silicon Mac 和 Windows x64。
 
 ## 1. 首次触发全量体检与换端轻量复验
 
@@ -9,9 +9,9 @@
   "$NODE" "$SKILL_DIR/scripts/browser_collect.js" verify "<临时浏览器凭证.json>"
   "$PYTHON" "$SKILL_DIR/scripts/media_common.py" env mark-ready --browser-proof "<临时浏览器凭证.json>" --reuse-machine-asr --agent "<当前Agent>" --chrome "<实测chrome路径>" --node "$NODE"
   ```
-- **`not_ready`、尚无记录，或连 Python／Node 都没装时**，走**第 0 层零依赖全量体检**——用当前 Agent 原生系统命令一次摸清：① 系统与芯片架构；② 目标保存目录可写性；③ 官方 Google Chrome；④ 专用 Chrome 能否启动与连接（或宿主内置桌面浏览器是否可用）；⑤ Node.js 22+（WorkBuddy 优先探测 `~/.workbuddy/binaries/node/versions/...` 或 `%USERPROFILE%\.workbuddy\binaries\node\versions\...`，并以当前会话实测版本与 `typeof WebSocket === 'function'` 为准）；⑥ Python（Mac 3.12+、Windows x64 3.12，避开系统占位程序）与 `Asia/Shanghai` 时区；⑦ `curl`（支持 `--fail-with-body`）、`ffmpeg`、`ffprobe`、`yt-dlp`；⑧ 本平台转写程序、主模型及配套模型。先查已登记实路径、标准目录与 PATH，已有合规组件直接复用。
+- 首次全检用系统命令一次核对① 系统与芯片架构；② 目标保存目录可写性；③ 官方 Google Chrome；④ 专用 Chrome 能否启动与连接（或宿主内置桌面浏览器是否可用）；⑤ Node.js 22+（WorkBuddy 优先探测 `~/.workbuddy/binaries/node/versions/...` 或 `%USERPROFILE%\.workbuddy\binaries\node\versions\...`，并以当前会话实测版本与 `typeof WebSocket === 'function'` 为准）；⑥ Python（Mac 3.12+、Windows x64 3.12，避开系统占位程序）与 `Asia/Shanghai` 时区；⑦ `curl`（支持 `--fail-with-body`）、`ffmpeg`、`ffprobe`、`yt-dlp`；⑧ 本平台转写程序、主模型及配套模型。先查已登记实路径、标准目录与 PATH，已有合规组件直接复用。
 
-首次全检照表逐项报已有／缺少，保留软件正式名称。第 6 项只列本平台程序。
+按表报告，保留正式名称，第 6 项只列本平台程序。
 
 | 需要准备的工具／组件 | 它是用来干嘛的 | 你的电脑当前状态 |
 |---|---|---|
@@ -46,7 +46,7 @@
 
 首次配置时用 `media_common.py env browser-launcher --chrome "<实测 Chrome 路径>"` 生成启动器，获准后加 `--launch --node "$NODE"` 启动。启动器放应用数据目录，保留独立资料目录、安全保护与静音。
 
-就绪后按 SKILL.md 的 `ready` 行执行。手动启动给启动器链接，端口冲突核实专用实例，登录／验证留前台页。
+需手动启动时给启动器链接，端口冲突核实专用实例。
 
 ## 4. 两项最小实跑验收与写入就绪记录（两项全过才标就绪）
 

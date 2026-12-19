@@ -17,7 +17,7 @@
 | 技能名称 | 目录与说明 | 版本 | 核心用途 | 适用平台 / 输入 |
 |---|---|---|---|---|
 | **洪树 · 口喷式写作** | [skills/hongshu-talk-to-write](skills/hongshu-talk-to-write/SKILL.md) | `0.0.6` | 保住原汁原味口语感，去啰嗦、顺逻辑并单独列核查结果 | 语音转写稿 / 口述文字 |
-| **洪树 · 一键采集** | [skills/hongshu-content-collect](skills/hongshu-content-collect/SKILL.md) | `0.13.1` | 采集作品选题清单，并将视频/图文/文章转为干净 Markdown | 抖音 / B站 / 小红书 / 微信公众号 |
+| **洪树 · 一键采集** | [skills/hongshu-content-collect](skills/hongshu-content-collect/SKILL.md) | `0.14.1` | 采集作品选题清单，并将视频/图文/文章转为干净 Markdown | 抖音 / B站 / 小红书 / 微信公众号 |
 | **洪树 · 一键拆号** | [skills/hongshu-account-analysis](skills/hongshu-account-analysis/SKILL.md) | `0.0.5` | 深度分析单账号内容主题、产品、用户反馈、人群与人设 | 公开自媒体账号（搭配一键采集或已有文稿） |
 | **洪树 · 一键违规复盘** | [skills/hongshu-violation-review](skills/hongshu-violation-review/SKILL.md) | `0.2.2` | 结合通知、字幕、录屏和音频排查直播违规原因并起草申诉 | 抖音 / 视频号 / 小红书（直播内容与电商） |
 | **洪树 · 一键图文** | [skills/hongshu-social-graphics](skills/hongshu-social-graphics/SKILL.md) | `0.23.0` | 在 5 种版式中选用合适的排版，先看预览，再导出高清图和文案 | 小红书 / 小绿书 / 抖音 |
@@ -115,7 +115,7 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 📄 完整说明：[skills/hongshu-content-collect/SKILL.md](skills/hongshu-content-collect/SKILL.md)
 
-自动把抖音、B站、小红书和公众号的视频图文提炼成干净的逐字稿和文稿，顺手打好标签，批量存进你的素材库或知识库，平时攒灵感特别好用。
+采集抖音、B站、小红书的作品和微信公众号文章，批量保存为 Markdown。视频里没念出来的步骤、清单和片尾文字，也能从画面中提取，和口播分开整理。
 
 - **两类任务**：
   - **作品选题清单**：沿账号作品栏采集、去重并导出汇总表（记录标题、点赞、形式与链接）。

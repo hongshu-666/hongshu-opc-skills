@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
-    media_commands, run_media_cli, source_prepare_args,
+    media_commands, prepare_result, run_media_cli, source_prepare_args,
     NoSpeechDetected, acquisition, cancel_pending_acquisition, checked_draft, clean_douyin_author, clean_topic_title, diarize_existing,
     executable, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, normalize_published_date,
@@ -315,7 +315,7 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         if not replacing_media and not check_images and prior.get("status") == "invalid_draft":
             if prior.get("content_type", "视频") != "视频" or info.get("content_type", "视频") != "视频":
                 return prior
-            return reassess_repetition(manifest, prior, target_out, process_root=str(target_out))
+            return prepare_result(reassess_repetition(manifest, prior, target_out, process_root=str(target_out)))
         draft = checked_draft(prior) if not replacing_media and not check_images and prior.get("status") in ("prepared", "saved") else None
         if prior.get("id") and (prior.get("process_root") != str(target_out) or prior.get("output_dir") != str(target_out)):
             retarget_prepared(manifest, prior, target_out, process_root=True)
@@ -331,11 +331,11 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
                     record_manifest(manifest, prior, draft_quality=quality)
                 if speakers and not prior.get("diarized"):
                     diar_res = diarize_existing(manifest)
-                    return read_json(manifest) if diar_res.get("status") == "diarized" else diar_res
-                return prior
+                    return prepare_result(read_json(manifest)) if diar_res.get("status") == "diarized" else diar_res
+                return prepare_result(prior)
             same_out = bool(prior.get("output")) and Path(prior["output"]).parent.resolve() == target_out
             if prior.get("status") in ("invalid_draft", "no_speech") or prior.get("recovery_used") or (prior.get("status") == "saved" and same_out and Path(prior["output"]).is_file()):
-                return prior
+                return prepare_result(prior)
 
     raw_title = str(info.get("item_title") or info.get("title") or "")
     title = clean_topic_title(raw_title) or raw_title.strip()
@@ -453,7 +453,8 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         tx = transcribe_and_merge(media, work, speakers=use_speakers, expected_duration=result["duration"], replacing=replacing_media)
     except NoSpeechDetected as exc:
         timings["prepare_total"] = round(time.perf_counter() - started, 3)
-        return record_manifest(manifest, result, status="no_speech", note=str(exc), timings=timings)
+        record_manifest(manifest, result, status="no_speech", note=str(exc), timings=timings)
+        return prepare_result(result)
     except Exception as exc:
         if not replacing_media:
             status = "environment_blocked" if is_environment_error(exc) else "failed"
@@ -467,9 +468,10 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         for k in ("output", "note", "error", "verified_silence", "verified_silence_sig"):
             result.pop(k, None)
     quality = tx["draft_quality"]
-    return record_manifest(manifest, result, status="prepared" if quality["usable"] else "invalid_draft",
-                           asr=tx["asr"], draft=tx["draft"], draft_quality=quality, speaker_count=tx["speaker_count"],
-                           duration=tx["duration"] or result["duration"], diarized=use_speakers, timings=timings)
+    record_manifest(manifest, result, status="prepared" if quality["usable"] else "invalid_draft",
+                    asr=tx["asr"], draft=tx["draft"], draft_quality=quality, speaker_count=tx["speaker_count"],
+                    duration=tx["duration"] or result["duration"], diarized=use_speakers, timings=timings)
+    return prepare_result(result)
 
 
 def recover(manifest: Path) -> dict[str, Any]:

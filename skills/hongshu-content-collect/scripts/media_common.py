@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 import datetime as dt
 import errno
@@ -1348,8 +1348,9 @@ def _ensure_subtitle_audio(manifest_path: Path, data: dict, work: Path, purpose:
     attempts = data.get("acquisition", {}).get("attempts", [])
     if data.get("acquisition", {}).get("blocked"):
         raise RuntimeError("本条获取已明确受限；不切换路线重试")
+    side = data.get("acquisition", {}).get("visual", {})
     nxt = _next_acquisition_route(attempts, default_first="A")
-    if nxt is None:
+    if nxt is None or side.get("outcome") == "pending" or len(attempts) + bool(side) >= 4 or any(a["outcome"] == "pending" for a in attempts):
         raise RuntimeError("四次完整获取预算已用尽")
     if nxt == "B":
         return None, {"status": "needs_media", "route": "B", "manifest": str(manifest_path), "url": data["url"], "note": f"已保留现成字幕，请走路线 B 下载同篇音频后复跑{purpose}"}
@@ -1422,12 +1423,15 @@ def acquisition(path: Path | str, action: str, route: str | None = None, outcome
     if budget.get("blocked"):
         raise RuntimeError("本条获取已明确受限；不切换路线重试")
     pending = attempts and attempts[-1]["outcome"] == "pending"
+    side = budget.get("visual", {})
+    if action in ("begin", "skip") and (side.get("outcome") == "pending" or len(attempts) + bool(side) >= 4):
+        raise RuntimeError("获取尚未结束或共享预算已用尽")
     if action == "begin":
         if pending:
             raise RuntimeError("上次获取结果未知；先核实并结束该次，不重复获取")
         if attempts and attempts[-1]["outcome"] == "success":
             raise RuntimeError("本条已取得媒体；复用现有材料")
-        if len(attempts) >= 4 or route not in ("A", "B") or sum(a.get("route") == route for a in attempts) >= 2:
+        if route not in ("A", "B") or sum(a.get("route") == route for a in attempts) >= 2:
             raise RuntimeError("四次完整获取预算已用尽或路线参数无效")
         if attempts:
             expected = _next_acquisition_route(attempts)
@@ -1797,9 +1801,118 @@ def _effective_chars(text: str, *, dedupe_loops: bool = False) -> int:
     return total
 
 
-def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcript: bool = True, *, verified_gaps: list[tuple[float, float]] | None = None, verified_silence: bool = False, duration: float | None = None) -> dict:
+def visual_cues(data):
+    path = Path(data.get("asr") or "")
+    spans, chars, hits = [], [], []
+    asr = read_json(path) if path.is_file() else {}
+    for seg in asr.get("segments", []):
+        for w in [seg] if asr.get("source") == "bilibili_subtitle" or data.get("subtitle_source") else seg.get("words") or [seg]:
+            a, b = float(w["start"]), float(w["end"])
+            if spans and a - spans[-1][1] > 1.5:
+                chars.append("|"); spans.append((a, a, False))
+            text = re.sub(r"\s+", "", w.get("word") or w.get("text", ""))
+            chars.extend(text); spans.extend([(a, b, w is seg)] * len(text))
+    for m in re.finditer(r"(截图|看屏幕|打在上面|插件名字|提示词|文案模板|看这张图|思维导图|表格|清单)|插件|目录|参数|步骤|PPT", "".join(chars), re.I):
+        a, b, coarse = spans[m.start()][0], spans[m.end()-1][1], any(x[2] for x in spans[slice(*m.span())])
+        pad = 7 if coarse else 5
+        if not hits or hits[-1]["end"] < a-pad:
+            hits.append(dict(start=max(0,a-pad), end=0, strong=False, clues=[]))
+        h = hits[-1]
+        h.update(end=max(h["end"], b+pad), strong=h["strong"] or bool(m[1]))
+        h["clues"].append(dict(term=m[0], start=a, end=b, level="segment" if coarse else "word"))
+    return sorted(hits, key=lambda h: not h["strong"])
+
+
+def visual_plan_hint(data, hits=None):
+    duration = float(data.get("duration") or 0)
+    if data["status"] == "no_speech" or data.get("audio_source_kind") or 0 < duration <= 30:
+        return "overview"
+    if _low_text_ratio(_effective_chars(checked_draft(data) or ""), duration):
+        return "overview"
+    if hits is None:
+        hits = visual_cues(data)
+    return "cues" if hits and hits[0]["strong"] else "audio"
+
+
+def prepare_result(data, **fields):
+    result = fields or data
+    if data.get("content_type", "视频") == "视频" and data.get("status") in ("prepared", "no_speech"):
+        return dict(result, visual_hint=visual_plan_hint(data))
+    return result
+
+
+def visual_binding(data):
+    return _visual_binding(data, checked_draft(data))
+
+
+def _visual_binding(data, verified_text):
+    key = work_identity(data["url"])
+    bili = key[0] == "bilibili"
+    correct = data.get("key") == f"{key[1]}-p{key[2]}" if bili else key[0] in ("douyin","xiaohongshu") and str(data.get("id")) == key[1]
+    if not correct:
+        raise ValueError("画面与作品身份不符")
+    sig = data.get("media_sig")
+    if sig and (recorded_media_evidence(data)[0] != sig or (data.get("media") and not sig.startswith(str(Path(data["media"]).resolve()) + ":"))):
+        raise ValueError("原媒体已更换")
+    sub = bili and data.get("subtitle_source")
+    draft = (data.get("draft_quality") or {}).get("draft_sha256")
+    if not (sig or sub) or (verified_text and not draft):
+        raise ValueError("缺少同篇媒体或底稿签名")
+    return dict(identity=list(key), media_sig=None if sub else sig, draft_sha256=draft, subtitle_sha256=_sha256(Path(data["asr"])) if sub else None)
+
+
+def video_parts(body, data, draft, *, verified_text=...):
+    parts, fence, name = {"": []}, "", ""
+    for line in body.splitlines():
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence + fence[0] + r"*\s*", line):
+                fence = ""
+        elif m := re.match(r" {0,3}(\x60{3,}|~{3,})", line):
+            fence = m[1]
+        elif m := re.fullmatch(r"\s*#+\s*(画面文字|作品文案|背景音频|画面补充)\s*#*\s*", line):
+            name = m[1]
+            if name in parts or not re.fullmatch(r" {0,3}##[ \t]+" + name + r"\s*", line):
+                raise ValueError("画面分区标题重复或格式错误")
+            parts[name] = []
+            continue
+        parts[name].append(line)
+    if fence:
+        raise ValueError("代码围栏未闭合")
+    mixed = len(parts) > 1
+    if mixed and not data:
+        raise ValueError("画面分区须用原任务 finalize 核验")
+    data = data or {}
+    silent = data.get("status") == "no_speech" or bool(data.get("audio_source_kind"))
+    if silent and ((draft or "").strip() or not data.get("media_sig") or (data.get("status") != "no_speech" and
+            (data.get("status") != "saved" or data["audio_source_kind"] != "no_speech" or data.get("audio_source_sig") != data["media_sig"]))):
+        raise ValueError("无口播凭证与底稿或媒体冲突")
+    v = data.get("visual") or {}
+    if mixed or silent or v:
+        if (v.get("status") != "reviewed" or not v.get("pages")
+                or v.get("binding") != (visual_binding(data) if verified_text is ... else _visual_binding(data, verified_text))
+                or not v.get("read") or v["read"] != {p: v.get("files",{}).get(p) for p in v["pages"]}
+                or not all(v["pages"].values()) or not all(v["read"].values())):
+            raise ValueError("须完成同篇画面核查")
+    if not mixed and not silent:
+        return body, False
+    p = {k: "\n".join(lines).strip() for k, lines in parts.items() if k or "".join(lines).strip()}
+    layout = ["画面文字"] + (["作品文案"] if "作品文案" in p else []) + ([] if silent else ["背景音频"])
+    if (list(p) != layout and (silent or list(p) != ["", "画面补充"])) or not all(p.values()) or (not silent and not _effective_chars(draft or "")):
+        raise ValueError("画面分区顺序、正文或音频底稿不完整")
+    audio = p.pop("", "") or p.pop("背景音频", "")
+    for value in p.values():
+        validate_reviewed_body(value, is_transcript=False)
+    return audio, True
+
+
+def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcript: bool = True, *, verified_gaps: list[tuple[float, float]] | None = None, verified_silence: bool = False, duration: float | None = None, video_manifest=None) -> dict:
     """Hard quality gate blocking garbled noise, unresolved gaps, loops, walls of text, and severe truncation."""
     text = str(body or "").strip()
+    mixed = False
+    if is_transcript:
+        text, mixed = video_parts(text.lstrip("\ufeff").strip(), video_manifest, draft_text)
+        if mixed and not text:
+            return {"reviewed_chars": len(body), "effective_chars": 0, "paragraphs": 0, "draft_effective_chars": None, "longest_unpunctuated_han": 0}
     if not text:
         raise ValueError("复核正文为空，拒绝写入")
     gap_marker = re.search(
@@ -1826,7 +1939,7 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
         raise ValueError("正文缺少有效中英文或数字内容（疑似全角符号或占位符坏稿），拒绝写入")
     if body_eff >= 80:
         eff_only = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", text)
-        if eff_only and max(eff_only.count(ch) for ch in set(eff_only)) > len(eff_only) * 0.45:
+        if eff_only and max(Counter(eff_only).values()) > len(eff_only) * 0.45:
             raise ValueError("正文单一字符占比异常过高，疑似占位符刷屏坏稿，拒绝写入")
 
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
@@ -1858,7 +1971,7 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
 
     draft_eff = _effective_chars(draft_text) if draft_text else None
     draft_base_eff = _effective_chars(draft_text, dedupe_loops=True) if draft_text else None
-    if draft_text and draft_base_eff and draft_base_eff >= 150 and body_eff < draft_base_eff * 0.78:
+    if draft_text and draft_base_eff and (mixed or draft_base_eff >= 150) and 100 * body_eff < draft_base_eff * 78:
         raise ValueError(f"成稿有效字数（{body_eff}）低于草稿去重基准（{draft_base_eff}）的 78%（{body_eff / draft_base_eff:.1%}），疑似实质删段或摘要化；请保留完整原话后再保存")
 
     draft_gaps = [(float(a), float(b)) for a, b in re.findall(r"【未覆盖\s*(\d+(?:\.\d+)?)[–-](\d+(?:\.\d+)?)s】", str(draft_text or ""))]
@@ -1924,7 +2037,8 @@ def find_existing_work(directory: Path, url: str) -> Path | None:
         if any(part.startswith(".") for part in path.relative_to(directory).parts):
             continue
         try:
-            head = path.read_text(encoding="utf-8", errors="ignore")[:6000]
+            with path.open("r", encoding="utf-8", errors="ignore") as f:
+                head = f.read(6000)
         except OSError:
             continue
         parts = re.match(r"\A---\r?\n(.*?)\r?\n---\r?\n(.*)", head, re.S)
@@ -1950,7 +2064,7 @@ def yaml_line(key: str, value) -> str:
     return f"{key}:" if value is None or value == "" else f"{key}: {json.dumps(value, ensure_ascii=False)}"
 
 
-def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False, filename_suffix: str = "", duration: float | None = None, replace_sha=None) -> dict:
+def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False, filename_suffix: str = "", duration: float | None = None, replace_sha=None, video_manifest=None) -> dict:
     """Validate reviewed body and save canonical 7-field Markdown note with readback verification."""
     if platform not in VALID_PLATFORMS:
         raise ValueError(f"平台必须为 {sorted(VALID_PLATFORMS)} 之一")
@@ -1988,7 +2102,10 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
             if retry_states.get(span) == "completed" and (sub_d / "asr.json").is_file() and (sub_d / "draft.txt").is_file():
                 checked_gaps.append(span)
 
-    stats = validate_reviewed_body(body, draft_text=draft_text, is_transcript=is_transcript, verified_gaps=checked_gaps, verified_silence=verified_silence, duration=duration)
+    if content_type == "视频":
+        is_transcript = True
+        body = body.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    stats = validate_reviewed_body(body, video_manifest=video_manifest, draft_text=draft_text, is_transcript=is_transcript, verified_gaps=checked_gaps, verified_silence=verified_silence, duration=duration)
     output_dir = Path(output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     final_title = clean_topic_title(title) if clean_title_flag else re.sub(r"\s+", " ", str(title or "")).strip()
@@ -2165,6 +2282,9 @@ def finalize_manifest_note(
     if data.get("status") in ("acquiring", "preparing", "needs_media", "failed", "environment_blocked", "invalid_draft") or (data.get("draft_quality") or {}).get("usable") is False:
         raise ValueError("当前任务未就绪或底稿质量不合格，请先核实并恢复原稿")
     draft_text = checked_draft(data)
+    if data.get("status") == "no_speech" and (not Path(data.get("media") or "").is_file() or
+            (not data.get("draft") and (manifest_path.parent / "draft.txt").is_file() and (manifest_path.parent / "draft.txt").read_bytes().strip())):
+        raise ValueError("请先核对同篇无口播原片及历史底稿")
     if data.get("status") == "prepared":
         if draft_text is None or not data.get("draft_quality"):
             raise ValueError("底稿文件或质量凭证缺失，请先重跑 prepare")
@@ -2207,10 +2327,12 @@ def finalize_manifest_note(
         tags=final_tags, body=body, output_dir=target_dir, work_id=str(data.get("id") or data.get("key") or ""),
         draft_text=draft_text, is_transcript=(content_type == "视频"), replace_path=effective_replace,
         clean_title_flag=(title_override is None), backup_dir=manifest_path.parent, verified_silence=allow_silence,
-        duration=data.get("duration"),
+        duration=data.get("duration"), video_manifest=data,
     )
     if saved["status"] != "saved":
         return saved
+    if content_type == "视频" and data.get("status") == "no_speech":
+        data.update(audio_source_kind="no_speech", audio_source_sig=cur_sig)
     if allow_silence:
         data["verified_silence"] = True
         data["verified_silence_sig"] = cur_sig
@@ -2267,8 +2389,12 @@ def run_media_cli(parser, *, partial_error=False, compact_errors=False):
         result = {"status": "environment_blocked" if blocked else "failed", "error": safe_error(exc)}
         print(json.dumps(result, ensure_ascii=False, indent=None if compact_errors else 2))
         return 2 if blocked else 1
-    print(json.dumps(result, ensure_ascii=False, indent=2))
     status = result.get("status")
+    if args.action == "finalize" and status == "saved":
+        keys = ("status", "id", "key", "url", "title", "published", "tags", "output",
+                "output_sha256", "used_entry_date", "review_stats")
+        result = {**{k: result[k] for k in keys if k in result}, "manifest": str(args.manifest)}
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     if partial_error and status == "environment_blocked":
         return 2
     return int(status in ("needs_media", "needs_image_ocr", "invalid_draft", "failed") or (partial_error and status == "partial"))
@@ -2322,11 +2448,15 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
             quality = data.get("draft_quality") or {}
             if quality.get("usable") is False:
                 issues["draft_quality"].append(item)
-            if "draft_sha256" in quality:
-                try:
-                    checked_draft(data)
-                except (ValueError, OSError):
+            video = data.get("content_type") not in ("图文", "纯文字")
+            try:
+                draft = checked_draft(data) if video or "draft_sha256" in quality else None
+            except (ValueError, OSError):
+                if "draft_sha256" in quality:
                     issues["draft_sha256"].append(item)
+                if video:
+                    issues["visual"].append(item)
+                    video = False
             output = Path(data["output"])
             raw = output.read_bytes()
             text = raw.decode("utf-8-sig").replace("\r\n", "\n")
@@ -2335,10 +2465,16 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
             _, header, body = text.split("---\n", 2)
             if [v.strip().strip("\"'") for v in re.findall(r"^平台:(.*)$", header, re.M)] != [platforms[key[0]]]:
                 issues["platform"].append(item)
-            if (data.get("content_type") not in ("图文", "纯文字")
-                    and _low_text_ratio(_effective_chars(body), data.get("duration"))
-                    and not recorded_media_evidence(data)[1]):
-                issues["low_text_ratio"].append(item)
+            if video:
+                try:
+                    audio, mixed = video_parts(body.strip().lstrip("\ufeff"), data, draft, verified_text=draft)
+                    if audio and _low_text_ratio(_effective_chars(audio), data.get("duration")) and not recorded_media_evidence(data)[1]:
+                        issues["low_text_ratio"].append(item)
+                    base = _effective_chars(draft or "", dedupe_loops=True)
+                    if audio and (mixed or base >= 150) and 100 * _effective_chars(audio) < 78 * base:
+                        issues["audio_retention"].append(item)
+                except (ValueError, OSError, KeyError, TypeError):
+                    issues["visual"].append(item)
         except (KeyError, TypeError, ValueError, AttributeError, OSError):
             counts["failed"] += 1
             issues["invalid"].append(item)
@@ -2367,7 +2503,7 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
             if keys:
                 issues[name] = sorted(keys)
     hold = defaultdict(list)
-    for reason in ("unfinished", "invalid", "sha256", "platform", "draft_sha256", "draft_quality", "doubtful", "uncovered", "low_text_ratio"):
+    for reason in ("unfinished", "invalid", "sha256", "platform", "draft_sha256", "draft_quality", "doubtful", "uncovered", "low_text_ratio", "visual", "audio_retention"):
         for entry in issues.get(reason, []):
             hold[entry if isinstance(entry, str) else entry["manifest"]].append(reason)
     stamp = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat(timespec="milliseconds")
@@ -2411,6 +2547,20 @@ def cleanup_batch(directory, apply, source_list=None, selection=None):
             continue
         if work_identity(data["url"]) in audit["issues"].get("unexpected", []):
             continue
+        v = data.get("visual") or {}
+        for rel, digest in v.get("files", {}).items():
+            if not re.fullmatch(r"visual/[0-9a-f]{12}(?:-\d+\.jpg|\.(?:mp4|mkv|webm))", rel):
+                continue
+            f = work / rel
+            if (f.is_symlink() or f.parent.is_symlink() or f.resolve() != f or not f.is_file() or f.stat().st_nlink != 1 or _sha256(f) != digest
+                    or f == Path(data.get("media") or "").resolve()
+                    or (rel not in v.get("pages", {}) if rel.endswith(".jpg") else rel != v.get("stream") or media_signature(f) != v.get("media_sig"))):
+                continue
+            if apply:
+                if manifest.is_symlink() or read_json(manifest) != data or _sha256(Path(data["output"])) != data["output_sha256"]:
+                    break
+                _trash(f)
+            files.append(str(f))
         last = ((data.get("acquisition") or {}).get("attempts") or [{}])[-1]
         sig = last.get("download_sig") if last.get("outcome") == "success" else None
         media = Path(data.get("media") or "")

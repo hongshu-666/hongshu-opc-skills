@@ -413,6 +413,8 @@ def main() -> dict:
             result["records"] = list(rows.values())
     review = result.get("selected_records", rows.values())
     result["title_review_needed"] = [{"id": row["id"], "reason": issue} for row in review if (issue := title_issue(row.get("title")))]
+    if args.command == "export" and not args.records:
+        result.pop("selected_records")
     return result
 
 

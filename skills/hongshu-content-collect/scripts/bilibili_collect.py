@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import html
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
-    media_commands, run_media_cli,
+    media_commands, prepare_result, run_media_cli, run, _sha256, work_identity,
     USER_AGENT, EnvironmentBlocked, NoSpeechDetected, _next_acquisition_route, acquisition,
     acquisition_denied, cancel_pending_acquisition, clean_topic_title, default_work_root,
     download_bilibili_audio, executable, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
@@ -24,6 +25,50 @@ from media_common import (
 )
 
 CUE_TIME_RE = re.compile(r"^(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})")
+
+
+def fetch_visual(path, folder, binding, probe):
+    data = read_json(path)
+    key, url = canonical(data["url"])
+    if key != data["key"] or list(work_identity(url)) != binding["identity"] or not float(data.get("duration") or 0) > 0:
+        raise ValueError("须先核对分 P 身份与时长")
+    budget = data.setdefault("acquisition", {"attempts":[]})
+    attempts = budget["attempts"]
+    if budget.get("blocked") or budget.get("visual") or len(attempts)>=4 or any(a["outcome"]=="pending" for a in attempts):
+        raise RuntimeError("已补取、受限、存在待核获取或预算已用尽")
+    if folder.is_symlink() or (folder := folder.resolve()) != path.resolve().parent / "visual":
+        raise ValueError("旁路视频须放入本篇画面目录")
+    folder.mkdir(exist_ok=True)
+    budget["visual"] = dict(outcome="pending")
+    write_json(path, data)
+    stem, pending = os.urandom(6).hex(), _sha256(path)
+    try:
+        row = run([executable("yt-dlp"),"--ignore-config","--no-playlist","--retries","0","--fragment-retries","0","--extractor-retries","0",
+                   "-f","bestvideo[height<=720]/bestvideo[width<=720]","-S","res:720,+size","--print","after_move:%(webpage_url)s\t%(filepath)s",
+                   "-o",folder/(stem+".%(ext)s"),url]).stdout.strip()
+        origin, f = row.split("\t")
+        f = Path(f)
+        if work_identity(origin) != work_identity(url) or f.parent != folder or f.resolve()!=f or f.stem!=stem or f.suffix not in (".mp4",".webm",".mkv"):
+            raise ValueError("旁路流与本篇不符")
+        t = probe(f)
+        if not t or abs(t["duration"]-float(data["duration"])) > max(3.0, float(data["duration"])*0.05):
+            raise ValueError("旁路视频轨或时长不符")
+        rel = "visual/"+f.name
+        data["visual"] = dict(binding=binding,stream=rel,media_sig=media_signature(f),files={rel:_sha256(f)},status="pending_review")
+    except Exception as exc:
+        if is_environment_error(exc) or isinstance(exc, OSError):
+            budget.pop("visual")
+        else:
+            budget["blocked"] = acquisition_denied(exc) or acquisition_denied(exc,True)
+            budget["visual"]["outcome"] = "denied" if budget["blocked"] else "failed"
+        raise
+    else:
+        budget["visual"]["outcome"] = "success"
+        return f, t
+    finally:
+        if _sha256(path) != pending:
+            raise RuntimeError("任务已变化，停止登记")
+        write_json(path, data)
 
 
 def resolve_short_url(url: str) -> str:
@@ -186,9 +231,9 @@ def prepare_one(
             if old.get("status") == "saved" and Path(old.get("output", "")).is_file():
                 return {"status": "saved", "url": url, "output": old["output"], "reused": True}
             if old.get("status") == "prepared" and Path(old.get("draft", "")).is_file() and (not speakers or old.get("diarized")):
-                return {"status": "prepared", "url": url, "manifest": str(manifest), "draft": old["draft"], "reused": True}
+                return prepare_result(old, status="prepared", url=url, manifest=str(manifest), draft=old["draft"], reused=True)
             if old.get("status") == "no_speech":
-                return old
+                return prepare_result(old)
 
         sub_hit = None
         if subtitle_override is not None and not speakers and not has_local_media:
@@ -278,11 +323,11 @@ def prepare_one(
                 tx = transcribe_and_merge(media, work, speakers=speakers, expected_duration=exp_dur, replacing=replacing_media, reuse_asr=reuse_sub)
             except NoSpeechDetected as exc:
                 raw_title = str(info.get("title") or key)
-                record_manifest(manifest, read_json(manifest), status="no_speech",
-                                **_work_metadata(key, url, info, raw_title, clean_topic_title(raw_title) or raw_title),
-                                media=str(media), media_sig=media_signature(media), output_dir=str(output_root),
-                                note=str(exc), timings=timings)
-                return {"status": "no_speech", "url": url, "manifest": str(manifest), "note": str(exc)}
+                data = record_manifest(manifest, read_json(manifest), status="no_speech",
+                                       **_work_metadata(key, url, info, raw_title, clean_topic_title(raw_title) or raw_title),
+                                       media=str(media), media_sig=media_signature(media), output_dir=str(output_root),
+                                       note=str(exc), timings=timings)
+                return prepare_result(data, status="no_speech", url=url, manifest=str(manifest), note=str(exc))
             timings.update(tx["timings"])
             if tx["replaced_invalid"]:
                 return {"status": "invalid_draft", "url": url, "manifest": str(manifest), "attempted_media": str(media), "invalid_draft": tx["invalid_draft"], "draft_quality": tx["draft_quality"], "timings": timings}
@@ -306,7 +351,9 @@ def prepare_one(
             "asr": asr_str, "output_dir": str(output_root), "started_at_epoch": started, "timings": timings,
         }
         write_json(manifest, data)
-        return {"status": data["status"], "url": url, "manifest": str(manifest), "draft": str(draft), "subtitle_source": subtitle_source or None, "multi_speaker_hint": data["multi_speaker_hint"], "draft_quality": quality, "timings": timings}
+        return prepare_result(data, status=data["status"], url=url, manifest=str(manifest), draft=str(draft),
+                              subtitle_source=subtitle_source or None, multi_speaker_hint=data["multi_speaker_hint"],
+                              draft_quality=quality, timings=timings)
     except Exception as exc:
         if is_environment_error(exc):
             raise EnvironmentBlocked(safe_error(exc)) from None
