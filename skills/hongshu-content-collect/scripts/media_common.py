@@ -515,7 +515,6 @@ def safe_error(exc: Exception) -> str:
 
 
 def work_identity(url: str) -> tuple[str, ...]:
-    """Return canonical platform + ID tuple for supported work URLs."""
     u = urlsplit(str(url).replace("&amp;", "&"))
     if u.scheme not in ("http", "https"):
         raise ValueError("仅接受作品网页链接")
@@ -634,7 +633,6 @@ def readable_model_file(path: Path) -> None:
 
 
 def check_speaker_files(runtime: dict) -> dict:
-    """Read Community-1 config in its own environment without loading model weights."""
     code = r"""import json,sys,yaml
 from pathlib import Path
 root=Path(sys.argv[1]).resolve()
@@ -668,7 +666,6 @@ print(json.dumps({'path':str(root),'config_references':'checked','files':[str(p)
 
 
 def speaker_ready_hint(runtime: dict) -> bool:
-    """Lightweight non-blocking check whether optional diarization runtime is configured."""
     if not Path(runtime["speaker_python"]).is_file() or not (Path(runtime["speaker_model"]) / "config.yaml").is_file():
         return False
     try:
@@ -1192,7 +1189,6 @@ def run_asr(media: Path, work: Path, lookup=executable, *, recovery=False, bypas
 
 
 def run_clip_asr(media: Path, work: Path, start: float, end: float, lookup=executable) -> tuple[Path, Path, float]:
-    """Slice [start, end] to 16kHz wav, transcribe, shift timestamps to absolute media seconds, and write draft.txt."""
     clip = work / "clip.wav"
     run([lookup("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", "-ss", str(start), "-i", str(media), "-t", str(end - start), "-vn", "-ac", "1", "-ar", "16000", str(clip)])
     asr_path, seconds = run_asr(clip, work, lookup, bypass_vad=True)
@@ -1247,7 +1243,6 @@ def diarize(media: Path | str, work: Path | str) -> dict:
 
 
 def merge_transcript(asr: dict, rows: list | None = None, duration: float | None = None) -> tuple[str, int]:
-    """Merge ASR segments with optional diarization turns."""
     if not str(asr.get("text") or "").strip() or not asr.get("segments"):
         raise NoSpeechDetected("没有可用口播；若为无口播画面视频，请按画面原字录入并注明无口播")
 
@@ -1343,7 +1338,6 @@ def download_bilibili_audio(url: str, work: Path, *, save_info: bool = False) ->
 
 
 def _ensure_subtitle_audio(manifest_path: Path, data: dict, work: Path, purpose: str) -> tuple[Path | None, dict | None]:
-    """Download audio on demand when a Bilibili subtitle-lane item later needs diarization or excerpt retry."""
     if not (data.get("subtitle_source") and data.get("url")):
         raise RuntimeError(f"缺少已保存的媒体文件，无法{purpose}")
     attempts = data.get("acquisition", {}).get("attempts", [])
@@ -1372,7 +1366,6 @@ def _ensure_subtitle_audio(manifest_path: Path, data: dict, work: Path, purpose:
 
 
 def diarize_existing(manifest_path: Path) -> dict:
-    """Run optional speaker diarization on an already-prepared item without re-downloading or re-running ASR."""
     started = time.perf_counter()
     manifest_path = manifest_path.resolve()
     data = read_json(manifest_path)
@@ -1413,7 +1406,6 @@ def diarize_existing(manifest_path: Path) -> dict:
 
 
 def acquisition(path: Path | str, action: str, route: str | None = None, outcome: str | None = None, detail: str = "", media: Path | str | None = None, info: dict | None = None, *, fetched=None) -> dict:
-    """Persist complete attempts in this item's authoritative source/manifest (supports B-first BABA and legacy ABAB)."""
     path = Path(path)
     if not path.is_file() and action in ("begin", "skip"):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1476,7 +1468,6 @@ def cancel_pending_acquisition(path: Path):
 
 
 def acquisition_denied(exc: Exception | str, unauthenticated_cli: bool = False) -> bool:
-    """Distinguish explicit platform content denial from unauthenticated CLI 403/login or local FS permission errors."""
     if isinstance(exc, PermissionError):
         return False
     detail = str(getattr(exc, "stderr", "") or exc)
@@ -1486,7 +1477,6 @@ def acquisition_denied(exc: Exception | str, unauthenticated_cli: bool = False) 
 
 
 def probe_media(path: Path, *, require_audio: bool = False, expected_duration: float | None = None, strict_duration: bool = False) -> dict:
-    """Validate decoded media streams and optional player duration consistency."""
     meta = json.loads(run([executable("ffprobe"), "-v", "error", "-show_entries", "format=duration", "-show_entries", "stream=codec_type,codec_name,duration", "-of", "json", str(path)]).stdout)
     streams = meta.get("streams") or []
     types = [s.get("codec_type") for s in streams]
@@ -1506,7 +1496,6 @@ def probe_media(path: Path, *, require_audio: bool = False, expected_duration: f
 
 
 def fetch_verified_media(urls: str | list[str], platform: str, output: Path, state_path: Path | None = None, route: str | None = "auto", timeout: int = 180, *, require_audio: bool = False, expected_duration: float | None = None, attributed_urls: set[str] | None = None, info_json: Path | None = None) -> dict:
-    """Immediately download a browser-verified media stream with standard platform headers and ffprobe verification."""
     if platform not in PLATFORM_REFERERS:
         raise ValueError(f"platform 必须为 {sorted(PLATFORM_REFERERS)} 之一")
     raw_list = [urls] if isinstance(urls, str) else list(urls or [])
@@ -1605,7 +1594,6 @@ _RADICALS.update(str.maketrans("⺅⺉⺊⺖⺘⺜⺝⺡⺣⺦⺨⺫⺭⺰⺲⺹
 
 
 def clean_topic_title(raw: str) -> str:
-    """Strip trailing hashtags/@mentions and platform bots while keeping inline @person names."""
     text = re.sub(r"\s+", " ", CONTROL_WS_RE.sub("", html.unescape(str(raw or "")))).strip().translate(_RADICALS)
     if not text:
         return ""
@@ -1896,6 +1884,12 @@ def video_parts(body, data, draft, *, verified_text=..., check_punctuation=False
                 or not v.get("read") or v["read"] != {p: v.get("files",{}).get(p) for p in v["pages"]}
                 or not all(v["pages"].values()) or not all(v["read"].values())):
             raise ValueError("须完成同篇画面核查")
+    elif (check_punctuation and data.get("status") == "prepared"
+            and not (data.get("subtitle_source") and not data.get("media"))
+            and visual_plan_hint(data, hits=[]) == "overview"):
+        mp = Path(data["media"]) if data.get("media") else None
+        if (mp and mp.is_file() and "video" in probe_media(mp)["streams"]) or (data.get("media_sig") and not (mp and mp.is_file())):
+            raise ValueError("须完成同篇画面核查")
     if not mixed and not silent:
         return body, False
     p = {k: "\n".join(lines).strip() for k, lines in parts.items() if k or "".join(lines).strip()}
@@ -1909,7 +1903,6 @@ def video_parts(body, data, draft, *, verified_text=..., check_punctuation=False
 
 
 def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcript: bool = True, *, verified_gaps: list[tuple[float, float]] | None = None, verified_silence: bool = False, duration: float | None = None, video_manifest=None) -> dict:
-    """Hard quality gate blocking garbled noise, unresolved gaps, loops, walls of text, and severe truncation."""
     text = str(body or "").strip()
     mixed = False
     if is_transcript:
@@ -1923,9 +1916,7 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
         text,
     )
     if gap_marker:
-        raise ValueError(
-            f"正文残留未核实的空档或缺失标记（{gap_marker.group(0)}）；请调 retry-excerpt 核对该时段（确系纯音乐/停顿可删标记，确有口播请补齐；若原音大段损坏缺失请停止写入正式库并单列报告）"
-        )
+        raise ValueError(f"正文残留未核实的空档或缺失标记（{gap_marker.group(0)}）；请调 retry-excerpt 核对该时段（确系纯音乐/停顿可删标记，确有口播请补齐；若原音大段损坏缺失请停止写入正式库并单列报告）")
     bad_repl = text.count("\ufffd")
     if bad_repl > 3 or bad_repl * 20 > len(text):
         raise ValueError(f"正文包含过多替换符（{bad_repl} 处），疑似坏稿，拒绝写入")
@@ -1952,10 +1943,7 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
             p_len = len(re.sub(r"\s+", "", para))
             if p_len > 900:
                 raise ValueError(f"第 {idx} 段达 {p_len} 字，超出单段 900 字上限；请按完整话题与论点自然分段")
-            spans = re.sub(
-                r'https?://[^\s<>“”"。，！？、；：（）【】\u3400-\u9fff]+',
-                lambda match: " 链接." if match[0].endswith(".") else " 链接 ", para, flags=re.I,
-            )
+            spans = re.sub(r'https?://[^\s<>“”"。，！？、；：（）【】\u3400-\u9fff]+', lambda m: " 链接." if m[0].endswith(".") else " 链接 ", para, flags=re.I)
             spans = re.sub(r"(?<=\d)[.,](?=\d)", "_", spans)
             for sent in re.split(r"[。！？!?]+|\.(?=\s|$|[\x22\x27”’）)\]])", spans):
                 s = re.sub(r"\s+", "", sent)
@@ -1993,9 +1981,7 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
                 unverified.append((ga, gb))
         if unverified:
             ga, gb = unverified[0]
-            raise ValueError(
-                f"草稿存在长空档（{ga:.1f}–{gb:.1f}s）缺少覆盖该时段的有效补转记录；请先调 retry-excerpt --clip {ga:.1f} {gb:.1f} 核实，若确系纯配乐/静音可在 finalize 加 --verified-silence 登记放行"
-            )
+            raise ValueError(f"草稿存在长空档（{ga:.1f}–{gb:.1f}s）缺少覆盖该时段的有效补转记录；请先调 retry-excerpt --clip {ga:.1f} {gb:.1f} 核实，若确系纯配乐/静音可在 finalize 加 --verified-silence 登记放行")
 
     if is_transcript and not verified_silence and (warning := _low_text_ratio(body_eff, duration)):
         raise ValueError(f"{warning}：请复核原音或画面并补齐口播，确认所有空档及全篇均无遗漏口播后，才可带 --verified-silence 保存")
@@ -2004,33 +1990,43 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
             "paragraphs": len(paragraphs), "longest_unpunctuated_han": longest_unpunctuated_han}
 
 
-def normalize_published_date(raw: str | int | float | None, *, allow_edited: bool = False) -> tuple[str, dt.date, bool]:
-    """Return (frontmatter_value, filename_date, used_entry_date)."""
-    today = dt.datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    if raw is None or str(raw).strip() == "":
+def normalize_published_date(raw: str | int | float | None, *, allow_edited: bool = False, anchor_epoch: float | None = None) -> tuple[str, dt.date, bool]:
+    tz, orig = ZoneInfo("Asia/Shanghai"), str(raw).strip() if raw is not None else ""
+    today = dt.datetime.now(tz).date()
+    if not orig or (orig.startswith("编辑于") and not allow_edited):
         return "", today, True
-    text = str(raw).strip()
-    if re.match(r"^编辑于(?:\s|$)", text):
-        if not allow_edited:
-            return "", today, True
-        text = re.sub(r"^编辑于\s*", "", text).strip()
-    else:
-        text = re.sub(r"^发布于\s*", "", text).strip()
-    m_date = re.match(r"^(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}-\d{1,2})(?:\s+[\u4e00-\u9fa5A-Za-z]+)?$", text)
-    if m_date:
-        text = m_date.group(1)
+    prefix_re = r"^(?:编辑于|发布于)\s*" if allow_edited else r"^发布于\s*"
+    text = re.sub(r"\s+[\u4e00-\u9fa5A-Za-z]+$", "", re.sub(prefix_re, "", orig)).strip()
+    def _epoch(v):
+        try:
+            s = float(v)
+            s = s / 1000 if s >= 1e11 else s
+            return dt.datetime.fromtimestamp(s, tz) if 946684800 <= s <= 4102444800 else None
+        except (TypeError, ValueError, OSError, OverflowError):
+            return None
     if re.fullmatch(r"\d+(?:\.\d+)?", text) and len(text.split(".")[0]) >= 9:
-        stamp = dt.datetime.fromtimestamp(float(text), ZoneInfo("Asia/Shanghai")).date()
-        return stamp.isoformat(), stamp, False
+        dtv = _epoch(text)
+        return (dtv.date().isoformat(), dtv.date(), False) if dtv else (text or orig, today, True)
     if re.fullmatch(r"\d{8}", text):
         text = f"{text[:4]}-{text[4:6]}-{text[6:8]}"
     try:
-        parsed = dt.datetime.fromisoformat(text)
-        if parsed.tzinfo is not None:
-            parsed = parsed.astimezone(ZoneInfo("Asia/Shanghai"))
-        return parsed.date().isoformat(), parsed.date(), False
-    except ValueError:
-        return text, today, True
+        if m := re.fullmatch(r"(\d{2}|\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", text):
+            d = dt.date(int(m[1]) + (2000 if len(m[1]) == 2 else 0), int(m[2]), int(m[3]))
+            return d.isoformat(), d, False
+        if allow_edited and (anchor := _epoch(anchor_epoch)):
+            ad = anchor.date()
+            if m := re.fullmatch(r"刚刚|(\d+)\s*(秒|分钟|小时|天)前|(今天|昨天|前天)(?:\s+\d{1,2}:\d{2})?", text):
+                d = (ad - dt.timedelta(days={"今天": 0, "昨天": 1, "前天": 2}[m[3]]) if m[3]
+                     else (anchor - dt.timedelta(**{{"秒": "seconds", "分钟": "minutes", "小时": "hours", "天": "days"}[m[2]]: int(m[1])})).date() if m[1] else ad)
+                return d.isoformat(), d, False
+            if m := re.fullmatch(r"(\d{1,2})-(\d{1,2})", text):
+                d = dt.date(ad.year, int(m[1]), int(m[2]))
+                return (d.isoformat(), d, False) if d <= ad else (text or orig, today, True)
+        p = dt.datetime.fromisoformat(text)
+        d = (p.astimezone(tz) if p.tzinfo else p).date()
+        return d.isoformat(), d, False
+    except (ValueError, OverflowError):
+        return text or orig, today, True
 
 
 def find_existing_work(directory: Path, url: str) -> Path | None:
@@ -2067,14 +2063,13 @@ def yaml_line(key: str, value) -> str:
     return f"{key}:" if value is None or value == "" else f"{key}: {json.dumps(value, ensure_ascii=False)}"
 
 
-def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False, filename_suffix: str = "", duration: float | None = None, replace_sha=None, video_manifest=None) -> dict:
-    """Validate reviewed body and save canonical 7-field Markdown note with readback verification."""
+def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False, filename_suffix: str = "", duration: float | None = None, replace_sha=None, video_manifest=None, anchor_epoch: float | None = None) -> dict:
     if platform not in VALID_PLATFORMS:
         raise ValueError(f"平台必须为 {sorted(VALID_PLATFORMS)} 之一")
     if content_type not in ("视频", "图文"):
         raise ValueError("内容类型只用 视频 或 图文")
     raw_tags = [str(t).strip() for t in (tags or [])]
-    clean_tags = list(dict.fromkeys(p.strip() for t in raw_tags for p in re.split(r"[,，、]", t) if p.strip()))
+    clean_tags = list(dict.fromkeys(p.strip() for t in raw_tags for p in re.split(r"[,，、/／]", t) if p.strip()))
     if not all(raw_tags) or not 1 <= len(clean_tags) <= 2:
         raise ValueError("按正文提供 1–2 个非空主题 tags")
 
@@ -2089,8 +2084,7 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
                 cur_sig, stored_silence = recorded_media_evidence(mdata)
                 for item in mdata.get("excerpt_retries") or []:
                     if "start" in item and "end" in item and str(item.get("media_sig") or "") == cur_sig:
-                        key_span = (float(item["start"]), float(item["end"]))
-                        retry_states[key_span] = str(item.get("status") or "")
+                        retry_states[(float(item["start"]), float(item["end"]))] = str(item.get("status") or "")
                 if stored_silence:
                     verified_silence = True
             except Exception:
@@ -2110,7 +2104,7 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
     output_dir = Path(output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     final_title = clean_topic_title(title) if clean_title_flag else re.sub(r"\s+", " ", str(title or "")).strip()
-    pub_value, fname_date, used_entry_date = normalize_published_date(published, allow_edited=(platform == "小红书"))
+    pub_value, fname_date, used_entry_date = normalize_published_date(published, allow_edited=(platform == "小红书"), anchor_epoch=anchor_epoch)
     if platform == "抖音":
         author = clean_douyin_author(author)
     values = (pub_value, platform, url, str(author or ""), like_count, content_type)
@@ -2168,7 +2162,6 @@ def transcribe_and_merge(
     media: Path, work: Path, *, speakers: bool = False, expected_duration: float | None = None,
     replacing: bool = False, reuse_asr: Path | None = None,
 ) -> dict:
-    """Shared ASR + optional queued diarization + quality-gated atomic staging across video platforms."""
     asr_work = (work / ".replace-staging") if replacing else work
     if replacing:
         shutil.rmtree(asr_work, ignore_errors=True)
@@ -2226,7 +2219,6 @@ def transcribe_and_merge(
 
 
 def shared_retry_excerpt(manifest_path: Path, start: float, end: float) -> dict:
-    """Slice and re-transcribe [start, end] with completion and media_sig tracking in manifest.json."""
     started = time.perf_counter()
     manifest_path = manifest_path.resolve()
     data = read_json(manifest_path)
@@ -2270,18 +2262,18 @@ def finalize_manifest_note(
     tags: list[str] | None = None, title_override: str | None = None,
     published_override: str | None = None, verified_silence: bool = False, replace_path: Path | None = None,
 ) -> dict:
-    """Shared finalize wrapper across Douyin, Bilibili, and Xiaohongshu."""
     started = time.perf_counter()
     data = read_json(manifest_path)
-    if data.get("status") == "needs_image_ocr":
+    status = data.get("status")
+    if status == "needs_image_ocr":
         raise ValueError("图文尚未核齐，按原图序补齐 image_texts 后重跑 prepare")
-    if data.get("status") in ("acquiring", "preparing", "needs_media", "failed", "environment_blocked", "invalid_draft") or (data.get("draft_quality") or {}).get("usable") is False:
+    if status in ("acquiring", "preparing", "needs_media", "failed", "environment_blocked", "invalid_draft") or (data.get("draft_quality") or {}).get("usable") is False:
         raise ValueError("当前任务未就绪或底稿质量不合格，请先核实并恢复原稿")
     draft_text = checked_draft(data)
-    if data.get("status") == "no_speech" and (not Path(data.get("media") or "").is_file() or
+    if status == "no_speech" and (not Path(data.get("media") or "").is_file() or
             (not data.get("draft") and (manifest_path.parent / "draft.txt").is_file() and (manifest_path.parent / "draft.txt").read_bytes().strip())):
         raise ValueError("请先核对同篇无口播原片及历史底稿")
-    if data.get("status") == "prepared":
+    if status == "prepared":
         if draft_text is None or not data.get("draft_quality"):
             raise ValueError("底稿文件或质量凭证缺失，请先重跑 prepare")
         if data.get("content_type") == "图文" and (expected := image_count(data)):
@@ -2299,6 +2291,8 @@ def finalize_manifest_note(
         raw_pub = published_override
     elif data.get("date_kind") == "edited" and platform != "小红书":
         raw_pub = ""
+    elif platform == "小红书" and data.get("date_kind") == "published" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(data.get("published") or "").strip()):
+        raw_pub = data["published"].strip()
     else:
         raw_pub = data.get("date") if data.get("date") is not None else (data.get("published") or data.get("published_display") or "")
     like_val = data.get("like_count", data.get("likes", ""))
@@ -2323,17 +2317,15 @@ def finalize_manifest_note(
         tags=final_tags, body=body, output_dir=target_dir, work_id=str(data.get("id") or data.get("key") or ""),
         draft_text=draft_text, is_transcript=(content_type == "视频"), replace_path=effective_replace,
         clean_title_flag=(title_override is None), backup_dir=manifest_path.parent, verified_silence=allow_silence,
-        duration=data.get("duration"), video_manifest=data,
+        duration=data.get("duration"), video_manifest=data, anchor_epoch=data.get("started_at_epoch"),
     )
     if saved["status"] != "saved":
         return saved
     if content_type == "视频" and data.get("status") == "no_speech":
         data.update(audio_source_kind="no_speech", audio_source_sig=cur_sig)
     if allow_silence:
-        data["verified_silence"] = True
-        data["verified_silence_sig"] = cur_sig
-    data.update(status="saved", url=url, output_dir=str(target_dir))
-    data.update((k, saved[k]) for k in ("output", "title", "published", "tags", "output_sha256"))
+        data.update(verified_silence=True, verified_silence_sig=cur_sig)
+    data.update(status="saved", url=url, output_dir=str(target_dir), **{k: saved[k] for k in ("output", "title", "published", "tags", "output_sha256")})
     data.pop("replace_sha256", None)
     timings = data.setdefault("timings", {})
     timings["finalize"] = round(time.perf_counter() - started, 3)
@@ -2366,13 +2358,14 @@ def media_commands(sub, finish, *, downloader=False, published=False):
     diarize.set_defaults(run_action=lambda a: diarize_existing(a.manifest))
     retry.add_argument("--clip", type=float, nargs=2, required=True, metavar=("START", "END"))
     retry.set_defaults(run_action=lambda a: shared_retry_excerpt(a.manifest, *a.clip))
-    finalize.add_argument("--reviewed", type=Path, required=True)
-    finalize.add_argument("--output-dir")
-    finalize.add_argument("--tags", nargs="+")
-    finalize.add_argument("--title")
-    finalize.add_argument("--verified-silence", action="store_true")
+    add = finalize.add_argument
+    add("--reviewed", type=Path, required=True)
+    add("--output-dir")
+    add("--tags", nargs="+")
+    add("--title")
+    add("--verified-silence", action="store_true")
     if published:
-        finalize.add_argument("--published")
+        add("--published")
     finalize.set_defaults(run_action=finish)
 
 
@@ -2397,7 +2390,6 @@ def run_media_cli(parser, *, partial_error=False, compact_errors=False):
 
 
 def audit_batch(directory: Path, source_list=None, selection=None, *, audited=None) -> dict:
-    """Read existing per-work receipts only. Parallel stage durations are not a batch clock."""
     from source_list import load_table, note_url
     from account_data import PLATFORMS
     platforms = {**PLATFORMS, "weixin": "微信公众号", "weixin-short": "微信公众号",
@@ -2576,48 +2568,45 @@ def cleanup_batch(directory, apply, source_list=None, selection=None):
 def _cli_main() -> int:
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command")
+    add = parser.add_argument
+    add("command")
     exit_code = 0
     if command == "acquisition":
-        parser.add_argument("action", choices=("begin", "finish", "skip"))
-        parser.add_argument("path", type=Path)
-        parser.add_argument("--route", choices=("A", "B"))
-        parser.add_argument("--outcome", choices=("success", "failed", "denied"))
-        parser.add_argument("--detail", default="")
-        parser.add_argument("--media", type=Path)
-        parser.add_argument("--info-json", type=Path)
+        add("action", choices=("begin", "finish", "skip"))
+        add("path", type=Path)
+        add("--route", choices=("A", "B"))
+        add("--outcome", choices=("success", "failed", "denied"))
+        add("--detail", default="")
+        add("--media", type=Path)
+        add("--info-json", type=Path)
         args = parser.parse_args()
-        result = acquisition(args.path, args.action, args.route, args.outcome, args.detail, args.media, read_json(args.info_json) if args.info_json else None, fetched=False)
-        result = result["acquisition"]
-
+        result = acquisition(args.path, args.action, args.route, args.outcome, args.detail, args.media, read_json(args.info_json) if args.info_json else None, fetched=False)["acquisition"]
     elif command == "fetch-media":
-        parser.add_argument("--url", action="append", required=True)
-        parser.add_argument("--platform", choices=tuple(sorted(PLATFORM_REFERERS)), required=True)
-        parser.add_argument("--output", type=Path, required=True)
-        parser.add_argument("--state", type=Path)
-        parser.add_argument("--info-json", type=Path)
-        parser.add_argument("--route", choices=("A", "B", "auto"), default="auto")
-        parser.add_argument("--timeout", type=int, default=180)
-        parser.add_argument("--require-audio", action="store_true")
-        parser.add_argument("--expected-duration", type=float)
+        add("--url", action="append", required=True)
+        add("--platform", choices=tuple(sorted(PLATFORM_REFERERS)), required=True)
+        add("--output", type=Path, required=True)
+        add("--state", type=Path)
+        add("--info-json", type=Path)
+        add("--route", choices=("A", "B", "auto"), default="auto")
+        add("--timeout", type=int, default=180)
+        add("--require-audio", action="store_true")
+        add("--expected-duration", type=float)
         args = parser.parse_args()
         result = fetch_verified_media(args.url, args.platform, args.output, args.state, args.route, args.timeout, require_audio=args.require_audio, expected_duration=args.expected_duration, info_json=args.info_json)
-
     elif command in ("audit-batch", "cleanup-batch"):
         if command == "cleanup-batch":
-            parser.add_argument("--apply", action="store_true")
-        parser.add_argument("--dir", type=Path, required=True)
-        parser.add_argument("--source-list", type=Path)
-        parser.add_argument("--selection", type=Path)
+            add("--apply", action="store_true")
+        add("--dir", type=Path, required=True)
+        add("--source-list", type=Path)
+        add("--selection", type=Path)
         args = parser.parse_args()
         result = (cleanup_batch(args.dir, args.apply, args.source_list, args.selection)
                   if command == "cleanup-batch" else audit_batch(args.dir, args.source_list, args.selection))
-
     elif command == "save-note":
-        parser.add_argument("--meta", type=Path, required=True)
-        parser.add_argument("--body", type=Path, required=True)
-        parser.add_argument("--output-dir", type=Path, required=True)
-        parser.add_argument("--verified-silence", action="store_true")
+        add("--meta", type=Path, required=True)
+        add("--body", type=Path, required=True)
+        add("--output-dir", type=Path, required=True)
+        add("--verified-silence", action="store_true")
         args = parser.parse_args()
         meta = read_json(args.meta)
         work_identity(meta["url"])
@@ -2632,20 +2621,19 @@ def _cli_main() -> int:
             verified_silence=args.verified_silence or recorded_media_evidence(meta)[1], duration=meta.get("duration"),
             filename_suffix=str(meta.get("filename_suffix") or ""),
         )
-
     elif command == "env":
-        parser.add_argument("action", choices=("status", "check", "mark-ready", "browser-launcher"))
-        parser.add_argument("--agent", default="")
-        parser.add_argument("--output-dir", type=Path)
-        parser.add_argument("--smoke", action="store_true")
-        parser.add_argument("--speakers", action="store_true")
-        parser.add_argument("--browser-proof", type=Path)
-        parser.add_argument("--asr-proof", type=Path)
-        parser.add_argument("--reuse-machine-asr", action="store_true")
-        parser.add_argument("--reuse-machine-browser", action="store_true")
-        parser.add_argument("--chrome", default="")
-        parser.add_argument("--node", default="")
-        parser.add_argument("--launch", action="store_true")
+        add("action", choices=("status", "check", "mark-ready", "browser-launcher"))
+        add("--agent", default="")
+        add("--output-dir", type=Path)
+        add("--smoke", action="store_true")
+        add("--speakers", action="store_true")
+        add("--browser-proof", type=Path)
+        add("--asr-proof", type=Path)
+        add("--reuse-machine-asr", action="store_true")
+        add("--reuse-machine-browser", action="store_true")
+        add("--chrome", default="")
+        add("--node", default="")
+        add("--launch", action="store_true")
         args = parser.parse_args()
         if args.action == "status":
             result = env_status(args.agent or None)

@@ -644,20 +644,27 @@ function playerEvidence(platform, targetHost, expectedId) {
             }
             return '';
         };
-        const rawTitle = firstText('#detail-title', '.note-content .title', 'h1') || document.title.replace(/\s*[-_|｜]\s*小红书\s*$/, '').trim();
+        const shanghaiDate = v => {
+            const n = Number(v), ms = n >= 1e11 ? n : n * 1000;
+            if (!Number.isFinite(ms) || ms < 946684800000 || ms > 4102444800000) return '';
+            const p = Object.fromEntries(new Intl.DateTimeFormat('en', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'}).formatToParts(ms).map(x => [x.type, x.value]));
+            return `${p.year}-${p.month}-${p.day}`;
+        };
+        const docTitle = document.title.replace(/\s*[-_|｜]\s*小红书\s*$/, '').trim();
+        const rawTitle = firstText('#detail-title', '.note-content .title', 'h1') || String(note?.title || '').trim() || (/^小红书(?:\s*[-_|｜]\s*(?:你的生活兴趣社区|标记我的生活))?$/.test(docTitle) ? '' : docTitle);
         if (rawTitle) meta.title = rawTitle;
         const desc = firstText('#detail-desc', '.note-content .desc');
         if (desc) meta.text = desc;
         const author = firstText('.author-wrapper .username', '.author-container .username', '.user-info .username');
         if (author) meta.author = author;
         const pubRaw = firstText('.bottom-container .date', '.note-content .date');
-        if (pubRaw) {
-            meta.published_display = pubRaw;
-            const isEdited = /^编辑于(?:\s|$)/.test(pubRaw);
-            const stripped = pubRaw.replace(/^(?:编辑于|发布于)\s*/, '').trim();
-            const dm = /^(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}-\d{1,2})(?:\s+[\u4e00-\u9fa5A-Za-z]+)?$/.exec(stripped);
+        if (pubRaw) meta.published_display = pubRaw;
+        const pubTime = shanghaiDate(note?.time), editTime = !pubTime && shanghaiDate(note?.lastUpdateTime);
+        if (pubTime || editTime) Object.assign(meta, {published: pubTime || editTime, date_kind: pubTime ? 'published' : 'edited'});
+        else if (pubRaw) {
+            const dm = /^((?:\d{4}|\d{2})[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}-\d{1,2})(?:\s+[\u4e00-\u9fa5A-Za-z]+)?$/.exec(pubRaw.replace(/^(?:编辑于|发布于)\s*/, '').trim());
             if (dm) meta.published = dm[1];
-            meta.date_kind = isEdited ? 'edited' : (dm ? 'published' : 'unknown');
+            meta.date_kind = /^编辑于(?:\s|$)/.test(pubRaw) ? 'edited' : (dm ? 'published' : 'unknown');
         }
         const likes = metric(firstText('.engage-bar .like-wrapper .count', '.interact-container .like-wrapper .count', '.engage-bar-container .like-wrapper .count')) || metric(note?.interactInfo?.likedCount);
         if (likes) meta.like_count = likes;

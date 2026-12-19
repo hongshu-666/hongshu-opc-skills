@@ -79,16 +79,13 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
         source_path = state
     else:
         work = _resolve_work_dir(source_path, output_dir, data["id"], work_dir, data)
+    def _fail(msg): return {"status": "failed", "source": str(source_path), "error": msg}
     raw_pub_disp = str(data.get("published_display") or data.get("published") or "").strip()
+    date_rank = lambda d: (2 if d.get("date_kind") == "published" else 1) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(d.get("published") or "").strip()) else 0
     if raw_pub_disp:
         data.setdefault("published_display", raw_pub_disp)
-        if data.get("date_kind") == "edited" or re.match(r"^编辑于(?:\s|$)", raw_pub_disp):
+        if date_rank(data) < 2 and (data.get("date_kind") == "edited" or raw_pub_disp.startswith("编辑于")):
             data["date_kind"] = "edited"
-        if not str(data.get("published") or "").strip() or re.match(r"^(?:编辑于|发布于)(?:\s|$)", str(data.get("published") or "").strip()):
-            stripped = re.sub(r"^(?:编辑于|发布于)\s*", "", raw_pub_disp).strip()
-            m_d = re.match(r"^(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}-\d{1,2})(?:\s+[\u4e00-\u9fa5A-Za-z]+)?$", stripped)
-            if m_d:
-                data["published"] = m_d.group(1)
     existing = find_existing_work(output_dir, data["url"])
     replace = replacement(data, existing)
     if existing and not replace:
@@ -121,8 +118,11 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
             if not moved and previous.get("status") == "saved" and Path(previous.get("output", "")).is_file():
                 return {"status": "existing_needs_format_review", "output": previous["output"]}
             if not expected and previous.get("status") == "prepared" and Path(previous.get("draft", "")).is_file():
+                updates = {k: data[k] for k in ("published", "date_kind", "published_display") if data.get(k) not in (None, "")} if date_rank(data) > date_rank(previous) else {}
                 if replace and not previous.get("replace_sha256"):
-                    record_manifest(manifest, previous, replace=str(replace), **proof)
+                    updates.update(replace=str(replace), **proof)
+                if updates:
+                    record_manifest(manifest, previous, **updates)
                 return prepare_result(previous, status="prepared", manifest=str(manifest), draft=previous["draft"], reused=True)
             if previous.get("status") == "no_speech":
                 return prepare_result(previous)
@@ -153,7 +153,7 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
             if attempts and attempts[-1]["outcome"] == "pending":
                 return {"status": "acquisition_unknown", "source": str(source_path)}
             if len(attempts) >= 4:
-                return {"status": "failed", "source": str(source_path), "error": "四次预算用尽"}
+                return _fail("四次预算用尽")
             raw_streams = data.get("stream_urls") or data.get("streamUrls") or ([data["video_url"]] if data.get("video_url") else [])
             if raw_streams and (not attempts or _next_acquisition_route(attempts) == "B"):
                 try:
@@ -171,7 +171,7 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
             if media is None:
                 nxt = _next_acquisition_route(attempts, default_first="A")
                 if nxt is None:
-                    return {"status": "failed", "source": str(source_path), "error": "四次预算用尽"}
+                    return _fail("四次预算用尽")
                 if nxt == "B":
                     return {"status": "needs_media", "route": "B", "source": str(source_path)}
                 data = acquisition(source_path, "begin", route="A")
