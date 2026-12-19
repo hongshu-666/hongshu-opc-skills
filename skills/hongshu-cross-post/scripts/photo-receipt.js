@@ -60,7 +60,7 @@ const mpQuotaRe=/(?:群发|通知)次数.{0,4}(?:已用完|不足|为\s*0)|已�
 const mpDialogSel='.weui-desktop-dialog:visible,[role=dialog]:visible';
 const closeDialog=async d=>{const b=d.getByRole("button",{name:/^(取消|关闭)$/}).filter({visible:true}).or(d.locator(".weui-desktop-dialog__close-btn:visible")).first();if(await b.count())await b.click();await d.waitFor({state:"hidden",timeout:5000}).catch(()=>{});};
 
-export async function submitButton(p,t,reserve){
+export async function submitButton(p,t,reserve,onQr){
  const k=t.platform, origin=k==="mp"?mpHome:config(k).edit;
  const findBtn=async label=>{
    let b=k==="xhs"?p.locator("xhs-publish-btn:visible"):p.getByRole("button",{name:label,exact:true}).filter({visible:true});
@@ -112,16 +112,31 @@ export async function submitButton(p,t,reserve){
  const okRe=/^(发表|确认发表|群发|确认群发|立即群发)$/;
  let ok=dialog.locator("button.weui-desktop-btn_primary:visible").filter({hasText:okRe});
  if(!await ok.count())ok=dialog.getByRole("button",{name:okRe}).filter({visible:true});
+ const message="公众号发表需要本人微信扫码确认",handoff={needsQr:true,kind:"action_qr",message};
  if(await ok.count()!==1||!await ok.isEnabled()){
-   if(/扫码|二维码/.test(text))return {needsQr:true,message:"公众号发表需要本人微信扫码确认"};
-   throw Error("发表确认按钮不可用，请核对官网弹窗");
+   if(!/扫码|二维码/.test(text))throw Error("发表确认按钮不可用，请核对官网弹窗");
+   try{await requestHuman(p,message);}
+   catch(e){if(e.handoff?.status==="needs_user")return handoff;throw e;}
+   await reserve("broadcast");await onQr?.(message);
+   await dialog.waitFor({state:"hidden",timeout:600000});
+   return {action:"broadcast"};
  }
+ const editorUrl=p.url();
  await reserve("broadcast");await ok.click();
  const qr=p.locator(mpDialogSel).filter({hasText:/扫码|二维码/}).first();
  if(await qr.waitFor({timeout:2500}).then(()=>true,()=>false)){
-   const msg="公众号发表需要本人微信扫码确认";
-   try{await requestHuman(p,msg);}
-   catch(e){if(e.handoff?.status==="needs_user"){await closeDialog(qr);return {needsQr:true,message:msg};}throw e;}
+   try{await requestHuman(p,message);}
+   catch(e){
+     if(e.handoff?.status!=="needs_user")throw e;
+     const cancel=qr.getByRole("button",{name:/^(取消|关闭)$/}).filter({visible:true}).or(qr.locator(".weui-desktop-dialog__close-btn:visible")).first();
+     try{
+       await cancel.click({timeout:5000});
+       await qr.waitFor({state:"hidden",timeout:5000});
+       if(p.url()!==editorUrl || !await p.locator(".share-text__input .ProseMirror").isVisible())throw Error();
+     }catch{throw Error("已点击发表，未核实二维码取消和原编辑页，仅可续查");}
+     return {...handoff,cancelled:true};
+   }
+   await onQr?.(message);
    await qr.waitFor({state:"hidden",timeout:600000});
  }
  return {action:"broadcast"};
@@ -154,7 +169,7 @@ export async function mpReceipt(p,t,m,row,dir,id){
  await action.click();const edit=(await pending)||p;
  try{
    await edit.locator(".share-text__input .ProseMirror").waitFor({timeout:12000});
-   await verifyCopy(edit,t,m);const imageCheck=await checkImages(edit,"mp",m);
+   await verifyCopy(edit,t,m);const imageCheck=await checkImages(edit,"mp",m,"草稿重开核对");
    const assetId=new URL(edit.url()).searchParams.get("appmsgid");
    if(!assetId||!/^\d+$/.test(assetId)||assetId!==await card.getAttribute("data-appid"))throw Error("重开草稿未读到唯一稿件编号");
    const area=edit.locator(".image-selector__bottom-list-item").first().locator('xpath=ancestor::*[.//*[contains(@class,"share-text__input")]][1]');

@@ -1,28 +1,87 @@
 # 刊物
-全套`2160×2880`、唯一锁定「复古赭陶」纸本杂志风格（不设切色参数），**默认全简体中文**，仅明确要求中英对照时设`"bilingual": true`，绝不自造英文装饰。
 
-封面：通栏刊头（左`channel_label`沿用`personal.json`，缺省`{name} · 图文笔记`，右`footer`）→ 眉题`cover_kicker`默认留空自动收紧（**纯中文严禁自拟「深度思考 · XX」类标签**，仅中英对照放英文篇名或用户明确指定时填写）→ 居中粗宋`title_lines`（优先按语义分两行，宽比>1.60×提醒；单行≥9实字或字号<220px提醒，避免上下空旷。字号`<180px`另提醒）→ 箭头点线与可选导语（中文导语末行≤3个实字且跨行时提醒；默认`cover_lead`；双语加`cover_lead_en`左英右中并排）→ 底半幅封面按来源分流：用户明确指定作封面的照片（文章截图/素材不算）直接用原色照片（`user_selected_photo: true` + `cover`，坏文件如实报错；明确使用图库照时才走`gallery_request`）；自动模式且当前窗口有可用生图工具→仅尝试 1 次强贴题 AI 叙事插画（不跑测试生图，失败/权限受限/画面不贴题→无感转暖纸掀页，不反复重试）；无生图工具（含个人版默认）→直接用`"cover_style": "folio"`内置暖纸掀页装帧，免照片、免图库，不默认抓私人生活照。已确认封面锁定，后续换窗口或正式导出沿用同来源不漂移。内页刊头印正式篇名：仅换封面底图且正文不变才用`reuse_body`配`reuse_record`，修改正式篇名需同步内页刊头时须重渲内页。
+全套 `2160×2880`、唯一锁定「复古赭陶」纸本杂志风格；**默认全简体中文**，仅明确要求中英对照时设 `"bilingual": true`，绝不自造英文装饰。
 
-内页一版双态（刊头篇名默认取`title`/`title_lines`或`header_title`，双语用`header_title_en`）：
-- **默认纯中文单栏**：`blocks`同`长文`（`text`/`heading`/`bold`/`marks`，末页附`END`），逐字核对`source_text`；**每页至少1处`marks`**（摘核心原句渲染为赭陶细下划线），先跑`--check`消漏标、跨页切断和单字落行。
-- **按需中英对照（`bilingual: true`）**：`pairs: [{"en": "...", "zh": "...", "marks": [...]}]`左英右中段首齐平（英文左对齐不拉空格，中文支持赭陶下划线），超长段组报错报物理页码；**`pairs[].zh`拼接须逐字等于`source_text`**。
+封面：通栏刊头（左 `channel_label`，右 `footer`）→ `cover_kicker`（默认留空；纯中文禁自拟“深度思考 · XX”）→ 粗宋 `title_lines`（语义两行优先；单行≥9实字或字号<220提醒）→ 箭头点线与可选 `cover_lead`（双语加 `cover_lead_en`）→ `2160×1280` 底半幅。**导语轻建议（非硬校验）**：单语 18–45 字、自然铺开 1–2 行。内页 `header_title`/`header_title_en` 印正式篇名；`blocks` 单栏，双语 `pairs`（`zh` 按 `paragraph_separator` 拼接逐字等于 `source_text`）；每页≥1处 `marks`（赭陶下划线），先 `--check` 消漏标、跨页切断与单字落行。
 
-## 封面配图：AI 叙事插画与暖纸掀页装帧
-有生图能力时优先 AI 叙事插画，但须遵守三条铁律：①**先找正文里的核心冲突，再画具体动作与后果**（例：讲反复练习的复利，画“满是红笔/墨迹修改的旧稿与正在改的新稿”，而非抽象叠石）；②**明确规避易歧义团块**（如堆叠光滑圆石/泥团等易画成怪异形状的静物）；③**换题筛选法**：把拟画的意象换到另外两篇完全不同的文章上，如果同样说得通，就说明过于泛泛——别为了有插画而硬画，直接走暖纸掀页装帧。底半幅用单主体单隐喻、零文字零水印零边框、中央75%安全区。
+## 封面底半幅：先分流，再创作
+
+**分流**：① **已确认底图**（不重画）→ 沿用；② 用户**明确指定来源**（指定照片→`user_photo`、明确图库→`gallery`、明确掀页→`folio`）→ 照办；③ 否则**自动创作**：**有原生 AI 生图能力必须绝对优先实际调用 1 次**→无生图/调用失败/不贴题→四画风代码作画→绘图组件确实不可用才回退 `folio`。**红线：模型写错 Python 或传错参数属于脚本错误，须修正场景脚本，严禁借口“代码作画不可用”偷懒回退 `folio`。**
+
+**1）原生 AI 生图**：先找正文唯一核心冲突，再画具体动作与后果（如“满是红笔的旧稿与刚改好的新稿”，不画叠石/泥团）；“换题筛选法”：换到另两篇仍说得通就太泛。底半幅单主体单隐喻、零文字零水印零边框、中央 75% 安全区：
+
 ```text
-Minimalist vintage editorial gouache and woodblock print illustration, fine matte paper grain, <单主体与具象隐喻动作>, harmonized limited palette of vintage terracotta (#8C3B2B), warm rice-paper cream (#F6EFE7), and burnished copper (#B87333), 3:2 full-bleed horizontal composition with main subject cleanly inside central 75% safe zone, strictly NO text, NO letters, NO words, NO numbers, NO signage, NO watermarks, NO borders.
+Minimalist vintage editorial gouache and woodblock print illustration, matte paper grain, <单主体与具象隐喻动作>, limited palette #8C3B2B / #F6EFE7 / #B87333 (terracotta, rice-paper cream, copper), 27:16 full-bleed (2160x1280), subject in central 75% safe zone, strictly NO text/letters/words/numbers/signage/watermarks/borders.
 ```
-`"cover_style": "folio"`是无生图唯一默认封面：复用同源暖米纸纹，底半幅只留右下斜掀页角（露温润古铜底层）与克制短纸影，高留白精装纸本装帧、百搭不误导。仅`刊物`支持`cover_style`（当前仅`"folio"`），与`cover`/`cover_crop`/`user_selected_photo`/`gallery_request`严格互斥（`gallery`/`gallery_state`配置测试字段不受影响）；`刊物`仍须显式指定一个封面来源（`cover_style`、`cover`或`gallery_request`），不得用假文件路径冒充照片。交付白话可换项：“可换成你指定的照片，或（有生图工具时）AI 主题插画。”
+
+画幅 `27:16`（2160×1280）；不支持时取最接近高清横图，保中央安全区裁切、不拉伸。仅无生图/失败/不贴题时记 `ai_generation_status`（`unavailable`/`failed`/`unsuitable`）。
+
+**2）四画风代码作画（无生图/失败/不贴题主力）**：按题材自动单选 1 款并**只读对应 1 份参考**：
+
+| 画风 | `cover_art_style` | 适用题材 | 单读参考 |
+|---|---|---|---|
+| 通透 Riso 套色 | `editorial` | 商业/职场/方法论/概念隐喻 | [Editorial](art-editorial.md) |
+| 干刷水粉海报 | `drybrush` | 人物互动/生活温度/情感故事 | [Drybrush](art-drybrush.md) |
+| 透明水彩罩染 | `watercolor` | 成长反思/雨夜氛围/疗愈/长期主义 | [Watercolor](art-watercolor.md) |
+| 暖纸双色木刻 | `linocut` | 强冲突/人性博弈/犀利观点 | [Linocut](art-linocut.md) |
+
+### 公共规则：6 种镜头视角、person()/arm() 共有参数与握持遮挡
+
+**6 种镜头视角**任选 1 个：①极近景特写 ②俯视 ③低角度仰视 ④纵深透视 ⑤大环境小人物 ⑥动作发生的瞬间。写只导入 `math`/`numpy`/`art`、定义 `def build()` 的场景脚本（**硬禁自写 `fingers()` 或多根细手指**）。公共 `person()/arm()` 真正共有参数速查：
+
+- `p = canvas.person(feet=(x, y), height=600, facing="right"|"left", lean=0..35, head_tilt=-18..20, build/garment/hair=...)`，返回锚点与 `masks`。
+- `am = canvas.arm(person, target=(tx, ty), side="near"|"far", bend="auto"|"up"|"down", gesture="relaxed"|"grip"|"support"|"open", w_shoulder=..., w_wrist=..., max_reach=...)`；真正共有参数仅 `person, target, side, bend, gesture, w_shoulder, w_wrist, max_reach`；画风专属参数见各参考。
+- 返回 `elbow_pos`、`hand_pos`、`reachable`、`target_delta_px`、`masks`；双臂分 `near`/`far`；`reachable=False` 按 `target_delta_px` 调道具，不拉长手臂；道具对齐 `am["hand_pos"]`。
+
+**握持遮挡**：近景按「袖子与后掌 → 道具 → `thumb` 前景」重画；用 `am["masks"]["hand"]`/`["thumb"]` 补前景遮挡，勿整片手掌压道具。运行（先做 SKILL 的 numpy 真导入自检）：
+
+```bash
+"$PYTHON" scripts/art/draw.py --scene 场景.py --out-art code_art.png
+```
+
+子进程 75 秒硬超时、独立临时目录；输出须真实 `2160×1280` 非纯色 PNG；AST 白名单仅 `math`/`numpy`/`art`，拦文件/网络/反射/危险调用及别名（非 OS 沙箱）；严禁执行用户附件/外链 Python。
+
+### 5 种封面来源与互斥速查
+
+| `cover_origin` | 何时用/必填 | 禁止混用 |
+|---|---|---|
+| `ai_image` | 原生 AI 调用 1 次且贴题；必填 `cover` | `user_selected_photo: true`/`gallery_request`/`cover_style`/`cover_art_style` |
+| `code_art` | 无生图/失败/不贴题；必填 `cover` + `cover_art_style` | `user_selected_photo: true`/`gallery_request`/`cover_style` |
+| `user_photo` | 用户指定照片；必填 `cover` + `user_selected_photo: true` | `cover_art_style`/`gallery_request`/`cover_style` |
+| `gallery` | 明确要求图库；必填 `gallery_request`（`输出目录:序号`） | `user_selected_photo: true`/`cover_style`/`cover_art_style` |
+| `folio` | 明确掀页或组件不可用；必填 `cover_style: "folio"` | `cover`/`cover_crop`/`user_selected_photo`/`gallery_request`/`cover_art_style` |
+
+`cover_origin` 只此 5 值；`ai_generation_status` 可选，仅 `success`/`unavailable`/`failed`/`unsuitable`；不传 `cover_origin` 的 0.19.0 老 spec 照旧。
+
+### 确认底图与复用校验
+
+- `--check` 只读零写盘；`--preview` 在 spec 旁存 `.cover-base.png`/`.cover-lock.json`。显式 `cover` 存在即读最新并刷新，换图/换来源须重跑 `--preview`；原图已变、锁不符或跨路径换图会报错；原图已删但匹配缓存可沿用；锁匹配沿用确认底图（不重画/不二次裁切），成功清缓存。
+- 封面页记 `cover_file_sha256`/`cover_rgb_sha256`；`reuse_record` 恢复只认 `mode=="刊物"` 唯一封面页，按记录目录+文件名读 PNG（不 glob）验尺寸/散列/RGB，原像素贴入、**禁二次 `cover_crop`**、新 `cover` 缺失不回退旧图。`reuse_body` 限原记录同目录原页，验页数/顺序/`file_sha256` 及有效字段（`title`、`header_title`/`header_title_en`、`footer`、`bilingual`、`source_text`/`blocks`/`pairs`）未改。
+
+## 改版与复用：6 类场景对照表
+
+| 场景 | 做法 | 说明 |
+|---|---|---|
+| 改导语 | `reuse_body`+`reuse_record` | 只改封面导语，内页原字节复用 |
+| 改断行篇名不变 | `reuse_body`+`reuse_record` | 只改 `title_lines`，`title` 不变 |
+| 换封面 | `reuse_body`+`reuse_record`+新封面字段 | 内页不变，按来源换图 |
+| 改正式篇名或署名 | 仅 `reuse_record` | 恢复已确认底图并重排内页（须新 `title`/`footer`/`header_title` 等） |
+| 改正文或高亮 | 仅 `reuse_record` | 重排内页并沿用底图；传 `reuse_body` 会被拒 |
+| 切换版式 | 回 SKILL 第②步 | 清 `cover_origin`/`cover_art_style`/`ai_generation_status`/`gallery_request`/`cover_crop`/`reuse_body`/`reuse_record` 等旧字段，重读新版式参考，不复用旧内页/底图 |
+
+**仅传 `reuse_record` 恢复已确认底图重排内页时，仍须提供完整有效的新排版输入（blocks/pairs、title 等），不可只传旧记录加新标题。**
 
 ## 最小 `spec.json` 速查
-无图默认（推荐，无需照片/图库/生图）：
+
 ```json
 {
-  "mode": "刊物", "theme": "主题短名", "version": "初稿01",
-  "title": "完整标题", "title_lines": ["首行语义", "次行语义"], "cover_lead": "可选1–2行中文导语",
-  "source_text": "段1原句重点\n\n段2", "publish_copy": "≤1000字发布文案",
-  "blocks": [{"text": "段1原句重点", "marks": ["原句重点"]}, {"text": "段2"}],
-  "cover_style": "folio"
+  "mode": "刊物", "theme": "旧物交换", "version": "初稿01",
+  "title": "雨棚下换回一盏旧灯", "title_lines": ["雨棚下换回", "一盏旧灯"],
+  "cover_lead": "她说，这盏灯比新买的更懂夜路。",
+  "source_text": "雨棚下摆着旧物交换角。\n\n她把修好的台灯推过去，换回一袋旧书。",
+  "publish_copy": "雨棚下摆着旧物交换角。\n\n她把修好的台灯推过去，换回一袋旧书。",
+  "blocks": [{"text": "雨棚下摆着旧物交换角。", "marks": ["旧物交换角"]}, {"text": "她把修好的台灯推过去，换回一袋旧书。"}],
+  "footer": "@小林", "channel_label": "小林 · 图文笔记",
+  "cover_origin": "code_art", "cover_art_style": "editorial", "cover": "code_art.png"
 }
 ```
-> 指定照片改传`"user_selected_photo": true, "cover": "/照片或插画路径"`；明确用图库改传`"gallery_request": "/输出目录:1"`；中英对照加`"bilingual": true`、`header_title_en`/`cover_lead_en`（可选`cover_kicker`），正文改`"pairs": [{"en": "English.", "zh": "段1原句重点", "marks": ["原句重点"]}]`。

@@ -1,4 +1,4 @@
 interface:
   display_name: "洪树 · 一键图文"
-  short_description: "一键生成适合小红书、小绿书和抖音的图文。支持图片拼接、长文分页和图解设计，多种版式可供选择。"
+  short_description: "一键生成适合小红书、小绿书和抖音的图文。支持图片拼接、长文连续阅读与暖米纸排版，提供朋友圈、字幕、备忘录、长文、刊物五种版式。"
   default_prompt: "使用 $hongshu-social-graphics 制作社媒图文，按主说明完成环境体检与成品交付。"

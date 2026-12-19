@@ -14,12 +14,6 @@
       "materials": "原文或清晰截图；背景用图库或本次指定照片"
     },
     {
-      "id": "图解",
-      "label": "图解",
-      "preview": "diagram/overview.webp",
-      "materials": "完整文章和标题；图解所需事实、关系、数据或案例；封面照片可用图库"
-    },
-    {
       "id": "备忘录",
       "label": "备忘录",
       "preview": "memo/overview.webp",
@@ -29,14 +23,15 @@
       "id": "长文",
       "label": "长文",
       "preview": "article/overview.webp",
-      "materials": "完整文章；标题可提供或拟定后确认；封面照片用图库或指定"
+      "materials": "完整文章；标题；1–3 行语义断行 title_lines；1 张封面照片（自备或按主题 AI 生成）。正文可选思想示意图，无需另备素材"
     },
     {
       "id": "刊物",
       "label": "刊物",
       "preview": "journal/overview.webp",
       "preview_folio": "journal/folio.webp",
-      "materials": "完整文章（默认纯中文，明确要求中英对照可双语）；标题可提供或拟定后确认；无需自备照片（有生图优先 AI 叙事插画，无生图自动配暖纸掀页纸本装帧，亦兼容指定横幅照）"
+      "preview_code_art": "journal/code_art.webp",
+      "materials": "完整文章（默认纯中文，明确要求中英对照可双语）；标题可提供或拟定后确认；无需自备照片（有原生生图能力时绝对优先实际调用 AI 主题插画；无生图或调用失败/不贴题时用 Editorial / Drybrush / Watercolor / Linocut 四画风本地代码作画；仅明确指定或代码不可用时用暖纸掀页装帧；亦兼容指定照片）"
     }
   ]
 }

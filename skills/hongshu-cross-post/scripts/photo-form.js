@@ -16,16 +16,33 @@ async function typeParagraphs(p,ed,text){
   await ed.fill("");await ed.focus();
   for(const [i,line] of text.split("\n").entries()){if(i)await ed.press("Enter");if(line)await p.keyboard.insertText(line);}
 }
-export async function checkImages(p,k,m){
-  const nodes=p.locator(fields[k].thumb);
-  await nodes.nth(m.photos.length-1).waitFor({state:"attached",timeout:40000});
-  if(await nodes.count()!==m.photos.length)throw Error("页面图片张数与清单不同");
-  if(k==="mp")await p.waitForFunction(({selector,count})=>{
-    const es=[...document.querySelectorAll(selector)];
-    const cov=[...document.querySelectorAll(".js_appmsg_thumb_new")];
-    const covOk=!cov.length||cov.some(e=>/mmbiz\.qpic\.cn/.test(getComputedStyle(e).backgroundImage));
-    return covOk&&!document.querySelector(".image-selector__preview-center .weui-desktop-loading")&&es.length===count&&es.every(e=>{const bg=getComputedStyle(e).backgroundImage;return /^url\(["']?https?:\/\//.test(bg)&&!/undefined|null|loading/i.test(bg)&&!e.querySelector(".weui-desktop-loading");});
-  },{selector:fields.mp.thumb,count:m.photos.length},{timeout:60000});
+function mpImages({selector,count,diagnose}){
+  const visible=e=>{
+    const rect=e.getBoundingClientRect(),style=getComputedStyle(e);
+    return rect.width>0 && rect.height>0 && style.display!=="none" && !["hidden","collapse"].includes(style.visibility) && style.opacity!=="0";
+  };
+  const busy=n=>[...n.querySelectorAll(".weui-desktop-loading")].some(visible);
+  const es=[...document.querySelectorAll(selector)],cov=[...document.querySelectorAll(".js_appmsg_thumb_new")];
+  const cover=!cov.length||cov.some(e=>/mmbiz\.qpic\.cn/.test(getComputedStyle(e).backgroundImage));
+  const loading=es.some(busy)||[...document.querySelectorAll(".image-selector__preview-center")].some(busy);
+  const ready=es.filter(e=>{
+    const bg=getComputedStyle(e).backgroundImage;
+    return /^url\(["']?https?:\/\//.test(bg)&&!/undefined|null|loading/i.test(bg)&&!busy(e);
+  }).length;
+  return diagnose?{ready,loading,cover:!cov.length?"无独立封面":cover?"就绪":"未就绪"}:
+    cover&&!loading&&es.length===count&&ready===count;
+}
+export async function checkImages(p,k,m,stage="上传后核对"){
+  const selector=fields[k].thumb,nodes=p.locator(selector),count=m.photos.length;
+  try{
+    await nodes.nth(count-1).waitFor({state:"attached",timeout:40000});
+    if(await nodes.count()!==count)throw Error("页面图片张数与清单不同");
+    if(k==="mp")await p.waitForFunction(mpImages,{selector,count},{polling:500,timeout:60000});
+  }catch(e){
+    if(k!=="mp" || e.name!=="TimeoutError")throw e;
+    const s=await p.evaluate(mpImages,{selector,count,diagnose:true}).catch(()=>null);
+    throw Error("公众号图文 · "+stage+"超时，已就绪 "+(s?.ready??"未知")+"/"+count+"，封面"+(s?.cover??"未知")+"，可见加载提示"+(!s?"未知":s.loading?"有":"无")+(stage==="草稿重开核对"?"，已点击保存，仅可续查":"，尚未点击保存"));
+  }
   const uris=await nodes.evaluateAll(es=>es.map(e=>e.currentSrc||e.src||getComputedStyle(e).backgroundImage.match(/^url\(["']?(.+?)["']?\)$/)?.[1]));
   const thumbs=[],crops=[];
   for(const uri of uris){

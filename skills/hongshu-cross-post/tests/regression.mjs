@@ -9,7 +9,7 @@ import {normalizeReceipt} from "../scripts/control.js";
 import {locate} from "../scripts/scheduled-receipt.js";
 import {nextOperation} from "../scripts/batch.js";
 import {makePlan} from "../scripts/plan.js";
-import {rowKey} from "../scripts/photo-receipt.js";
+import {rowKey,submitButton} from "../scripts/photo-receipt.js";
 import {mpQueryAction} from "../scripts/query.js";
 
 test("已核验回执清掉历史续查动作和原因",()=>{
@@ -38,11 +38,24 @@ test("无标题抖音图文按前缀、新标识和预约分钟唯一匹配",asy
   assert.equal((await locate(v2Page,{...t,scheduleAt:"2099-01-03 15:00"},{baseline:[]},false,true)).booking.status,"已发布");
   assert.equal((await locate(v2Page,{platform:"douyin",media:"video",title:"视频标题",scheduleAt:"2099-01-03 18:00"},{baseline:[]},false,true)).booking.minute,"2099-01-03 18:00");
 });
-test("提交边界中断只能续查，已成功只跳过",()=>{
+test("提交边界中断只能续查，已成功只跳过",async()=>{
   assert.equal(nextOperation({state:"submitting"},{state:"uncertain"}),"recover");
   assert.equal(nextOperation({state:"uncertain",clicked:true},null),"recover");
   assert.equal(nextOperation({state:"submitting"},null),"prepare");
   assert.equal(nextOperation({state:"pending"},{state:"receipt"}),"skip");
+  // A blocked QR cancellation after the final click must preserve the reservation.
+  const record={state:"pending"};
+  const ui={count:async()=>1,isEnabled:async()=>true,filter(){return this;},first(){return this;},
+    or(){return this;},getByRole(){return this;},getByText(){return this;},locator(sel){return sel.includes("timer-wrp")?{count:async()=>0}:this;},
+    innerText:async()=>"无需开启群发通知",waitFor:async()=>{},click:async()=>{}};
+  const page={...ui,url:()=>"https://mp.weixin.qq.com/editor",context:()=>({}),
+    bringToFront:async()=>{throw Object.assign(Error(),{handoff:{status:"needs_user"}});},
+    locator(sel){
+      if(sel.includes("dialog"))return {...ui,waitFor:async opts=>{if(opts.state==="hidden")throw Error("still visible");}};
+      return ui;
+    }};
+  await assert.rejects(submitButton(page,{platform:"mp",action:"broadcast"},async()=>{record.state="uncertain";}),/仅可续查/);
+  assert.equal(nextOperation({state:"submitting"},record),"recover");
 });
 test("从软链调用体检仍输出环境状态",async()=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),"crosspost-check-"));

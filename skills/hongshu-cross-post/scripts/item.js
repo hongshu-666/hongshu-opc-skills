@@ -8,6 +8,13 @@ import {runVideo} from "./video-worker.js";
 import {runPhotoTarget,verifyPhotoHome} from "./photo-worker.js";
 import {bookingTime,runScheduled} from "./schedule.js";
 
+export function verifyIdentity(ctx,s,scheduled){
+  const {photo,t}=s;
+  return photo && (!scheduled || t.platform==="mp")
+    ? verifyPhotoHome(ctx,t,s)
+    : accountVerifier(ctx).verify(config(t.platform),t.account);
+}
+
 export async function executeJob(id,job,shared) {
   const {tasks,approval}=shared.execution;
   const scheduled=job.mode==="scheduled",first=tasks[0];
@@ -16,12 +23,10 @@ export async function executeJob(id,job,shared) {
   const dir=path.join(root,"runs",id),out=job.receiptDir||dir;
   if(!path.isAbsolute(out))throw Error("回执目录需要绝对路径");
   await Promise.all([dir,path.join(home,"submissions")].map(d=>mkdir(d,{recursive:true,mode:0o700})));
-  const session={id,job,dir,out,ctx:shared.context,onWarning:shared.onWarning};
+  const session={id,job,dir,out,ctx:shared.context,onQr:shared.onQr,onWarning:shared.onWarning};
   async function act(s,cmd){
     const {t,photo,assets}=s,k=t.platform;
-    s.identity=photo && (!scheduled || k==="mp")
-      ? await verifyPhotoHome(session.ctx,t,s)
-      : await accountVerifier(session.ctx).verify(config(k),t.account);
+    s.identity=await verifyIdentity(session.ctx,s,scheduled);
     if(cmd.op==="prepare" && scheduled && k!=="mp")bookingTime(t.scheduleAt,k);
     if(cmd.op==="submit"){
       const source=scheduled?job.items[s.index]:job;

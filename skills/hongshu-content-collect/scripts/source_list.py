@@ -121,7 +121,7 @@ def short_home_matches(original, input_url, key, rows):
         urlsplit(item["url"]).path.rstrip("/").rsplit("/", 1)[0] == key[1] for item in records(rows))
 
 
-def merge_rows(rows, labels, batches_path, header, allow_missing):
+def merge_rows(rows, labels, batches_path, header, allow_missing, watch=None):
     home = ad.homepage_key(header.get("原文链接", ""))
     link = "链接" if "链接" in labels else "原文链接"
     if header.get("原文链接") and not home:
@@ -178,9 +178,15 @@ def merge_rows(rows, labels, batches_path, header, allow_missing):
     if len(seen) < len(old) * .9 and len(old) - len(seen) >= 10:
         warnings.append(f"本批仅 {len(seen)} 条，历史 {len(old)} 条，旧作已保留")
     changed = sum(rows[k]["点赞数"].strip() != value for k, value in old.items())
-    return {"previous_count": len(old), "added": len(rows) - len(old), "likes_updated": changed,
+    stats = {"added_count": len(rows) - len(old), "likes_changed_count": changed, "refreshed_count": len(seen),
+            "preserved_history_count": len(old.keys() - seen.keys()), "previous_count": len(old), "added": len(rows) - len(old), "likes_updated": changed,
             "preserved_history": len(old.keys() - seen.keys()), "preserved_recorded": sum(rows[k]["录入状态"].strip() == "已录入" for k in old),
-            "total": len(rows), "warnings": warnings}, seen
+            "total": len(rows), "warnings": warnings}
+    if watch is not None:
+        stats["crossed"] = [dict(id=k[1], url=URL.search(rows[k][link])[0], old=old[k], new=rows[k]["点赞数"].strip())
+                            for k in seen if k in old and 0 <= ad.likes_key(old[k])[0] < watch <= ad.likes_key(rows[k]["点赞数"])[0]
+                            and rows[k]["录入状态"].strip() not in ("已录入", "过期")]
+    return stats, seen
 
 
 def apply_batch(args, lines, first, labels, rows, newline):
@@ -204,7 +210,7 @@ def apply_batch(args, lines, first, labels, rows, newline):
             slots[name] = i
             v = value.strip()
             header[name] = json.loads(v) if v.startswith('"') else v.strip("'")
-    stats, seen = merge_rows(rows, labels, args.input, header, args.allow_missing_homepage)
+    stats, seen = merge_rows(rows, labels, args.input, header, args.allow_missing_homepage, args.watch_min_likes)
     keys = list(rows) if args.sort == "likes" else list(dict.fromkeys([*seen, *rows]))
     header["采集日期"] = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
     extra = []
@@ -236,13 +242,16 @@ def process(args):
         return {"status": "ok" if valid else "issues", "total": len(rows), "columns": labels, "unique": True,
                 "numbered": sequence, "likes_desc": ordered, "invalid_likes": invalid}
     if action == "select":
+        include = {s.strip() for group in args.include_status for s in group.split(",")}
+        if include and (include & {"", "过期", "已录入"} or (args.min_likes is None and args.gt_likes is None)):
+            raise ValueError("纳入未录状态须明确点赞门槛，且不能指定已录入、过期或空状态")
         entries = args.exclude_file.read_text(encoding="utf-8-sig").splitlines() if args.exclude_file else ()
         excluded = {work_identity(url) for line in entries if (url := line.strip()) and not url.startswith("#")}
         selected, skipped = [], 0
         counts = {"视频": 0, "图文": 0, "待页面确认": 0}
         for key, item in zip(rows, records(rows)):
             value, plus = rank(key)
-            if args.unrecorded and rows[key].get("录入状态", "").strip():
+            if (args.unrecorded or include) and rows[key].get("录入状态", "").strip() not in ("", *include):
                 continue
             if args.min_likes is not None and value < args.min_likes:
                 continue
@@ -278,13 +287,17 @@ def process(args):
                 data = ad.load(args.manifest)
                 if data["status"] != "saved":
                     raise ValueError("仅接受保存回读成功的 saved 状态")
-                source = note_url(data["output"])
+                raw = Path(data["output"]).read_bytes()
+                if "output_sha256" in data and ad.sha(raw) != data["output_sha256"]:
+                    raise ValueError("成稿已变动，先核对后再标记")
+                source = note_url(data["output"], raw.decode("utf-8-sig").replace("\r\n", "\n"))
                 if not same_work(source, data["url"]):
                     raise ValueError("manifest与成稿作品身份不一致")
             else:
                 source = note_url(args.verified_note)
             target = rows.get(work_identity(source))
-            if not target or target.get("录入状态", "").strip() not in ("", "已录入"):
+            state = target.get("录入状态", "").strip() if target else None
+            if not target or state == "过期" or state not in ("", "已录入", args.from_status):
                 raise ValueError("未找到目标作品或已有不同状态")
             target["录入状态"] = "已录入"
         result["status"] = "marked" if action == "mark" else "initialized"
@@ -342,20 +355,23 @@ if __name__ == "__main__":
             threshold.add_argument("--min-likes", type=int)
         if name == "select":
             threshold.add_argument("--gt-likes", type=int)
+            sub.add_argument("--include-status", action="append", default=[])
             sub.add_argument("--unrecorded", action="store_true")
             sub.add_argument("--limit", type=int)
             sub.add_argument("--exclude-file", type=Path, help="暂缓作品链接，每行一条")
             sub.add_argument("--save", type=Path)
         if name == "update":
+            sub.add_argument("--watch-min-likes", type=int)
             sub.add_argument("--input", type=Path, required=True)
             sub.add_argument("--allow-missing-homepage", action="store_true")
         if name == "mark":
+            sub.add_argument("--from-status")
             group = sub.add_mutually_exclusive_group(required=True)
             group.add_argument("--manifest", type=Path)
             group.add_argument("--verified-note", type=Path)
     parser.set_defaults(min_likes=None, gt_likes=None, limit=None, sort="likes")
     args = parser.parse_args()
-    if min(args.min_likes or 0, args.gt_likes or 0) < 0 or (args.limit is not None and args.limit < 1):
+    if min(args.min_likes or 0, args.gt_likes or 0, getattr(args, "watch_min_likes", 0) or 0) < 0 or (args.limit is not None and args.limit < 1):
         parser.error("点赞阈值须非负，条数须为正")
     try:
         result = process(args)

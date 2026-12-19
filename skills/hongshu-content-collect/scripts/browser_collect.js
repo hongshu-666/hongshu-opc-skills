@@ -51,7 +51,7 @@ async function webPage(input, mode) {
 function readJsonFile(filePath) {
     try {
         const data = JSON.parse(readFileSync(filePath, 'utf8'));
-        return data && typeof data === 'object' ? data : null;
+        return data && typeof data === 'object' && !Array.isArray(data) && Object.keys(data).length ? data : null;
     } catch { return null; }
 }
 
@@ -338,8 +338,14 @@ function pageGate() {
         const rect = el.getBoundingClientRect();
         return el.getClientRects().length > 0 && rect.width >= 120 && rect.height >= 80;
     });
-    if (/(?:^|\/)website-login\/error(?:\/|$)/i.test(location.pathname)) {
-        return {gate: 'site_restricted', href, detail: text.split(/\r?\n/).filter(Boolean).slice(0, 2).join('：')};
+    const xhs = /(?:^|\.)xiaohongshu\.com$/i.test(location.hostname);
+    const notice = pattern => (!document.querySelector('.note-content, [data-e2e="video-desc"], article') && pattern.test(text)) || [...document.querySelectorAll('[role="alert"], [role="dialog"], [class*="error" i], [class*="empty" i], [class*="unavailable" i]')]
+        .some(el => el.getClientRects().length && !el.closest('.note-content, [data-e2e="video-desc"], [data-e2e="comment-list"]')
+            && pattern.test((el.innerText || '').trim()));
+    const missingNote = xhs && notice(/^(?:当前|该|此)?笔记(?:暂时无法浏览|不存在|已删除|已被删除)(?:[，。！\n]|$)/);
+    if ((!missingNote && /(?:^|\/)website-login\/error(?:\/|$)/i.test(location.pathname))
+        || ((douyin || xhs) && notice(/^(?:平台安全限制|安全访问限制|访问受限|异常访问|检测到异常访问|当前访问异常|当前网络环境存在风险)(?:[，。：！\n].*)?$/s))) {
+        return {gate: 'site_restricted', href, detail: '平台限制访问'};
     }
     if (/(?:^|\/)(?:verify|captcha|secsdk)(?:\/|$)/i.test(location.pathname)
         || visibleBlocking('.captcha_verify_container, #captcha_container, .red-captcha, [id*="captcha"], [class*="captcha"], iframe[src*="captcha"], iframe[src*="verify"], iframe[src*="secsdk"]')) {
@@ -377,6 +383,8 @@ function pageGate() {
         }))) {
         return {gate: 'needs_login', href};
     }
+    if (missingNote || (douyin && notice(/^(?:(?:抱歉[，,])?(?:该|此)?(?:视频|作品)(?:已被(?:作者)?删除|已删除|不存在|已设(?:置)?为私密|为私密(?:视频|作品)|仅作者可见|私密不可看)|私密不可看|已删除)(?:[，。！\n]|$)/)))
+        return {gate: 'not_found', href};
     const works = douyin && document.querySelector('[data-e2e="user-post-list"], [data-e2e="user-post-list-container"]');
     const serviceError = '服务异常，重新刷新拉取数据';
     if (works && !works.querySelector('a[href*="/video/"], a[href*="/note/"]')
@@ -687,6 +695,8 @@ function save(path, result) {
 async function gateReply(tab, gate, extra = {}) {
     await tab.call('Page.bringToFront').catch(() => {});
     const isLogin = gate.gate === 'needs_login';
+    const guidance = gate.gate === 'site_restricted' ? '暂停本平台批量访问，在保留页人工处理或切换账号后带 --tab 续跑'
+        : isLogin ? '请在刚打开的页面完成登录，确认后再带原标签页继续' : '需要你完成平台验证，完成后再带原标签页继续';
     return {
         status: gate.gate,
         browser_connected: true,
@@ -696,16 +706,14 @@ async function gateReply(tab, gate, extra = {}) {
         tab_kept_open: true,
         url: gate.href,
         ...(gate.detail ? {detail: gate.detail} : {}),
-        message: [gate.detail, isLogin ? '请在刚打开的页面完成登录，确认后再带原标签页继续' : '需要你完成平台验证，完成后再带原标签页继续'].filter(Boolean).join('。'),
+        message: [gate.detail, guidance].filter(Boolean).join('。'),
         ...extra,
     };
 }
 
-function pageInterruption(tab, gate, rejectRestriction = true) {
-    if (rejectRestriction && gate.gate === 'site_restricted') {
-        throw new Error('页面被平台限制访问：' + (gate.detail || '安全限制'));
-    }
-    if (gate.gate === 'needs_login' || gate.gate === 'needs_verification') return gateReply(tab, gate);
+function pageInterruption(tab, gate) {
+    if (gate.gate === 'not_found') return {status: gate.gate, page_accessible: false, message: '此作品不存在、已删除或暂不可见，单列后继续其余作品'};
+    if (['needs_login', 'needs_verification', 'site_restricted'].includes(gate.gate)) return gateReply(tab, gate);
     return null;
 }
 
@@ -826,10 +834,16 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
         batch.coverage = {...batch.coverage, complete, observed: batch.records.length, reason};
         save(output, batch);
     };
+    const interrupt = async gate => {
+        const reply = await pageInterruption(tab, gate);
+        if (!reply) return null;
+        if (captured.size) checkpoint(false, gate.gate);
+        return {...reply, stop_reason: gate.gate, ...(captured.size ? {partial_count: batch.records.length, path: output} : {})};
+    };
     let stableEnd = 0;
     let stale = 0;
     let reached = false, reason = 'step_limit', scrollHeight = 0;
-    let retriedServiceError = false, playCounts = false, pull = false, checks = 0, idle = 0;
+    let retriedServiceError = false, playCounts = false, pull = false, checks = 0, wakes = 0, idle = 0;
     let belowHistory = false;
     for (let step = 0; step < 1200 && Date.now() < deadline; step++) {
         const page = await tab.evaluate(accountStep, platform, {host: address.hostname, path: expectedPath}, pull);
@@ -853,7 +867,7 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
         const short = n => progress < n * 0.9 && n - progress >= 10;
         belowHistory = (!displayed || progress < displayed) && short(expectMin);
         const fresh = seen.size > previousCount;
-        if (fresh) checks = 0;
+        if (fresh) checks = wakes = 0;
         idle = fresh ? 0 : idle + 1;
         stale = fresh || grew || pull ? 0 : stale + 1;
         stableEnd = stale && page.end && page.records?.length ? stableEnd + 1 : 0;
@@ -862,15 +876,16 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
         else if (stableEnd >= 3 && seen.size > 0 && displayed && progress >= displayed) reason = 'count_reached';
         else if (stableEnd >= 3 && !belowHistory && !displayed && page.endText) reason = 'explicit_end';
         reached = reason !== 'step_limit';
-        if (reached && limit && !seen.size) {
-            const blocked = pageInterruption(tab, await tab.evaluate(pageGate));
-            if (blocked) { checkpoint(false); return blocked; }
+        if (reached) {
+            const blocked = await interrupt(await tab.evaluate(pageGate));
+            if (blocked) return blocked;
         }
         if (changed || reached) checkpoint(reached, reached ? reason : undefined);
         if (reached) break;
         if (stale >= 4) {
             const gated = await tab.evaluate(pageGate);
-            if (gated.gate === 'site_restricted' && !captured.size) throw new Error('页面被平台限制访问：' + (gated.detail || '安全限制'));
+            const blocked = await interrupt(gated);
+            if (blocked) return blocked;
             if (gated.gate === 'service_error' && !captured.size && !retriedServiceError) {
                 retriedServiceError = true;
                 stale = 0;
@@ -878,10 +893,12 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
                 await wait(1500);
                 continue;
             }
-            if (gated.gate === 'needs_login' || gated.gate === 'needs_verification') {
-                if (captured.size) checkpoint(false);
-                return await gateReply(tab, gated, captured.size ? {partial_count: batch.records.length, path: output} : {});
-            }
+        }
+        const long = Math.max(progress, displayed || 0, expectMin) > 300;
+        if (long && stale === 4 && !page.end && page.records?.length && wakes < 2) {
+            pull = true;
+            wakes++;
+            continue;
         }
         const bottom = stableEnd >= (checks ? 3 : displayed && progress < displayed ? 12 : 5);
         if (bottom && checks < 2 + Number(belowHistory)) {
@@ -890,7 +907,7 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
             await wait(page.loading ? 1500 : 350);
             continue;
         }
-        if (bottom || idle >= 60 || (stale >= 12 && (!page.end || !page.records?.length))) {
+        if (bottom || idle >= 60 || (stale >= (long ? 16 : 12) && (!page.end || !page.records?.length))) {
             reason = bottom && !short(displayed) && !belowHistory ? 'bottom_stable' : 'stalled_before_bottom';
             break;
         }
@@ -898,11 +915,8 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
     }
     const finalGate = !reached && await tab.evaluate(pageGate);
     if (finalGate) {
-        const blocked = pageInterruption(tab, finalGate, !captured.size);
-        if (blocked) {
-            if (captured.size) checkpoint(false);
-            return {...await blocked, ...(captured.size ? {partial_count: batch.records.length, path: output} : {})};
-        }
+        const blocked = await interrupt(finalGate);
+        if (blocked) return blocked;
     }
     if (!captured.size) {
         if (finalGate.gate === 'service_error') throw new Error('页面提示' + finalGate.detail + '，请稍后重试或在专用浏览器刷新确认');
@@ -973,6 +987,7 @@ async function collectLikes(tab, path, deadline) {
                     }, home.origin, home.pathname.replace(/\/$/, ''), row.id);
                     if ((read || i >= 4) && hasTime()) {
                         const blocked = pageInterruption(tab, await tab.evaluate(pageGate));
+                        if (blocked?.status === "not_found") { read = ""; break; }
                         if (blocked) { checkpoint(); return {...await blocked, ...stats()}; }
                     }
                     if (read && hasTime()) break;

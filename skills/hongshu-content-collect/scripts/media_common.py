@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import datetime as dt
 import errno
 import hashlib
@@ -861,7 +861,10 @@ def env_status(agent: str | None = None) -> dict:
     chrome_launcher = browser_rec.get("chrome_launcher") or str(dedicated_chrome_launcher())
     try:
         if not same_asr(shared_asr_rec, runtime):
-            _save_state(shared_asr_path(), _asr_payload(runtime, tools, asr_rec["asr_smoke"], diarization=asr_rec.get("diarization")))
+            diar = shared_asr_rec.get("diarization")
+            if not isinstance(diar, dict) or any(shared_asr_rec.get(k, runtime[k]) != runtime[k] for k in ("os", "arch")):
+                diar = asr_rec.get("diarization")
+            _save_state(shared_asr_path(), _asr_payload(runtime, tools, asr_rec["asr_smoke"], diarization=diar))
         if not same_browser(local_rec, runtime):
             _save_state(path, _local_payload(runtime, tools, agents=dict(browser_rec.get("agents") or {}),
                                              chrome_profile=chrome_profile, chrome_launcher=chrome_launcher))
@@ -986,33 +989,41 @@ def _mlx_segments(samples, runtime, recovery, bypass_vad):
             continue
         cap = 256 if len(clip) <= 16 * SR else 8192
         result = model.generate(clip, language=None, temperature=0.0, max_tokens=cap)
-        if result.generation_tokens >= cap:
-            if depth >= 2 or end - start < 50 * SR:
-                raise RuntimeError(f"转写触及生成上限，疑似截断（{start/SR:.2f}–{end/SR:.2f}s）")
-            # LIFO: start advances only after a child succeeds.
+        text = result.text if result.generation_tokens < cap else ""
+        error = "转写触及生成上限，疑似截断" if result.generation_tokens >= cap else ""
+        if not error and not text.strip() and result.language != [None]:
+            raise RuntimeError(f"检出语种但转写为空，请复核 {start/SR:.2f}–{end/SR:.2f}s")
+        empty = not text.strip() or (not bypass_vad and rms < 0.002 and len(text) <= 32 and SILENCE_HALLUCINATION_RE.fullmatch(text))
+        if not error and not empty:
+            items = aligner.generate(clip, text=text, language="Chinese").items
+            def timeline(items, offset=0):
+                return [(w.start_time + offset, w.end_time + offset) for w in items]
+            def bad(times):
+                return next((i for i, (a, b) in enumerate(times) if not 0 <= a <= b <= len(clip)/SR + 0.1
+                             or i and (a < times[i-1][0] or b < times[i-1][1])), None)
+            times = timeline(items)
+            fault = bad(times)
+            if fault is not None:
+                # Re-align only the suspect suffix with a trusted lead-in, once.
+                anchor = times[fault-1][0] if fault else 0
+                split = next((i for i in range(fault) if anchor - 20 <= times[i][0] < len(clip)/SR), 0)
+                sample = round(times[split][0] * SR) if split else 0
+                offset = sample / SR
+                suffix = [w.text for w in items[split:]]
+                retry = aligner.generate(clip[sample:], text=" ".join(suffix), language="Chinese").items
+                items = [*items[:split], *retry]
+                times[split:] = timeline(retry, offset)
+                if [w.text for w in retry] != suffix or any(w.start_time < 0 for w in retry) or bad(times) is not None:
+                    error = "重对齐词序不一致或词级时间轴倒退或越界"
+        if error:
+            if depth >= 3 or end - start < 30 * SR:
+                raise RuntimeError(f"{error}（{start/SR:.2f}–{end/SR:.2f}s）")
             pending.extend(((end, depth + 1), ((start + end) // 2, depth + 1)))
             continue
         chunks.append(dict(sample_start=start, sample_end=end, rms=rms, tokens=result.generation_tokens, language=result.language))
-        text = result.text
-        empty = not text.strip()
-        if empty and result.language != [None]:
-            raise RuntimeError(f"检出语种但转写为空，请复核 {start/SR:.2f}–{end/SR:.2f}s")
-        if empty or (not bypass_vad and rms < 0.002 and len(text) <= 32 and SILENCE_HALLUCINATION_RE.fullmatch(text)):
+        if empty:
             start = end
             continue
-        # Align the original text without normalizing away punctuation, spaces or zero-length units.
-        items = aligner.generate(clip, text=text, language="Chinese").items
-        # A trailing timestamp can overshoot the clip. Realign the same suffix once, never re-decode.
-        split, offset = len(items), 0
-        if items and items[-1].end_time > len(clip)/SR + 0.1:
-            split = next((k for k, w in enumerate(items) if len(clip)/SR - 20 <= w.start_time < len(clip)/SR), 0)
-            sample = round(items[split].start_time * SR) if split else 0
-            offset = sample/SR
-            suffix = [w.text for w in items[split:]]
-            retry = aligner.generate(clip[sample:], text=" ".join(suffix), language="Chinese").items
-            if [w.text for w in retry] != suffix or any(w.start_time < 0 for w in retry):
-                raise RuntimeError("重对齐词序不一致")
-            items = [*items[:split], *retry]
         pos, first = 0, len(words)
         for k, item in enumerate(items):
             i = text.find(item.text, pos)
@@ -1020,10 +1031,7 @@ def _mlx_segments(samples, runtime, recovery, bypass_vad):
                 raise RuntimeError("对齐词与转写原文不一致")
             if len(words) > first:
                 words[-1]["word"] += text[pos:i]
-            shift = offset if k >= split else 0
-            left, right = item.start_time + shift, item.end_time + shift
-            if not 0 <= left <= right <= len(clip)/SR + 0.1 or (words and start/SR+left < words[-1]["start"]):
-                raise RuntimeError("词级时间轴倒退或越界")
+            left, right = times[k]
             pos = i + len(item.text)
             words.append(dict(word=text[:pos] if len(words) == first else item.text,
                               start=min(start/SR+left, end/SR), end=min(start/SR+right, end/SR)))
@@ -1131,6 +1139,36 @@ def validate_asr(data):
         raise RuntimeError("转写全文与分段不一致")
 
 
+@contextmanager
+def asr_lock(timeout=1800):
+    # The OS owns liveness: process exit releases the lock even after a crash. Never unlink its inode.
+    path = shared_asr_path().with_name("asr.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as f:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                f.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise EnvironmentBlocked("其他任务仍在转写或识别说话人，等待超时，请稍后续跑") from None
+                time.sleep(0.25)
+        f.truncate(0)
+        f.write(json.dumps(dict(pid=os.getpid(), started_at=time.time())).encode())
+        f.flush()
+        yield
+
+
+@asr_lock()
 def infer_asr(media, lookup, mode="normal"):
     started = time.perf_counter()
     runtime = reach_runtime()
@@ -1174,6 +1212,7 @@ def format_segments(segments: list[dict]) -> str:
     return "\n\n".join(f"[{s['start']:.2f}–{s['end']:.2f}s] {s['text'].strip() or '【空文本】'}" for s in segments)
 
 
+@asr_lock()
 def diarize(media: Path | str, work: Path | str) -> dict:
     work = Path(work)
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -1363,6 +1402,7 @@ def diarize_existing(manifest_path: Path) -> dict:
 
     body, speaker_count = merge_transcript(asr, rows, speech["duration"])
     quality = write_draft(draft_path, body, speech["duration"])
+    quality["speaker_wav_sig"] = media_signature(work / "audio.wav")
     data.update(speaker_count=speaker_count, speaker_limit=3, diarized=True, duration=speech["duration"], draft=str(draft_path), draft_quality=quality)
     timings = data.setdefault("timings", {})
     timings["diarization_followup"] = round(time.perf_counter() - started, 3)
@@ -1370,7 +1410,7 @@ def diarize_existing(manifest_path: Path) -> dict:
     return {"status": "diarized", "manifest": str(manifest_path), "draft": str(draft_path), "speaker_count": speaker_count, "draft_quality": quality, "timings": timings}
 
 
-def acquisition(path: Path | str, action: str, route: str | None = None, outcome: str | None = None, detail: str = "", media: Path | str | None = None, info: dict | None = None) -> dict:
+def acquisition(path: Path | str, action: str, route: str | None = None, outcome: str | None = None, detail: str = "", media: Path | str | None = None, info: dict | None = None, *, fetched=None) -> dict:
     """Persist complete attempts in this item's authoritative source/manifest (supports B-first BABA and legacy ABAB)."""
     path = Path(path)
     if not path.is_file() and action in ("begin", "skip"):
@@ -1409,6 +1449,8 @@ def acquisition(path: Path | str, action: str, route: str | None = None, outcome
             if file is None or not file.is_file() or not file.stat().st_size:
                 raise ValueError("成功须提供实际非空媒体文件")
             data["media"] = str(file)
+            if fetched or (fetched is None and (attempts[-1]["route"] == "A" or data.get("import_target") == str(file))):
+                attempts[-1]["download_sig"] = media_signature(file)
             if info is not None:
                 data["source_info"] = info
         attempts[-1].update(outcome=outcome, detail=detail)
@@ -1523,7 +1565,7 @@ def fetch_verified_media(urls: str | list[str], platform: str, output: Path, sta
             except PermissionError:
                 shutil.copyfile(part, output)
             if state_path is not None:
-                acquisition(state_path, "finish", outcome="success", media=output, info=read_json(info_json) if info_json else None)
+                acquisition(state_path, "finish", outcome="success", media=output, fetched=True, info=read_json(info_json) if info_json else None)
             return {"status": "downloaded", "media": str(output), "url_used": candidate, "bytes": output.stat().st_size, "duration": probed["duration"], "streams": probed["streams"]}
         raise RuntimeError("；".join(errors) if errors else "全部候选直链下载失败")
     except Exception as exc:
@@ -1908,7 +1950,7 @@ def yaml_line(key: str, value) -> str:
     return f"{key}:" if value is None or value == "" else f"{key}: {json.dumps(value, ensure_ascii=False)}"
 
 
-def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False, filename_suffix: str = "", duration: float | None = None) -> dict:
+def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False, filename_suffix: str = "", duration: float | None = None, replace_sha=None) -> dict:
     """Validate reviewed body and save canonical 7-field Markdown note with readback verification."""
     if platform not in VALID_PLATFORMS:
         raise ValueError(f"平台必须为 {sorted(VALID_PLATFORMS)} 之一")
@@ -1961,7 +2003,7 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
     content = "\n".join(frontmatter) + str(body).strip() + "\n"
 
     existing = find_existing_work(output_dir, url)
-    if existing and (not replace_path or existing.resolve() != Path(replace_path).resolve()):
+    if existing and not replace_path:
         raw = existing.read_bytes()
         if raw.decode("utf-8").replace("\r\n", "\n") == content:
             return {"status": "saved", "output": str(existing), "title": final_title, "published": pub_value,
@@ -1970,7 +2012,9 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
         return {"status": "existing_needs_format_review", "output": str(existing)}
 
     if replace_path:
-        target = Path(replace_path).resolve()
+        target = Path(replace_path)
+        if not replace_sha or not existing or target != existing or target.is_symlink() or target.stat().st_nlink != 1 or _sha256(target) != replace_sha:
+            raise ValueError("原稿缺失、变动或缺少原散列，停止替换")
         if backup_dir is not None:
             backup_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, backup_dir / "replaced.md")
@@ -1983,8 +2027,14 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
         while target.exists():
             target = output_dir / f"{base}-{suffix}.md"
             suffix += 1
-    with target.open("w" if replace_path else "x", encoding="utf-8") as handle:
-        handle.write(content)
+    with target.open("r+b" if replace_path else "xb") as handle:
+        if replace_path:
+            if not os.path.samestat(os.fstat(handle.fileno()), target.lstat()) or hashlib.sha256(handle.read()).hexdigest() != replace_sha:
+                raise ValueError("原稿已变动，停止替换")
+            handle.seek(0)
+        handle.write(content.replace("\n", os.linesep).encode("utf-8"))
+        if replace_path:
+            handle.truncate()
         handle.flush()
         os.fsync(handle.fileno())
 
@@ -2002,7 +2052,7 @@ def transcribe_and_merge(
     media: Path, work: Path, *, speakers: bool = False, expected_duration: float | None = None,
     replacing: bool = False, reuse_asr: Path | None = None,
 ) -> dict:
-    """Shared ASR + optional parallel diarization + quality-gated atomic staging across video platforms."""
+    """Shared ASR + optional queued diarization + quality-gated atomic staging across video platforms."""
     asr_work = (work / ".replace-staging") if replacing else work
     if replacing:
         shutil.rmtree(asr_work, ignore_errors=True)
@@ -2013,16 +2063,11 @@ def transcribe_and_merge(
         if speakers:
             script_self = str(Path(__file__).resolve())
             if reuse_asr and reuse_asr.is_file():
-                speech = json.loads(run([reach_runtime()["speaker_python"], script_self, "_diarize", str(media), str(asr_work)]).stdout)
-                asr_path = reuse_asr
-                timings.update(asr=0.0, diarization=round(speech["total"], 3))
+                asr_path, asr_sec = reuse_asr, 0.0
             else:
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    asr_task = pool.submit(run_asr, media, asr_work, executable)
-                    diar_task = pool.submit(run, [reach_runtime()["speaker_python"], script_self, "_diarize", str(media), str(asr_work)])
-                    asr_path, asr_sec = asr_task.result()
-                    speech = json.loads(diar_task.result().stdout)
-                timings.update(speech_parallel=round(time.perf_counter() - stage, 3), asr=round(asr_sec, 3), diarization=round(speech["total"], 3))
+                asr_path, asr_sec = run_asr(media, asr_work, executable)
+            speech = json.loads(run([reach_runtime()["speaker_python"], script_self, "_diarize", str(media), str(asr_work)]).stdout)
+            timings.update(asr=round(asr_sec, 3), diarization=round(speech["total"], 3))
             duration = speech.get("duration") or expected_duration
             rows = read_json(asr_work / "speakers.json")
         else:
@@ -2059,6 +2104,8 @@ def transcribe_and_merge(
         shutil.rmtree(asr_work, ignore_errors=True)
     draft = work / "draft.txt"
     quality = write_draft(draft, body, duration, quality=quality)
+    if speakers and not replacing:
+        quality["speaker_wav_sig"] = media_signature(work / "audio.wav")
     return {
         "replaced_invalid": False, "asr": str(asr_path), "draft": str(draft), "body": body,
         "draft_quality": quality, "speaker_count": speaker_count, "duration": duration, "timings": timings,
@@ -2142,17 +2189,20 @@ def finalize_manifest_note(
     content_type = "图文" if data.get("content_type") in ("图文", "纯文字") else "视频"
     cur_sig, stored_silence = recorded_media_evidence(data)
     allow_silence = bool(verified_silence or stored_silence)
-    effective_replace = replace_path
-    if effective_replace is None and data.get("status") == "saved" and data.get("output") and data.get("output_sha256"):
-        prev_out = Path(data["output"]).expanduser().resolve()
-        if prev_out.parent == target_dir and prev_out.is_file():
-            try:
-                if hashlib.sha256(prev_out.read_bytes()).hexdigest() == str(data["output_sha256"]):
-                    effective_replace = prev_out
-            except OSError:
-                pass
+    effective_replace, url = replace_path, data["url"]
+    if data.get("output") and Path(data["output"]).parent.resolve() == target_dir:
+        effective_replace = Path(data["output"])
+    if effective_replace:
+        from source_list import note_url
+        if not effective_replace.is_file():
+            raise ValueError("原稿缺失、变动或缺少原散列，停止替换")
+        old = note_url(effective_replace)
+        if not same_work(old, url) or effective_replace.parent.resolve() != target_dir:
+            raise ValueError("替换目标与本篇不符")
+        if urlsplit(old).query and not urlsplit(url).query:
+            url = old
     saved = save_standard_note(
-        url=data["url"], platform=platform, title=title_override if title_override is not None else data.get("title", ""),
+        url=url, replace_sha=data.get("output_sha256") or data.get("replace_sha256"), platform=platform, title=title_override if title_override is not None else data.get("title", ""),
         author=data.get("author", ""), published=raw_pub, like_count=like_val, content_type=content_type,
         tags=final_tags, body=body, output_dir=target_dir, work_id=str(data.get("id") or data.get("key") or ""),
         draft_text=draft_text, is_transcript=(content_type == "视频"), replace_path=effective_replace,
@@ -2164,8 +2214,9 @@ def finalize_manifest_note(
     if allow_silence:
         data["verified_silence"] = True
         data["verified_silence_sig"] = cur_sig
-    data.update(status="saved", output=saved["output"], title=saved["title"], published=saved["published"], tags=saved.get("tags", final_tags), output_dir=str(target_dir))
+    data.update(status="saved", url=url, output=saved["output"], title=saved["title"], published=saved["published"], tags=saved.get("tags", final_tags), output_dir=str(target_dir))
     data["output_sha256"] = saved["output_sha256"]
+    data.pop("replace_sha256", None)
     timings = data.setdefault("timings", {})
     timings["finalize"] = round(time.perf_counter() - started, 3)
     if "started_at_epoch" in data:
@@ -2223,9 +2274,12 @@ def run_media_cli(parser, *, partial_error=False, compact_errors=False):
     return int(status in ("needs_media", "needs_image_ocr", "invalid_draft", "failed") or (partial_error and status == "partial"))
 
 
-def audit_batch(directory: Path, source_list=None, selection=None) -> dict:
+def audit_batch(directory: Path, source_list=None, selection=None, *, audited=None) -> dict:
     """Read existing per-work receipts only. Parallel stage durations are not a batch clock."""
     from source_list import load_table, note_url
+    from account_data import PLATFORMS
+    platforms = {**PLATFORMS, "weixin": "微信公众号", "weixin-short": "微信公众号",
+                 **{i["kind"]: p["name"] for p in NOTE_PLATFORMS for i in p["identities"]}}
     if not directory.is_dir():
         raise ValueError("请指定本批过程目录")
     rows = load_table(source_list)[-1] if source_list else None
@@ -2279,6 +2333,8 @@ def audit_batch(directory: Path, source_list=None, selection=None) -> dict:
             if work_identity(note_url(output, text)) != key:
                 raise ValueError("成稿身份不符")
             _, header, body = text.split("---\n", 2)
+            if [v.strip().strip("\"'") for v in re.findall(r"^平台:(.*)$", header, re.M)] != [platforms[key[0]]]:
+                issues["platform"].append(item)
             if (data.get("content_type") not in ("图文", "纯文字")
                     and _low_text_ratio(_effective_chars(body), data.get("duration"))
                     and not recorded_media_evidence(data)[1]):
@@ -2288,6 +2344,8 @@ def audit_batch(directory: Path, source_list=None, selection=None) -> dict:
             issues["invalid"].append(item)
             continue
         counts["saved"] += 1
+        if audited is not None:
+            audited[path] = data
         if re.findall(r"^([^\s:]+):", header, re.M) == fields and re.search(r"^  - \S", header, re.M):
             complete += 1
         else:
@@ -2309,7 +2367,7 @@ def audit_batch(directory: Path, source_list=None, selection=None) -> dict:
             if keys:
                 issues[name] = sorted(keys)
     hold = defaultdict(list)
-    for reason in ("unfinished", "invalid", "draft_sha256", "draft_quality", "doubtful", "uncovered", "low_text_ratio"):
+    for reason in ("unfinished", "invalid", "sha256", "platform", "draft_sha256", "draft_quality", "doubtful", "uncovered", "low_text_ratio"):
         for entry in issues.get(reason, []):
             hold[entry if isinstance(entry, str) else entry["manifest"]].append(reason)
     stamp = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat(timespec="milliseconds")
@@ -2321,6 +2379,53 @@ def audit_batch(directory: Path, source_list=None, selection=None) -> dict:
             "marked": marked if rows is not None else None, "wall": {**span, "timed": len(starts)},
             "stage_seconds": {k: round(v, 3) for k, v in stages.items()},
             **{k: sum(e["count"] for e in issues.get(k, [])) for k in ("doubtful", "uncovered")}, "issues": dict(issues)}
+
+
+def _trash(path):
+    if sys.platform == "darwin":
+        run(["/usr/bin/trash", path])
+    elif sys.platform == "win32":
+        from base64 import b64encode
+        name = b64encode(str(path).encode()).decode()
+        run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference='Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; "
+             f"$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{name}')); if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($p)).DriveType -ne 'Fixed') {{ throw '非本机磁盘' }}; "
+             "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p,'AllDialogs','SendToRecycleBin','ThrowException')"])
+    else:
+        raise EnvironmentBlocked("此系统未配置可恢复回收方式")
+    if os.path.lexists(path):
+        raise OSError(f"未移入废纸篓：{path}")
+
+
+def cleanup_batch(directory, apply, source_list=None, selection=None):
+    directory = Path(directory).resolve()
+    audited = {}
+    audit = audit_batch(directory, source_list, selection, audited=audited)
+    held = {item["manifest"] for item in audit["media_hold"]}
+    files = []
+    for manifest, data in audited.items():
+        work = manifest.parent
+        if str(manifest.relative_to(directory)) in held or manifest.is_symlink() or work.resolve() != work:
+            continue
+        if read_json(manifest) != data or _sha256(Path(data["output"])) != data.get("output_sha256"):
+            continue
+        if work_identity(data["url"]) in audit["issues"].get("unexpected", []):
+            continue
+        last = ((data.get("acquisition") or {}).get("attempts") or [{}])[-1]
+        sig = last.get("download_sig") if last.get("outcome") == "success" else None
+        media = Path(data.get("media") or "")
+        if data.get("media_sig") and data["media_sig"] != sig:
+            sig = None
+        wav = work / "audio.wav"
+        for path, sig in ((media, sig), (wav, (data.get("draft_quality") or {}).get("speaker_wav_sig"))):
+            if not sig or path.parent != work or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1 or media_signature(path) != sig or str(path) in files:
+                continue
+            if not re.fullmatch(r"media\.(?:mp4|m4a)|(?:source|audio)\.(?:mp4|m4a|webm|mkv|mov|mp3|aac|wav|flac|ogg|opus)", path.name, re.I):
+                continue
+            if apply:
+                _trash(path)
+            files.append(str(path))
+    return {"status": "applied" if apply else "preview", "files": files, "media_hold": audit["media_hold"]}
 
 
 def _cli_main() -> int:
@@ -2337,7 +2442,7 @@ def _cli_main() -> int:
         parser.add_argument("--media", type=Path)
         parser.add_argument("--info-json", type=Path)
         args = parser.parse_args()
-        result = acquisition(args.path, args.action, args.route, args.outcome, args.detail, args.media, read_json(args.info_json) if args.info_json else None)
+        result = acquisition(args.path, args.action, args.route, args.outcome, args.detail, args.media, read_json(args.info_json) if args.info_json else None, fetched=False)
         result = result["acquisition"]
 
     elif command == "fetch-media":
@@ -2353,12 +2458,15 @@ def _cli_main() -> int:
         args = parser.parse_args()
         result = fetch_verified_media(args.url, args.platform, args.output, args.state, args.route, args.timeout, require_audio=args.require_audio, expected_duration=args.expected_duration, info_json=args.info_json)
 
-    elif command == "audit-batch":
+    elif command in ("audit-batch", "cleanup-batch"):
+        if command == "cleanup-batch":
+            parser.add_argument("--apply", action="store_true")
         parser.add_argument("--dir", type=Path, required=True)
         parser.add_argument("--source-list", type=Path)
         parser.add_argument("--selection", type=Path)
         args = parser.parse_args()
-        result = audit_batch(args.dir, args.source_list, args.selection)
+        result = (cleanup_batch(args.dir, args.apply, args.source_list, args.selection)
+                  if command == "cleanup-batch" else audit_batch(args.dir, args.source_list, args.selection))
 
     elif command == "save-note":
         parser.add_argument("--meta", type=Path, required=True)

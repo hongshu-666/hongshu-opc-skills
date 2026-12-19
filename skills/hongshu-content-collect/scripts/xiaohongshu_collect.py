@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
     media_commands, run_media_cli, source_prepare_args,
     EnvironmentBlocked, NoSpeechDetected, _next_acquisition_route, acquisition, acquisition_denied, cancel_pending_acquisition,
-    checked_draft, clean_topic_title, default_work_root, image_count, image_text_count, reassess_repetition,
+    _sha256, checked_draft, clean_topic_title, default_work_root, image_count, image_text_count, reassess_repetition,
     executable, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     explicit_media_changed, image_draft_body, is_environment_error, media_signature, probe_media, read_json, run,
     record_manifest, retarget_prepared, safe_error, transcribe_and_merge, write_draft, write_json,
@@ -98,8 +98,10 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
     explicit_media = Path(data["media"]).expanduser().resolve() if data.get("media") else None
     replacing_media = False
     expected = image_count(data) if data["content_type"] == "图文" else 0
-    if manifest.exists():
-        previous = read_json(manifest)
+    resuming = manifest.exists()
+    previous = read_json(manifest) if resuming else {}
+    proof = {"replace_sha256": previous.get("replace_sha256") or previous.get("output_sha256") or _sha256(replace)} if replace else {}
+    if resuming:
         if note_id(previous.get("url", "")) != data["id"]:
             raise ValueError("现有状态与作品不匹配")
         replacing_media = explicit_media is not None and explicit_media_changed(explicit_media, previous)
@@ -119,6 +121,8 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
             if not moved and previous.get("status") == "saved" and Path(previous.get("output", "")).is_file():
                 return {"status": "existing_needs_format_review", "output": previous["output"]}
             if not expected and previous.get("status") == "prepared" and Path(previous.get("draft", "")).is_file():
+                if replace and not previous.get("replace_sha256"):
+                    record_manifest(manifest, previous, replace=str(replace), **proof)
                 return {"status": "prepared", "manifest": str(manifest), "draft": previous["draft"], "reused": True}
             if previous.get("status") == "no_speech":
                 return previous
@@ -127,7 +131,7 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
     chosen_title = str(data.get("title") or raw_title)
     clean_title = clean_topic_title(chosen_title) or chosen_title.strip() or data["id"]
     hint = has_multi_speaker_hint(raw_title, chosen_title, data.get("text") or "")
-    data.update(title=clean_title, multi_speaker_hint=hint)
+    data.update(title=clean_title, multi_speaker_hint=hint, **proof)
     use_speakers = bool(speakers or data.get("speakers"))
     timings = {}
 
@@ -191,7 +195,7 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
                     denied = acquisition_denied(exc, unauthenticated_cli=True)
                     acquisition(source_path, "finish", outcome="denied" if denied else "failed", detail=safe_error(exc))
                     return {"status": "blocked" if denied else "needs_media", "route": None if denied else "B", "source": str(source_path), "error": safe_error(exc), "download_seconds": round(time.perf_counter() - stage, 3)}
-        data.update(id=note_id(data["url"]), title=clean_title, multi_speaker_hint=hint, output_dir=str(output_dir))
+        data.update(id=note_id(data["url"]), title=clean_title, multi_speaker_hint=hint, output_dir=str(output_dir), **proof)
         data.setdefault("started_at_epoch", time.time())
         timings["download"] = round(time.perf_counter() - stage, 3)
 

@@ -2,7 +2,7 @@
 name: hongshu-cross-post
 description: 立即或定时分发视频和图文，支持公众号发表或存草稿、小红书图文存草稿，可打开各平台后台或小红书草稿箱。跨对话问「刚才那批约上了吗」、查批次进度、续跑、查后台排期、草稿、发表记录或发布偏好时使用，即使没提平台名。
 metadata:
-  version: "0.8.0"
+  version: "0.8.1"
   short-description: 跨平台分发视频和图文，支持批量预约、小红书图文草稿、公众号发表或草稿和跨对话查回执。
   origin: hongshu
 ---
@@ -15,7 +15,7 @@ metadata:
 | 用户意图 | 执行入口 |
 |---|---|
 | 发布或存草稿 | 读[任务清单](references/run.md)。完整清单或明确指令即授权相应动作。任务 JSON 存素材目录外，执行 `sh scripts/run.sh run 任务.json`。已返回核实分钟就直接报告。 |
-| 看进度或补跑 | run --status 批次号；后台仍在运行就继续等待。提示集中扫码或进程中断时 run --resume 批次号。 |
+| 看进度或补跑 | 运行中或 login 时用 `sh scripts/run.sh run --status 批次号` 跟进，按已弹出的官网提示验证。登录过期暂停（paused）或中断时直接用 `sh scripts/run.sh run --resume 批次号`，按需弹窗，不另用 open 补登。若此前手动 open，请先保存并关闭专用 Chrome 全部标签页。 |
 | 查旧稿、排期、草稿 | `sh scripts/run.sh query --batch 批次号`，单项加 `--item 任务键`。查小红书图文草稿用 `sh scripts/run.sh query --platform xhs --drafts`，查平台发表或排期用 `sh scripts/run.sh query --platform 平台`。 |
 | 打开平台后台或草稿箱 | `sh scripts/run.sh open 目标...`，可多选 `mp`、`douyin`、`xhs`、`bilibili`、`channels`、`xhs-drafts`（小红书图文草稿箱）。复用专用 Chrome，关闭所有标签页后释放浏览器。 |
 | 查、记住或清除偏好 | `sh scripts/run.sh pref show` 查偏好；设置时读[偏好键表](references/run.md#偏好)；清除用 `sh scripts/run.sh pref clear 平台-体裁`。亮出生效项，临时要求优先。 |

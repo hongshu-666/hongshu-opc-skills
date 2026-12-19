@@ -22,11 +22,11 @@ PowerShell 用 `& $NODE` / `& $PYTHON`。抖音／小红书在专用 Chrome 活�
 
 按示例命名，不加日期。博主名取 `source.account_name`，缺失用账号标识。只写四字段 YAML（作者／平台／采集日期／原文链接）、有昵称时的一级标题、作品清单二级标题及序号／选题／点赞数／链接／录入状态五列。说明、覆盖与缺口只进简报。「最近 N 条再按赞排」用 `--select order --sort likes`，「取点赞前 N 条」用 `--select likes --sort likes`。可指定 `--sort order` 或 `--sort date`，`--with-date` 仅填已核实的发布日期。
 
-- 新增或刷新用 `source_list.py update <清单.md> --input <本轮批次JSON或已保存批次目录> --work-dir <本表独立缓存>`，默认保留旧题、历史行、进度和自定义列，按赞重排，`--sort order` 按本批主页顺序再列历史。缺主页须先核实才加 `--allow-missing-homepage`。用 `source_list.py check <清单.md>` 核验，非按赞表加 `--sort order`。
+- 新增或刷新用 `source_list.py update <清单.md> --input <本轮批次JSON或已保存批次目录> --work-dir <本表独立缓存>`，分报新增、点赞变化、本轮刷新与历史沿用。`--watch-min-likes N` 列出本次新跨线待复核项，不改状态。保留旧题、历史行、进度和自定义列，按赞重排，`--sort order` 按本批主页顺序再列历史。缺主页须先核实才加 `--allow-missing-homepage`。用 `source_list.py check <清单.md>` 核验，非按赞表加 `--sort order`。
 - 更新全部仅查指定目录已有清单。按 YAML 原文链接的 `homepage_key`（去 www、尾斜线和查询）去重。同号只采一次，`--expect-min` 取副本最大条数，同批分表更新，进度独立。缺主页先报，不找新号。
 - 只重排用 `source_list.py reorder <清单.md> --work-dir <独立缓存>`。仅明确删减表行时加 `--min-likes N`，选片用 `select`。另存按指定位置，跨任务整体重建同名异文须确认后用 `--replace`。
 
 抖音卡片的播放量不能填点赞。用户明确要按赞选集或排序且有缺值时，运行 `"$NODE" "$SKILL_DIR/scripts/browser_collect.js" likes "<缓存目录/过程批次.json>" [--tab <tabId>]`，补完再 `save` 及导出。已有表用 `update` 刷新。
-小红书遇「电脑设备登录超限」先确认是否有其他浏览器登录同一账号，在原任务页处理后用 `--tab` 续采。
+`not_found` 单列该篇不可见，继续其他作品。`site_restricted` 保存进度、暂停本平台批量访问，在保留页人工处理或切换账号后带 `--tab` 续跑。小红书遇「电脑设备登录超限」先确认是否有其他浏览器登录同一账号，在原任务页处理后用 `--tab` 续采。
 
 已有授权批次可直接 `save`，含 `source`（`url、column、observed_at、evidence`）及 `records`（`id、url、title、title_reviewed`；按需加 `likes_display、evidence.likes、published_display、date_kind`）。`notes` 字符串为普通备注，点赞未显示可记 `notes.likes`。

@@ -20,7 +20,7 @@ export async function verifyPhotoHome(ctx,t,s){
   return value;
 }
 
-export async function runPhotoTarget({ctx,id,job,out,onWarning},s,cmd){
+export async function runPhotoTarget({ctx,id,job,out,onQr,onWarning},s,cmd){
   const {key,t,assets:m,approval}=s,k=t.platform;
   s.list??=await backgroundTab(ctx);
   const xhsDraft=k==="xhs" && t.action==="draft";
@@ -39,7 +39,7 @@ export async function runPhotoTarget({ctx,id,job,out,onWarning},s,cmd){
   }
   if(cmd.op==="submit"){
     if(!s.prepared||cmd.approval!==approval||cmd.seen?.[key]!==s.prepared||!eligible(record))throw Error("成稿核对值不匹配或已经尝试提交");
-    await verifyCopy(s.edit,t,m,s.images);await checkImages(s.edit,k,m);
+    await verifyCopy(s.edit,t,m,s.images);await checkImages(s.edit,k,m,"提交前核对");
     const reserve=async(act=t.action)=>{
       const originalNote=s.images?.skipped;
       const note=xhsDraft?originalNote?.replace("已按普通笔记发出","已按普通笔记存草稿"):originalNote;
@@ -48,10 +48,10 @@ export async function runPhotoTarget({ctx,id,job,out,onWarning},s,cmd){
     };
     if(xhsDraft)await saveXhsDraft(s.edit,reserve);
     else {
-      const out0=await submitButton(s.edit,t,reserve);
+      const out0=await submitButton(s.edit,t,reserve,onQr);
       if(out0?.needsQr){
-        if(record?.session===id){record={...record,state:"needs_user"};await save(marker,record);}
-        const e=Error(out0.message);e.handoff={status:"needs_user",message:out0.message,requiresVisibleLogin:true,pageKept:false};throw e;
+        if(out0.cancelled && record?.session===id && record.state==="uncertain"){record={...record,state:"needs_user"};await save(marker,record);}
+        const e=Error(out0.message);e.handoff={status:"needs_user",kind:out0.kind,message:out0.message,requiresVisibleLogin:true,pageKept:false};throw e;
       }
       if(out0?.fallback){record={...record,fallback:out0.fallback,fallbackAppmsgid:out0.appmsgid};await save(marker,record);}
       await s.edit.waitForTimeout(1200);

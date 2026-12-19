@@ -8,9 +8,9 @@ import {home,launch,backgroundTab} from "./runtime.js";
 import {read,save} from "./control.js";
 import {digest} from "./material.js";
 import {makePlan,assetHash,readAssets,pref,preferenceSnapshot} from "./plan.js";
-import {executeJob} from "./item.js";
+import {executeJob,verifyIdentity} from "./item.js";
 import {alive,withLease} from "./lease.js";
-import {challengeOn} from "./account.js";
+import {challengeOn,boundAccount} from "./account.js";
 import {config} from "./platforms.js";
 
 const batches=path.join(home,"batches");
@@ -89,6 +89,31 @@ async function writeOnce(file,value) {
   try{await save(file,value,{exclusive:true});return true;}
   catch(e){if(e.code!=="EEXIST")throw e;await read(file);return false;}
 }
+// Keep the original login page alive through redirects and secondary challenges.
+async function loginOnly(ctx,keeper,t){
+  const k=t.platform,task=structuredClone(t.execution.tasks[0]),mp=k==="mp";
+  const cfg=mp?{hosts:["mp.weixin.qq.com"]}:config(k);
+  const scheduled=t.job.mode==="scheduled";
+  if(!(task.photo && (!scheduled || mp)))task.t.account=await boundAccount(k,task.t.account);
+  const deadline=Date.now()+900000;
+  while(Date.now()<deadline){
+    try{
+      await verifyIdentity(ctx,task,scheduled);
+      return;
+    }catch(e){
+      if(e.handoff?.status!=="needs_user")throw e;
+      const tab=task.home||ctx.pages().find(p=>p!==keeper);
+      if(!tab)break;
+      while(!tab.isClosed() && Date.now()<deadline){
+        await delay(800);
+        if(await challengeOn(tab,cfg).catch(()=>true))continue;
+        if(!mp || await tab.locator(".weui-desktop-account__info .acount_box-nickname, .weui-desktop-person_info .weui-desktop_name").filter({visible:true}).count().catch(()=>0))break;
+      }
+      if(tab.isClosed())throw Error("验证窗口已关闭");
+    }
+  }
+  throw Error("本人验证超时或窗口已关闭");
+}
 async function work(id,mode,attempt) {
   const dir=batchDir(id),stateFile=path.join(dir,"state.json"),planFile=path.join(dir,"plan.json"),ownerFile=path.join(dir,"owner.json");
   if(!/^[0-9a-f-]{36}$/.test(attempt)||!["new","resume"].includes(mode))throw Error("批次启动参数无效");
@@ -110,28 +135,37 @@ async function work(id,mode,attempt) {
         for(const t of plan.rows)state.items[t.key]={session:randomUUID(),state:"pending"};
         await checkpoint();await save(planFile,plan);
       }
-      const interactive=mode==="resume" && Object.values(state.items).some(r=>r.state==="needs_login");
-      const deferred=new Set();
+      const switched=new Set(),deferred=new Map();
+      const close=async()=>{if(ctx)await ctx.close();ctx=null;};
       for(const t of plan.rows){
         const r=state.items[t.key],scope=JSON.stringify([t.platform,t.accountId]);
-        const prior=(await ledger()).find(e=>e.session===r.session);
-        const op=nextOperation(r,prior);
-        if(op==="skip"){
-          r.state="done";r.clicked=true;r.receipt=prior||r.receipt;delete r.reason;delete r.next;continue;
-        }
-        if(deferred.has(scope)){r.state="needs_login";r.reason="同账号等待集中扫码";r.next="resume";continue;}
-        state.active=t.key;await checkpoint();
-        let keeper;
-        try{
-          ctx??=await launch({visible:interactive});
+        const latest=async()=> (await ledger()).find(e=>e.session===r.session);
+        let keeper,actionWindow=false,actionTried=false;
+        const launchFor=async visible=>{
+          ctx??=await launch({visible});
           keeper=ctx.pages()[0]||await backgroundTab(ctx);
-          const deadline=Date.now()+900000;
+        };
+        try{
           for(;;){
+            const prior=await latest(),op=nextOperation(r,prior);
+            if(op==="skip"){
+              r.state="done";r.clicked=true;r.receipt=prior||r.receipt;delete r.reason;delete r.next;break;
+            }
+            if(deferred.has(scope)){r.state="needs_login";r.reason=deferred.get(scope);r.next="resume";break;}
+            if(actionWindow && op!=="prepare"){await close();actionWindow=false;continue;}
+            if(r.state==="needs_login"){
+              r.state=op==="recover"?"uncertain":"pending";delete r.reason;delete r.next;
+            }
+            state.active=t.key;await checkpoint();
+            await launchFor(actionWindow);
             try{
               const assets=op==="prepare"?await readAssets(pair(t.job)):undefined;
               if(assets && assetHash(assets)!==t.signature)throw Error("素材已变化，请核对该项");
               const result=await executeJob(r.session,structuredClone(t.job),{
                 execution:t.execution && structuredClone(t.execution),assets,context:ctx,recover:op==="recover",
+                onQr:async message=>{
+                  state.status="login";r.reason=message;r.next="请在官网扫码";await checkpoint();
+                },
                 onWarning:async warning=>{
                   const entry=t.key+" "+warning;
                   state.warnings??=[];
@@ -143,37 +177,45 @@ async function work(id,mode,attempt) {
               });
               if(result.next==="recover"||result.state==="uncertain"||result.verified===false)
                 throw Error(result.reason||result.error||"已点击，待核实");
-              const actual=(await ledger()).find(e=>e.session===r.session && e.state==="receipt");
-              if(!actual)throw Error("尚无作品管理或草稿回执");
+              const actual=await latest();
+              if(actual?.state!=="receipt")throw Error("尚无作品管理或草稿回执");
               r.state="done";r.clicked=true;r.receipt=actual;delete r.reason;delete r.next;break;
             }catch(e){
-              const needs=e.handoff?.status==="needs_user";
-              if(!needs||!interactive||Date.now()>=deadline)throw e;
-              state.status="login";r.state="needs_login";r.reason=e.message;r.next="请在官网扫码";await checkpoint();
-              // Keep the original QR challenge alive. Opening the composer again
-              // while the phone is scanning can invalidate its code on some sites.
-              const cfg=t.platform==="mp"?{hosts:["mp.weixin.qq.com"]}:config(t.platform);
-              let waiting=true;
-              while(waiting && Date.now()<deadline){
-                await delay(2000);waiting=false;
-                for(const tab of ctx.pages().filter(tab=>tab!==keeper)){
-                  if(await challengeOn(tab,cfg).catch(()=>null)){waiting=true;break;}
-                }
+              if(mode!=="resume" || e.handoff?.status!=="needs_user")throw e;
+              if(e.handoff.kind==="action_qr"){
+                if(nextOperation(r,await latest())!=="prepare")throw Error("已点击发表，仅可续查");
+                if(actionTried)throw e;
+                await close();
+                actionTried=actionWindow=true;
+                continue;
               }
-              if(waiting)throw e;
-              state.status="running";
-              for(const tab of ctx.pages())if(tab!==keeper)await tab.close().catch(()=>{});
-              if((await ledger()).some(v=>v.session===r.session))throw e;
+              if(switched.has(scope)){
+                e.message="登录态未能复用，请核对官网验证状态后续跑";
+                throw e;
+              }
+              await close();
+              actionWindow=false;
+              try{
+                await launchFor(true);
+                switched.add(scope);
+                state.status="login";r.state="needs_login";r.reason=e.message;r.next="请在官网验证";await checkpoint();
+                try{await loginOnly(ctx,keeper,t);}
+                catch(err){err.handoff={status:"needs_user"};throw err;}
+              }finally{await close();}
+              state.status="running";delete r.reason;delete r.next;
             }
           }
         }catch(e){
-          const record=(await ledger()).find(v=>v.session===r.session);
+          const record=await latest();
           r.clicked=Boolean(record && record.state!=="needs_user")||r.clicked===true;
-          if(e.handoff?.status==="needs_user"){deferred.add(scope);r.state="needs_login";r.next="resume";}
-          else {r.state=r.clicked?"uncertain":"failed";r.next=r.clicked?"query / resume 只续查":"修正后续接";}
+          if(e.handoff?.status==="needs_user"){
+            if(e.handoff.kind!=="action_qr")deferred.set(scope,"同账号暂停："+message(e));
+            r.state="needs_login";r.next=r.clicked?"resume 只续查":"resume";
+          }else {r.state=r.clicked?"uncertain":"failed";r.next=r.clicked?"query / resume 只续查":"修正后续接";}
           r.reason=message(e);
         }finally{
-          if(ctx)for(const tab of ctx.pages())if(tab!==keeper)await tab.close().catch(()=>{});
+          if(actionWindow)await close();
+          else if(ctx && keeper)for(const tab of ctx.pages())if(tab!==keeper)await tab.close().catch(()=>{});
           state.status="running";delete state.active;await checkpoint();
         }
       }
@@ -194,8 +236,9 @@ async function work(id,mode,attempt) {
     }
     const owner=await read(ownerFile);
     const same=!owner?.released&&await alive(owner);
-    if(!same)await writeOnce(stateFile,{status:"busy",reason:e.message,items:{}});
-    await save(notice,{busy:true,same,message:e.message});
+    const hint="专用浏览器正被占用（可能是其他任务运行中，或手动打开的平台窗口未关闭）。若已手动打开专用 Chrome，请保存编辑并关闭其全部标签页后重试，否则请等待任务结束。";
+    if(!same)await writeOnce(stateFile,{status:"busy",reason:hint,items:{}});
+    await save(notice,{busy:true,same,message:same?e.message:hint});
   }
 }
 async function preview(file){
