@@ -63,12 +63,14 @@ def normalize(raw, block):
                 coords(row['at'], (2,))
                 if key == 'labels':
                     text = row['text']
-                    require(isinstance(text, str) and re.fullmatch(r'[\u3400-\u4dbf\u4e00-\u9fff]{1,16}', text),
-                            '标注只用中文短词')
+                    require(isinstance(text, str) and len(text) <= 16
+                            and re.fullmatch(r'[\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9%]+', text)
+                            and not re.search(r'(?<![0-9])%|[A-Za-z]{5}', text),
+                            '标注用中文、数字、数字后百分号或至多 4 个字母的缩写')
                     chars += len(text)
             result[key].append(row)
     loc = base
-    require(2 <= chars <= 16 and sum(map(len, result.values())) <= 12, '合计 2–16 个汉字、最多 12 个图元')
+    require(2 <= chars <= 16 and sum(map(len, result.values())) <= 12, '合计 2–16 个字符、最多 12 个图元')
     return result
 
 
@@ -114,15 +116,18 @@ def paint(data, block, font, lang, measure, bounds, draw_text):
         if l < PAD*Q or y < PAD*Q or r > (W-PAD)*Q or b > (H-PAD)*Q:
             raise ValueError(f'{where}.{field} 图形或文字越界，请往内移。')
 
-    for item in data['boxes']:
+    objects = []
+    for j,item in enumerate(data['boxes']):
+        objects.append(f'boxes[{j}]')
         rect = tuple(n*Q for n in item['rect'])
         radius = Q * item['radius']
         color = ACCENT if item['accent'] else INK
         pen.rounded_rectangle(rect, radius, None if item['hollow'] else SAND,
                               color if item['outline'] else None, 6*Q)
         if item['outline']:
-            hit.rounded_rectangle(rect, radius, outline=255, width=6*Q)
+            hit.rounded_rectangle(rect, radius, outline=len(objects), width=6*Q)
     for j, path in enumerate(data['paths']):
+        objects.append(f'paths[{j}]')
         pts = list(_samples(path['points']))
         color, width = (ACCENT if path['accent'] else INK), Q*(6 if path['thin'] else 9)
         def stroke(segment):
@@ -131,7 +136,7 @@ def paint(data, block, font, lang, measure, bounds, draw_text):
                 h = width//2
                 check((x-h, y-h, x+h, y+h), f'paths[{j}]')
             pen.line(scaled, color, width, joint='curve')
-            hit.line(scaled, 255, width, joint='curve')
+            hit.line(scaled, len(objects), width, joint='curve')
         if path['dash']:
             for part in _dashes(pts):
                 stroke(part)
@@ -144,12 +149,13 @@ def paint(data, block, font, lang, measure, bounds, draw_text):
             for turn in (-.54, .54):
                 stroke([(x, y), (x-38*math.cos(angle+turn), y-38*math.sin(angle+turn))])
     for j, dot in enumerate(data['dots']):
+        objects.append(f'dots[{j}]')
         x, y = dot['at']
         rect = tuple(n*Q for n in (x-25, y-25, x+25, y+25))
         check(rect, f'dots[{j}]')
         color = ACCENT if dot['accent'] else INK
         pen.ellipse(rect, PAPER if dot['hollow'] else color, color, 7*Q)
-        hit.ellipse(rect, 255)
+        hit.ellipse(rect, len(objects))
     labels = []
     for j, label in enumerate(data['labels']):
         text, (x, y) = label['text'], label['at']
@@ -162,9 +168,25 @@ def paint(data, block, font, lang, measure, bounds, draw_text):
         box = (l+ox, t+oy, r+ox, b+oy)
         check(box, loc)
         gap = 16*Q
-        if mask.crop((box[0]-gap, box[1]-gap, box[2]+gap, box[3]+gap)).getbbox():
-            raise ValueError(f'{where}.{loc} 标注与线、点或其他标注过近，请留 16px。')
-        hit.rectangle(box, 255)
+        def collision(dx,dy):
+            l,t,r,b = box
+            return mask.crop((l+dx-gap,t+dy-gap,r+dx+gap,b+dy+gap)).getextrema()[1]
+        conflict = collision(0,0)
+        if conflict:
+            hint = '请调整附近图元'
+            for step in range(4, max(W,H), 4):
+                for xdir,ydir,name in ((0,-1,'上'),(0,1,'下'),(-1,0,'左'),(1,0,'右')):
+                    dx,dy = xdir*step*Q,ydir*step*Q
+                    if (PAD*Q <= box[0]+dx and box[2]+dx <= (W-PAD)*Q and PAD*Q <= box[1]+dy
+                            and box[3]+dy <= (H-PAD)*Q and not collision(dx,dy)):
+                        hint = f'建议向{name}移动约 {step}px'
+                        break
+                else:
+                    continue
+                break
+            raise ValueError(f'{where}.{loc} 与 {objects[conflict-1]} 距离不足 16px，{hint}。')
+        objects.append(loc)
+        hit.rectangle(box, len(objects))
         labels.append([round(z/Q) for z in box])
         draw_text(pen, ox, oy, text, face, ACCENT if label['accent'] else INK, lang)
     del pen, hit, mask

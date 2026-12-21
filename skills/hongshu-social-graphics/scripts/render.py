@@ -13,6 +13,7 @@ import random
 import re
 import shutil
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 
@@ -288,29 +289,169 @@ def explicit_rows(text, points, message):
             for a, z in zip(bounds, bounds[1:])]
 
 
+def _canvas(value):
+    if (not isinstance(value, (tuple, list)) or len(value) != 2
+            or any(type(v) is not int or v <= 0 for v in value) or value[0]*4 != value[1]*3):
+        raise ValueError('画布须为正整数 3:4。')
+    return tuple(value)
+
+
+def _subtitle_input(spec, base, old):
+    if old is not None:
+        if old.get('mode') != '字幕':
+            raise ValueError('字幕改版须提供原字幕记录。')
+        if spec.get('source_text',old.get('source_text')) != old.get('source_text'):
+            raise ValueError('改正文请用完整的新字幕输入，移除 reuse_record。')
+        for k in ('source_text', 'image_text', 'paragraph_separator', 'publish_copy', 'publish_title', 'theme', 'title'):
+            if k in old:
+                spec.setdefault(k, old[k])
+    if 'pages' not in spec and spec.get('face_keepout') and 'canvas' not in spec and old is None:
+        raise ValueError('旧单页保护框须注明原 canvas 或传 reuse_record。')
+    pixels = {tuple(row['pixels']) for row in (old or {}).get('result', {}).get('pages', [])}
+    if len(pixels) > 1:
+        raise ValueError('原字幕尺寸不统一。')
+    prior = next(iter(pixels), (old or {}).get('canvas'))
+    spec['canvas'] = list(_canvas(spec.get('canvas', prior or (W,H))))
+    fields = ('background','gallery_request','user_selected_photo','background_crop','face_keepout','line_breaks')
+    if 'pages' not in spec:
+        if old and ('pages' in old or 'page_specs' in old):
+            raise ValueError('连续字幕改版请提供完整 pages。')
+        if old and 'gallery_request' not in spec and 'background' not in spec:
+            for k in ('background_crop','face_keepout'):
+                if k in old:
+                    spec.setdefault(k,old[k])
+        if old and 'line_breaks' in old and spec.get('image_text',spec['source_text'])==old.get('image_text',old['source_text']):
+            spec.setdefault('line_breaks',old['line_breaks'])
+        if old and 'gallery_request' not in spec and 'background' not in spec:
+            for k in ('gallery_request','background','user_selected_photo'):
+                if k in old:
+                    spec[k] = old[k]
+        parts = [spec]
+    else:
+        parts = spec['pages']
+        if not isinstance(parts, list) or not parts or set(fields).intersection(spec):
+            raise ValueError('连续字幕须提供非空 pages，图片与断行字段仅放页内。')
+        for idx, p in enumerate(parts, 1):
+            if not isinstance(p, dict) or set(p)-set(fields)-{'text','continue_previous'}:
+                raise ValueError(f'字幕第{idx}页字段不合法。')
+            if not isinstance(p.get('text'), str) or not p['text'].strip():
+                raise ValueError(f'字幕第{idx}页正文为空。')
+            if type(p.get('continue_previous',False)) is not bool or (idx == 1 and p.get('continue_previous')):
+                raise ValueError('continue_previous 仅用于续接上一页。')
+            if ('background' in p) == ('gallery_request' in p) or ('gallery_request' in p and p.get('user_selected_photo')):
+                raise ValueError('每页仅选 background 或 gallery_request 之一。')
+            if 'background' in p:
+                p['background'] = resolved(base, p['background'])
+                p['user_selected_photo'] = True
+    for p in parts:
+        if 'face_keepout' not in p:
+            continue
+        if old and not prior:
+            raise ValueError('原字幕缺画布尺寸，请显式提供换算后的新输入。')
+        w,h = _canvas(prior or spec['canvas'])
+        boxes = p['face_keepout']
+        if not isinstance(boxes,list):
+            raise ValueError('face_keepout 须为矩形数组。')
+        for j, box in enumerate(boxes):
+            if (not isinstance(box,list) or len(box)!=4 or any(type(x) is not int for x in box)
+                    or not (0 <= box[0] < box[2] <= w and 0 <= box[1] < box[3] <= h)):
+                raise ValueError('face_keepout 超出原画布或非整数半开框。')
+            width = spec['canvas'][0]
+            boxes[j] = [(v*width+(w-1 if k>=2 else 0))//w for k,v in enumerate(box)]
+    spec.pop('reuse_record',None)
+
+
 def render_moments(spec):
-    canvas = tuple(spec.get('canvas', [W, H]))
-    if canvas[0]*4 != canvas[1]*3:
-        raise ValueError('朋友圈画布须为3:4。')
+    canvas = _canvas(spec.get('canvas', [W,H]))
+    px = lambda v: round(canvas[0]*v/W)
     im = fit_image(spec['background'], canvas, spec.get('background_crop'))
     crop = load_image(spec['screenshot'], spec['crop'])
     cfg = spec.get('placement', {})
-    x = cfg.get('x', round(canvas[0]*176/W))
-    margin = round(canvas[0]*100/1086)
-    width = min(cfg.get('width', round(canvas[0]*1760/W)), canvas[0]-x-margin)
+    if not isinstance(cfg,dict) or set(cfg)-{'x','y','width'}:
+        raise ValueError('placement 仅支持 x、y、width。')
+    x, width = cfg.get('x', px(176)), cfg.get('width', px(1760))
+    if any(type(v) is not int for v in cfg.values()) or not 0 < width <= canvas[0]:
+        raise ValueError('贴片位置须为整数，宽度须在画布内。')
     height = round(crop.height*width/crop.width)
-    y = cfg.get('y', min(round(canvas[0]*216/1086), canvas[1]-margin-height))
-    if width <= 0 or not (0 <= x and margin <= y and x+width <= canvas[0] and y+height <= canvas[1]):
-        raise ValueError('截图位置超出画布。')
-    tile = crop.resize((width, height), Image.Resampling.LANCZOS)
-    im.paste(tile, (x, y))
-    return im, {'kind': 'content', 'placement': [x, y, width, height]}
+    if width <= px(48) or height <= px(48):
+        raise ValueError('贴片过小，请检查裁框或宽度。')
+    if height > canvas[1]:
+        raise ValueError(f'截图高度超出画布 {height-canvas[1]}px，请调整取景或改用连续字幕。')
+    tile = crop.resize((width,height), Image.Resampling.LANCZOS)
+    ink = tile.convert('L').point(lambda n: 255 if n < 235 else 0).getbbox()
+    if not ink:
+        raise ValueError('截图裁框为空白。')
+    pad = max(0,px(18)-(height-ink[3]))
+    tile = ImageOps.expand(tile,(0,0,0,pad),'white')
+    height += pad
+    radius, blur, dy = px(24), px(28), px(12)
+    m = 3*blur+dy+2
+    mask = Image.new('L', (4*width,4*height))
+    ImageDraw.Draw(mask).rounded_rectangle((0,0,mask.width-1,mask.height-1),4*radius,fill=255)
+    mask = mask.resize(tile.size, Image.Resampling.BOX)
+    clipped = ImageChops.multiply(ImageOps.invert(mask),tile.convert('L').point(lambda v:255 if v<200 else 0))
+    if clipped.getbbox():
+        raise ValueError('微圆角会裁到截图内容，请在原截图四角多留白。')
+    shadow = Image.new('L',(width+2*m,height+2*m))
+    shadow.paste(mask,(m,m+dy))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(blur)).point(lambda v:round(v*46/255))
+    l,t,r,b = shadow.getbbox()
+    y = cfg.get('y', max(m-t,min(px(430), canvas[1]-px(199)-height)))
+    bounds = (x+l-m,y+t-m,x+r-m,y+b-m)
+    overflow = max(-bounds[0],-bounds[1],bounds[2]-canvas[0],bounds[3]-canvas[1])
+    if overflow>0:
+        raise ValueError(f'贴片或阴影越界 {overflow}px，请调整 placement。')
+    im.paste('black',(x-m,y-m,x-m+shadow.width,y-m+shadow.height),shadow)
+    im.paste(tile,(x,y),mask)
+    core = (radius,0,width-radius,height)
+    if ImageChops.difference(im.crop((x+radius,y,x+width-radius,y+height)),tile.crop(core)).getbbox():
+        raise ValueError('截图贴片像素校验失败。')
+    return im, dict(kind='content', placement=[x,y,width,height], shadow_bounds=bounds,
+                    bottom_added_px=pad, screenshot_pixels_checked=True, text_check='visual')
+
+
+def _short_pages(spec, mode):
+    if mode == '朋友圈':
+        if not str(spec.get('source_text') or '').strip() or not spec.get('crop'):
+            raise ValueError('朋友圈请提供原文和截图裁框。')
+        if 'pages' in spec:
+            raise ValueError('朋友圈为单张，分节请用字幕。')
+        yield render_moments(spec)
+        return
+    rendered = render_subtitle(spec)
+    yield from (rendered if "pages" in spec else [rendered])
 
 
 def render_subtitle(spec):
-    canvas = tuple(spec.get('canvas', [1086, 1448]))
-    if canvas[0]*4 != canvas[1]*3 or min(canvas) <= 0:
-        raise ValueError('字幕画布须为正数3:4。')
+    pages = _subtitle_pages(spec)
+    return pages if 'pages' in spec else next(pages)
+
+
+def _subtitle_pages(spec):
+    target = spec.get('image_text',spec['source_text'])
+    parts = spec.get('pages') or [dict(spec,text=target)]
+    sep = spec.get('paragraph_separator','\n\n')
+    if not isinstance(sep,str) or not sep or not spec['source_text'].strip() or not target.strip():
+        raise ValueError('字幕缺原文或分段符。')
+    actual = ''.join(('' if not j or p.get('continue_previous') else sep)+p['text']
+                     for j,p in enumerate(parts))
+    if actual != target:
+        raise ValueError('连续字幕与上图原文不一致，请核对缺字、重复、顺序和分段符。')
+    for j,p in enumerate(parts,1):
+        try:
+            image, detail = _subtitle_page({**spec, **p, 'image_text':p['text']})
+        except ValueError as e:
+            raise ValueError(f'字幕第{j}页：{e}') from e
+        detail.update(image_coverage_exact=True,source_coverage_exact=actual==spec['source_text'],
+                      text_coverage_exact=actual==spec['source_text'])
+        for k in ('gallery_id','gallery_request','background','background_crop','face_keepout'):
+            if k in p:
+                detail[k] = p[k]
+        yield image, detail
+
+
+def _subtitle_page(spec):
+    canvas = _canvas(spec.get('canvas', [W, H]))
     px = lambda n: round(n*canvas[0]/1086)
     p = {k: px(v) for k, v in dict(size=33, step=52, gap=12, top=216,
          left=78, pad=10, bar_height=40, baseline=32).items()}
@@ -332,10 +473,12 @@ def render_subtitle(spec):
         rows = (explicit_rows(paragraph, points, 'line_breaks须为段内递增字符偏移。') if points
                 else wrapped_rows(paragraph, width, lambda a, z: face.getlength(paragraph[a:z])))
         planned.append([paragraph[a:z] for a, z, _ in rows])
+    _check_source_match([''.join(lines) for lines in planned],spec.get('paragraph_separator','\n\n'),
+                        text,'字幕行覆盖不完整。')
     extent = sum(len(v)*p['step']+p['gap'] for v in planned)-p['gap']-p['step']+p['bar_height']
     y, actual = min(p['top'], canvas[1]-px(40)-extent), []
     if y < px(100):
-        raise ValueError('文案超高请分页，不缩字。')
+        raise ValueError('文案超高请按段分页，单段续页用 continue_previous: true。')
     p['top'] = y
     for bi, lines in enumerate(planned):
         for line in lines:
@@ -358,7 +501,7 @@ def render_subtitle(spec):
         raise ValueError('字幕白底条进入脸部保护区。')
     return im, dict(kind='content', rows=actual, parameters=p,
                     font_file=str(face.path), font_weight=400,
-                    text_coverage_exact=True, photo_outside_strips_unchanged=True)
+                    text_coverage_exact=text==spec['source_text'], photo_outside_strips_unchanged=True)
 
 
 def script_fragments(text):
@@ -825,7 +968,12 @@ def _figure_module():
     # Resolve the packaged sibling even when render.py is loaded by file path.
     ref = importlib.util.spec_from_file_location('article_figure', ROOT/'scripts/article_figure.py')
     mod = importlib.util.module_from_spec(ref)
-    ref.loader.exec_module(mod)
+    previous = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        ref.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = previous
     return mod
 
 
@@ -1309,6 +1457,43 @@ class TextLayout:
             pages.append(dict(kind='bilingual_body', items=cur_items, bottom=cur_y-gap, rows=[]))
         return pages
 
+    def _journal_tail(self, pages):
+        if len(pages)<3 or len(pages[-1]['rows'])>2:
+            return
+        rows = pages[-2]['rows']+pages[-1]['rows']
+        top, bottom = self.p['top'], self.p['bottom']
+        def fit(part):
+            if not self.legal_end(part,0,len(part)):
+                return
+            layout = self.place(part,top)
+            if layout['bottom'] <= bottom:
+                return dict(layout,kind='body')
+        joined = fit(rows)
+        if joined:
+            pages[-2:] = [joined]
+            return
+        def valid_cut(a,b):
+            return a['para_end'] or not (a['para_start'] or (b['para_end'] and b['end']-b['offset']<=6)
+                    or any(x<a['end']<z for x,z in self.marks[a['block']]))
+        if len(pages)>=4:
+            prev = pages[-3]['rows']
+            for j in range(1,min(3,len(rows)-3)+1):
+                left = fit(prev+rows[:j])
+                if not left:
+                    continue
+                right = fit(rows[j:])
+                if right and valid_cut(rows[j-1],rows[j]):
+                    pages[-3:] = [left,right]
+                    return
+        for j in range(len(rows)-3,0,-1):
+            if not valid_cut(rows[j-1],rows[j]):
+                continue
+            left, right = fit(rows[:j]), fit(rows[j:])
+            if left and right and bottom-left['bottom'] <= min(360,(bottom-top)*.35):
+                pages[-2:] = [left,right]
+                return
+        self.journal_warnings.append('刊物末页仅一两行，已保留原文及重点。')
+
     def pages(self, cover_only=False):
         if self.mode == '长文':
             return self._article_pages(cover_only)
@@ -1332,6 +1517,8 @@ class TextLayout:
             i = page['stop']
             if cover_only:
                 break
+        if self.mode == '刊物' and not cover_only:
+            self._journal_tail(pages)
         return pages
 
     def toolbar(self, im, show_date=False):
@@ -2171,6 +2358,57 @@ class TextLayout:
             start = chosen
         return plans
 
+    def _article_refine(self, plans):
+        if len(plans)<2 or self.spec.get('_pagination_revision',2)==1:
+            return plans
+        units, p = self._article_units, self.p
+        n = len(units)
+        # Keep existing wraps. Each candidate is a boundary between two whole rows.
+        def rank(j):
+            if j == n:
+                return 0
+            a,b = units[j-1:j+1]
+            if a['type'] != 'row' or b['type'] != 'row':
+                return -1
+            if a['block'] != b['block']:
+                return 3
+            if any(m['start']<a['end']<m['end'] for m in self.article_mark_details[a['block']]):
+                return -1
+            tail = a['text'].rstrip('”’」』）》】"\' ')
+            if tail.endswith(('。','！','？','…','!','?')) or re.search(r'[\u3400-\u9fff]\.$',tail):
+                return 2
+            return int(tail.endswith(('，','：','；','、',',',':',';')))
+
+        # Retain the best prefix for each reachable cut, so an early move cannot add a page.
+        states = {0: ((0,0,0,0),[])}
+        baseline = 0
+        for page in plans:
+            baseline += len(page['items'])
+            last = baseline == n
+            options = [baseline] if last else range(max(1,baseline-2),min(n,baseline+3))
+            following = {}
+            for j in options:
+                score = rank(j)
+                if j != baseline and score <= max(0,rank(baseline)):
+                    continue
+                for i,(weight,prev) in states.items():
+                    if not self._article_page_end_ok(i,j,n):
+                        continue
+                    part = self._article_stack(units[i:j],p['top'])
+                    if part['bottom'] > p['bottom']:
+                        continue
+                    if not last and part['bottom'] < min(page['bottom'],p['bottom']-p['page_warn_ratio']*(p['bottom']-p['top'])):
+                        continue
+                    if last and sum(t['type']=='row' for t in part['items']) < min(
+                            3,sum(t['type']=='row' for t in page['items'])):
+                        continue
+                    cost = (weight[0]+(score==3), weight[1]+(score==2),
+                            weight[2]+(score==1), weight[3]-abs(j-baseline))
+                    if j not in following or cost > following[j][0]:
+                        following[j] = (cost,prev+[dict(part,kind='body',top=p['top'])])
+            states = following
+        return states[n][1] if n in states else plans
+
     def _article_mark_report(self, plans):
         out = []
         for bi, details in enumerate(self.article_mark_details):
@@ -2193,8 +2431,8 @@ class TextLayout:
         self._article_page_warnings_done = True
         p = self.p
         available = p['bottom'] - p['top']
-        if self.article_figures and len(plans) > 1 and sum(u['type']=='row' for u in plans[-1]['items']) <= 2:
-            self.article_warnings.append('长文末页仅一两行，建议去图比较。')
+        if len(plans) > 1 and sum(u['type']=='row' for u in plans[-1]['items']) <= 2:
+            self.article_warnings.append('长文末页仅一两行，请核对收尾节奏。')
         for idx, plan in enumerate(plans[:-1]):
             gap = p['bottom'] - plan['bottom']
             if gap > p['page_warn_ratio'] * available:
@@ -2215,7 +2453,7 @@ class TextLayout:
                     raise ValueError('长文记录的图形、页数与排版不一致，请移除复用字段重新排版。')
             return [{'kind': 'cover', 'rows': []}]
         if self._article_full_plans is None:
-            body = self._article_paginate()
+            body = self._article_refine(self._article_paginate())
             self._article_full_plans = [{'kind': 'cover', 'rows': []}] + body
             self._article_collect_page_warnings(body)
         return list(self._article_full_plans)
@@ -2587,12 +2825,6 @@ class TextLayout:
         d.text((ar-af.getlength(author, **self.lang), bar_h+72), author, font=af, fill=j['muted'], anchor='ls', **self.lang)
         _draw_dashed_rule(d, 0, W, bar_h+98, j['dash'])
 
-        if physical == total and body_bottom is not None and body_bottom < 2120:
-            ex = j['bi_margin_x'] if self.bilingual else self.p['x']
-            sy = body_bottom+132
-            d.rounded_rectangle((ex, sy, ex+56, sy+5), radius=2, fill=j['accent'])
-            draw_tracked(d, self.font(32, 'sans'), f'END · {author}', ex, sy+32, 6, j['page_num'])
-
         _draw_journal_tracked(d, W/2.0, H-96, f'{physical:02d} / {total:02d}', self.font(36, 'latin'), 3.0, j['page_num'], align='center')
 
     def draw_bilingual_body(self, im, plan):
@@ -2726,98 +2958,168 @@ def _read_preview_lock(lock_path):
 def _write_preview_lock(lock_path, payload):
     if not lock_path:
         return
-    temp = lock_path.with_suffix('.tmp')
-    temp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
-    temp.replace(lock_path)
+    _write_json_atomic(lock_path,payload)
+
+
+def _catalog(spec, base, config, personal):
+    bundled = next((ROOT/'assets').glob('*/gallery/制作记录.json'), None)
+    name = spec.get('gallery', personal.get('gallery', bundled))
+    if not name:
+        raise ValueError('请配置图库或指定照片。')
+    path = Path(resolved(base if 'gallery' in spec else config.parent, name))
+    assets = json.loads(path.read_text(encoding='utf-8-sig'))['assets']
+    if not assets or any(a['id'] in (None,'') for a in assets) or len({a['id'] for a in assets}) != len(assets):
+        raise ValueError('图库为空或编号重复。')
+    return path, assets
+
+
+def _state(path):
+    data = json.loads(path.read_text(encoding='utf-8-sig')) if path.exists() else []
+    if isinstance(data, list) and all(isinstance(r, str) for r in data):
+        return dict(schema_version=2, legacy_requests=data, cursor=len(data), uses=[])
+    if (not isinstance(data, dict) or data.get('schema_version') != 2
+            or not isinstance(data.get('uses'),list) or not isinstance(data.get('legacy_requests'),list)
+            or type(data.get('cursor')) is not int or data['cursor'] < 0):
+        raise ValueError('图库状态版本异常。')
+    return data
 
 
 @contextmanager
-def select_photo(spec, mode, base, config=None, personal=None, commit_gallery=True, preview_lock_path=None):
-    if mode == '备忘录':
-        yield
-        return
-    if mode == '刊物' and (spec.get('cover_origin') in ('ai_image', 'code_art', 'user_photo', 'folio')
-                            or spec.get('_confirmed_base') or spec.get('_restored_cover')):
-        spec.pop('gallery_id', None)
-        yield
-        return
-    if mode == '刊物' and spec.get('cover_style'):
-        spec.pop('gallery_id', None)
-        yield
-        return
-    key = 'background' if mode in ('朋友圈', '字幕') else 'cover'
-    if spec.get('user_selected_photo') is True and key in spec:
-        spec.pop('gallery_id', None)
-        yield
-        return
-    if config is None or personal is None:
-        config, personal = load_personal(spec, base)
-    gallery_assets = ROOT/'assets'
-    bundled = next((p for p in sorted(gallery_assets.glob('*/gallery/制作记录.json')) if p.is_file()), None) if gallery_assets.is_dir() else None
-    gallery = spec.get('gallery', personal.get('gallery', str(bundled) if bundled else None))
-    if not gallery or not spec.get('gallery_request'):
-        raise ValueError('默认用图须配置gallery并提供gallery_request；仅本次用户指定图可设user_selected_photo: true并提供图片路径。')
-    catalog = Path(resolved(base if 'gallery' in spec else config.parent, gallery))
-    images = json.loads(catalog.read_text(encoding='utf-8-sig'))['assets']
-    state = Path(resolved(base, spec.get('gallery_state', str(config.parent/'gallery-state.json'))))
-    request = spec['gallery_request']
-    req_match = re.match(r'^(.*):(\d+)$', request)
-    lock_data = _read_preview_lock(preview_lock_path)
-    locked_photo = None
-    locked_crop = None
-    if lock_data and lock_data.get('gallery_request') == request and lock_data.get('catalog') == str(catalog):
-        locked_photo = next((img for img in images if img['id'] == lock_data.get('gallery_id')), None)
-        if locked_photo and lock_data.get('key') == key and lock_data.get('crop') is not None:
-            locked_crop = lock_data['crop']
-    def _prior_reqs(data):
-        if not req_match or int(req_match.group(2)) <= 1:
-            return []
-        prefix, attempt = req_match.group(1), int(req_match.group(2))
-        return [f'{prefix}:{k}' for k in range(1, attempt) if f'{prefix}:{k}' not in data]
-
-    def _apply_photo(photo):
-        selected = resolved(catalog.parent, photo['source'])
-        if key in spec and resolved(base, spec[key]) != selected:
-            spec.pop(key+'_crop', None)
-        spec[key] = selected
-        if key+'_crop' not in spec and locked_crop is not None:
-            spec[key+'_crop'] = locked_crop
-        spec['gallery_id'] = photo['id']
-        return selected
-
-    if not commit_gallery:
-        if locked_photo is not None:
-            photo = locked_photo
-        else:
-            data = json.loads(state.read_text(encoding='utf-8-sig')) if state.exists() else []
-            idx = data.index(request) if request in data else len(data)+len(_prior_reqs(data))
-            photo = images[idx % len(images)]
-        selected = _apply_photo(photo)
-        _write_preview_lock(preview_lock_path, {
-            'gallery_request': request, 'catalog': str(catalog), 'key': key,
-            'gallery_id': photo['id'], 'photo': selected, 'crop': spec.get(key+'_crop'),
-        })
+def _gallery_lock(state):
+    if state is None:
         yield
         return
     state.parent.mkdir(parents=True, exist_ok=True)
     with state.with_suffix('.lock').open('a+', encoding='utf-8') as lock:
         if os.name == 'nt':
             import msvcrt
-            lock.write('0'); lock.flush(); lock.seek(0)
+            if not lock.tell():
+                lock.write('0')
+                lock.flush()
+            lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
         else:
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_EX)
-        data = json.loads(state.read_text(encoding='utf-8-sig')) if state.exists() else []
-        if request not in data:
-            data.extend(_prior_reqs(data))
-            data.append(request)
-        photo = locked_photo if locked_photo is not None else images[data.index(request) % len(images)]
-        _apply_photo(photo)
         yield
-        temp = state.with_suffix('.tmp')
-        temp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-        temp.replace(state)
+
+
+def _pick(assets, data, request, excluded, locked):
+    by_id = {a['id']: a for a in assets}
+    uses, legacy = data['uses'], data['legacy_requests']
+    prior = next((u for u in uses if u['request'] == request), None)
+    if prior or locked:
+        identity = (prior or locked).get('id')
+        if identity not in by_id or (locked and identity != locked['id']):
+            raise ValueError('预览或历史照片与图库不一致，请核实编号并重新预览。')
+        return by_id[identity]
+    if request in legacy:
+        return assets[legacy.index(request) % len(assets)]
+    last = by_id.get(uses[-1]['id'], {}) if uses else {}
+    start = assets.index(last)+1 if last else data['cursor'] % len(assets)
+    ordered = assets[start:]+assets[:start]
+    pool = [a for a in ordered if a['id'] not in excluded] or ordered
+    if last:
+        pool.sort(key=lambda a: a['id'] == last['id'])
+    if last.get('scene'):
+        pool.sort(key=lambda a: a.get('scene') == last['scene'])
+    attempt = int(request.rsplit(':', 1)[1])
+    return pool[(attempt-1) % len(pool)]
+
+
+@contextmanager
+def select_photo(spec, mode, file, config, personal, output=None, preview=False):
+    key = 'background' if mode in ('朋友圈', '字幕') else 'cover'
+    pages = spec.get('pages', [spec]) if mode == '字幕' else [spec]
+    use_gallery = mode != '备忘录' and not (mode == '刊物' and (
+        spec.get('cover_origin') in ('ai_image', 'code_art', 'user_photo', 'folio')
+        or spec.get('_confirmed_base') or spec.get('_restored_cover') or spec.get('cover_style')))
+    pending = []
+    for p in pages:
+        p.pop('gallery_id', None)
+        if use_gallery and not (p.get('user_selected_photo') is True and key in p):
+            req = p.get('gallery_request')
+            if not isinstance(req, str) or not re.fullmatch(r'.+:[1-9][0-9]*', req) or req in pending:
+                raise ValueError('每页须提供独立 gallery_request（目录#p01:1），指定照片请传图片及 user_selected_photo。')
+            pending.append(req)
+    if not pending:
+        yield
+        return
+    base = file.parent
+    catalog, assets = _catalog(spec, base, config, personal)
+    state = Path(resolved(base, spec.get('gallery_state', config.parent/'gallery-state.json')))
+    if 'gallery_state' in spec:
+        spec['gallery_state'] = str(state)
+    elif 'personal_config' in spec and not Path(spec['personal_config']).expanduser().is_absolute():
+        spec['personal_config'] = str(config)
+    lock_path = file.with_name(f'.{file.stem}.preview-lock.json')
+    raw = _read_preview_lock(lock_path)
+    if raw is None and lock_path.exists() and not preview:
+        raise ValueError('选图预览锁损坏，请重新预览。')
+    raw = raw or {}
+    locks = raw.get('photos', {})
+    if raw.get('gallery_request'):
+        locks[raw['gallery_request']] = dict(id=raw['gallery_id'], crop=raw.get('crop'))
+    snapshots = {}
+    excluded = set(spec.get('exclude_gallery_ids', []))
+    with _gallery_lock(state if output else None):
+        data = _state(state)
+        # When one page changes, reserve the photos already approved for the other pages.
+        reserved = {u['request']:u['id'] for u in data['uses'] if u['request'] in pending}
+        if raw.get('catalog') == str(catalog) and raw.get('key') == key:
+            reserved.update({req:lock['id'] for req,lock in locks.items() if req in pending})
+        for page in pages:
+            if page.get('user_selected_photo') is True and key in page:
+                continue
+            req = page['gallery_request']
+            locked = locks.get(req) if raw.get('catalog') == str(catalog) and raw.get('key') == key else None
+            busy = excluded | {v for k,v in reserved.items() if k!=req}
+            photo = _pick(assets, data, req, busy, locked)
+            ident = photo['id']
+            selected = resolved(catalog.parent, photo['source'])
+            digest = _sha256_file(selected)
+            if locked and locked.get('sha256', digest) != digest and not preview:
+                raise ValueError('图库照片已变，请重新预览。')
+            if key in page and page[key] != selected:
+                page.pop(key+'_crop', None)
+            if locked and locked.get('crop') is not None:
+                page.setdefault(key+'_crop', locked['crop'])
+            page[key], page['gallery_id'] = selected, ident
+            snapshots[req] = dict(id=ident, crop=page.get(key+'_crop'), sha256=digest)
+            excluded.add(ident)
+            if not any(u['request'] == req for u in data['uses']):
+                data['uses'].append(dict(request=req, id=ident, state='exported',
+                                         record=str(output/'制作记录.json') if output else None))
+                if req not in data['legacy_requests']:
+                    data['cursor'] += 1
+        yield
+        if output:
+            _write_json_atomic(state, data)
+        elif preview:
+            _write_preview_lock(lock_path, dict(catalog=str(catalog), key=key, photos=snapshots))
+
+
+def gallery_sheet(spec_file, target):
+    base = spec_file.resolve().parent if spec_file else Path.cwd()
+    spec = json.loads(spec_file.read_text(encoding='utf-8-sig')) if spec_file else {}
+    catalog, assets = _catalog(spec, base, *load_personal(spec, base))
+    cols = min(4, len(assets))
+    sheet = Image.new('RGB', (cols*380, math.ceil(len(assets)/cols)*340), '#FAF7F2')
+    draw = ImageDraw.Draw(sheet)
+    face = FontBook({}, '字幕')(22, 'regular')
+    for j, a in enumerate(assets):
+        photo = load_image(resolved(catalog.parent, a['source']))
+        photo.thumbnail((360, 280), Image.Resampling.LANCZOS)
+        x, y = (j%cols)*380+190, (j//cols)*340
+        sheet.paste(photo, (x-photo.width//2, y+150-photo.height//2))
+        label = '  '.join(str(a[k]) for k in ('id', 'scene', 'mood') if a.get(k) is not None)
+        while face.getlength(label) > 350:
+            label = label[:-2]+'…'
+        draw.text((x, y+312), label, font=face, fill='#292623', anchor='mm')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open('xb') as f:
+        sheet.save(f, format='PNG')
+    return dict(sheet=str(target), count=len(assets))
 
 
 COVER_ORIGINS = ('ai_image', 'code_art', 'user_photo', 'gallery', 'folio')
@@ -2850,9 +3152,7 @@ def _cover_cache_paths(spec_file):
 
 
 def _write_json_atomic(path, data):
-    temp = path.with_suffix(path.suffix + '.tmp')
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    temp.replace(path)
+    _replace_bytes(path,(json.dumps(data,ensure_ascii=False,indent=2)+'\n').encode())
 
 
 def _source_cover_sha256(spec):
@@ -3286,6 +3586,8 @@ def prepare_spec(spec_file, *, preview=False, readonly=False):
         if reserved:
             raise ValueError('spec.json 不可传入内部保留字段：' + '、'.join(reserved)
                              + '。请删除以下划线 "_" 开头的内部键（如 _confirmed_base、_restored_cover、_cover_recovered_from）。')
+        if 'pagination_revision' in spec:
+            raise ValueError('pagination_revision 由渲染器写入。')
         if 'article_layout_version' in spec:
             raise ValueError('article_layout_version 由渲染器写入制作记录，禁止在 spec.json 中输入或伪造。')
     mode = canonical_mode(spec['mode'])
@@ -3307,6 +3609,14 @@ def prepare_spec(spec_file, *, preview=False, readonly=False):
         record = record.resolve()
         if record.is_file():
             old = json.loads(record.read_text(encoding='utf-8-sig'))
+    if reuse and mode in ('字幕','朋友圈'):
+        raise ValueError('短图文不支持 reuse_body。')
+    if mode == '字幕':
+        if 'page_specs' in spec:
+            raise ValueError('page_specs 是旧制作记录，请改用 pages。')
+        if 'reuse_record' in spec and old is None:
+            raise ValueError('缺少原字幕制作记录。')
+        _subtitle_input(spec,spec_file.parent,old)
     if reuse:
         if old is not None:
             style_input = 'cover_style' in input_keys
@@ -3396,6 +3706,10 @@ def prepare_spec(spec_file, *, preview=False, readonly=False):
         if old is None or record is None or not record.is_file():
             raise ValueError('复用长文正文请提供可读取的原制作记录 reuse_record（当前布局版本，内页 PNG 同目录）。')
         _validate_reuse_body_against_record(reuse, old, record, spec=spec)
+        rev = old.get('pagination_revision',1)
+        if type(rev) is not int or rev not in (1,2):
+            raise ValueError('原稿分页版本异常。')
+        spec['_pagination_revision'] = rev
         spec['_prior_figures'] = old['result'].get('figures')
     return spec_file, spec, mode, reuse, config, personal
 
@@ -3409,12 +3723,18 @@ def check_spec(spec_file):
     body_size = None
     extra = None
     try:
-        _, spec, mode, reuse, _, _ = prepare_spec(spec_file, readonly=True)
+        file, spec, mode, reuse, config, personal = prepare_spec(spec_file, readonly=True)
         if mode in ('朋友圈', '字幕'):
-            total_pages = 1
+            with select_photo(spec,mode,file,config,personal):
+                page_details = [dict(detail,physical_page=j,pixels=list(im.size))
+                                for j,(im,detail) in enumerate(_short_pages(spec,mode),1)]
+            total_pages = len(page_details)
+            _warn_page_limit(warnings,total_pages)
         elif mode == '长文':
             text = TextLayout(spec, mode)
             plans = text.pages(cover_only=bool(reuse))
+            if not reuse:
+                _check_plan(text,plans)
             total_pages = len(plans) + len(reuse)
             extra = text.article_check_report(plans, total_pages, reuse)
             warnings = list(text.article_warnings)
@@ -3424,6 +3744,8 @@ def check_spec(spec_file):
         else:
             text = TextLayout(spec, mode)
             plans = text.pages(cover_only=bool(reuse))
+            if not reuse:
+                _check_plan(text,plans)
             total_pages = len(plans) + len(reuse)
             if mode == '刊物':
                 text.journal_cover_layout()
@@ -3535,7 +3857,7 @@ def _prune_stale_cover_cache(spec_file, spec):
     _cleanup_cover_cache(spec_file)
 
 
-def _finalize_journal_cover_record(result, mode):
+def _finalize_journal_cover_record(result, mode, folder):
     if mode != '刊物':
         return
     pages = result.get('pages') or []
@@ -3544,9 +3866,9 @@ def _finalize_journal_cover_record(result, mode):
         raise ValueError('刊物制作记录须有且仅有一张封面页，无法落盘封面散列。')
     page = covers[0]
     file_val = page.get('file')
-    if not isinstance(file_val, str) or not Path(file_val).is_file():
+    if not isinstance(file_val, str) or not (folder/Path(file_val).name).is_file():
         raise ValueError('刊物封面 PNG 文件缺失，无法落盘封面散列。')
-    cover_file = Path(file_val)
+    cover_file = folder/Path(file_val).name
     page['cover_file_sha256'] = _sha256_file(cover_file)
     with Image.open(cover_file) as im:
         if im.format != 'PNG' or im.size != (W, H):
@@ -3561,58 +3883,145 @@ def _finalize_journal_cover_record(result, mode):
     page['cover_rgb_sha256'] = hashlib.sha256(rgb.crop((l, t, r, b)).tobytes()).hexdigest()
 
 
+def _copy_text(spec):
+    body = str(spec.get('publish_copy') or spec.get('source_text') or '').strip()
+    title = str(spec.get('publish_title') or ' '.join(str(spec.get('title') or '').split())
+                or (spec.get('theme') if spec['mode'] not in ('朋友圈','字幕') else '') or '').strip()
+    return (title+'\n\n' if title else '')+body+'\n'
+
+
+def _check_delivery(folder, spec, count):
+    saved = json.loads((folder/'制作记录.json').read_text(encoding='utf-8'))
+    pages = saved['result']['pages']
+    names = [Path(p['file']).name for p in pages]
+    expected = set(names) | {'总览.png'}
+    if (saved != json.loads(json.dumps(spec)) or len(names)!=count or len(expected)!=count+1
+            or {f.name for f in folder.glob('*.png')} != expected):
+        raise ValueError('交付页数或制作记录不一致。')
+    size = tuple(spec['canvas']) if spec['mode'] in ('字幕','朋友圈') and 'canvas' in spec else (W,H)
+    for j,(row,name) in enumerate(zip(pages,names),1):
+        path = folder/name
+        with Image.open(path,formats=['PNG']) as image:
+            image.load()
+            if (image.size!=size or list(image.size)!=row['pixels'] or row['physical_page']!=j
+                    or row['file_sha256']!=_sha256_file(path)):
+                raise ValueError(f'交付第{j}页尺寸、页码或散列异常。')
+    if spec['mode']=='字幕':
+        sep = saved.get('paragraph_separator','\n\n')
+        pieces = []
+        for j,page in enumerate(pages):
+            if j and not saved['pages'][j].get('continue_previous'):
+                pieces.append(sep)
+            last = 0
+            for row in page['rows']:
+                if row['paragraph']!=last:
+                    pieces.append(sep)
+                    last = row['paragraph']
+                pieces.append(row['text'])
+        if ''.join(pieces)!=saved.get('image_text',saved['source_text']):
+            raise ValueError('字幕交付回读与上图全文不一致。')
+    with Image.open(folder/'总览.png',formats=['PNG']) as overview:
+        overview.load()
+    if (folder/'发布文案.txt').read_text(encoding='utf-8') != _copy_text(spec):
+        raise ValueError('发布文案回读不一致。')
+
+
+def _check_plan(text, plans):
+    if text.mode == '刊物' and text.bilingual:
+        indices = [i['pair'] for p in plans[1:] for i in p['items']]
+        if indices != list(range(len(text.pairs))):
+            raise ValueError('双语组未完整分页。')
+        return
+    if text.mode == '长文':
+        if [u['uid'] for p in plans[1:] for u in p['items']] != list(range(len(text._article_units))):
+            raise ValueError('长文分页未完整覆盖原文。')
+        return
+    parts = ['']*len(text.blocks)
+    for p in plans:
+        for row in p['rows']:
+            j = row['block']
+            parts[j] += text.blocks[j]['text'][row['offset']:row['end']]
+    _check_source_match(parts,text.separator,text.spec['source_text'],'分页后未完整覆盖原文。')
+
+
 def render(spec_file, output, preview=False):
     if not PIL_OK:
-        raise ValueError('缺少制图组件（Pillow），请按 references/environment.md 配齐后重试。')
-    spec_file, spec, mode, reuse, config, personal = prepare_spec(spec_file, preview=preview)
-    preview_lock = spec_file.parent/f'.{spec_file.stem}.preview-lock.json'
-    output = Path(output).resolve()
+        raise ValueError('请按环境参考配齐 Pillow。')
+    file, spec, mode, reuse, config, personal = prepare_spec(spec_file,preview=preview)
+    target = Path(output).resolve()
+    if preview:
+        with select_photo(spec,mode,file,config,personal,preview=True):
+            return _produce(file,spec,mode,reuse,target,preview)
+    if target.exists():
+        raise FileExistsError(f'输出目录已存在：{target}')
+    target.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent,prefix='.sg-') as temp:
+        stage, delivered = Path(temp)/'pages', False
+        try:
+            with select_photo(spec,mode,file,config,personal,output=target):
+                report = _produce(file,spec,mode,reuse,stage,preview,target)
+                if target.exists():
+                    raise FileExistsError(f'输出目录已存在：{target}')
+                stage.rename(target)
+                delivered = True
+        except BaseException:
+            if delivered:
+                target.rename(stage)
+            raise
+    try:
+        _cleanup_cover_cache(file)
+        file.with_name(f'.{file.stem}.preview-lock.json').unlink(missing_ok=True)
+    except OSError:
+        report['warnings'].append('已交付，预览缓存未清理。')
+    return report
+
+
+def _produce(spec_file,spec,mode,reuse,output,preview,target_dir=None):
     warnings = []
-    if not preview and output.exists():
-        raise FileExistsError(f'输出目录已存在：{output}')
-    # Keep gallery selection and commit under one lock. A layout failure never writes state.
-    with select_photo(spec, mode, spec_file.parent, config, personal, commit_gallery=not preview, preview_lock_path=preview_lock):
-        result, produced = dict(state='待确认', adopted=[], pages=[]), []
-        def add(pair):
-            produced.append((f'{len(produced)+1:02d}', *pair))
-        if mode in ('朋友圈', '字幕'):
-            add(render_subtitle(spec) if mode == '字幕' else render_moments(spec))
+    result, produced = dict(state='待确认', adopted=[], pages=[]), []
+    def add(pair):
+        produced.append((f'{len(produced)+1:02d}', *pair))
+    if mode in ('朋友圈', '字幕'):
+        for pair in _short_pages(spec,mode):
+            add(pair)
+        if mode == '字幕':
+            result.update({k:produced[0][2][k] for k in ('image_coverage_exact','source_coverage_exact')})
+    else:
+        text = TextLayout(spec, mode)
+        plans = text.pages(cover_only=bool(reuse))
+        if not reuse:
+            _check_plan(text,plans)
+        total, body_page = len(plans)+len(reuse), 0
+        for n, plan in enumerate(plans, 1):
+            is_body = plan['kind'] != 'cover'
+            if is_body:
+                body_page += 1
+            add(text.page_image(plan, n, total, body_page if is_body else None))
+        if mode == '刊物' and text.bilingual:
+            body_parameters = dict(body_size=JOURNAL_STYLE['bi_cn_size'], en_size=JOURNAL_STYLE['bi_en_size'],
+                                   parameters=JOURNAL_STYLE)
+        elif mode == '长文':
+            body_parameters = dict(body_size=ARTICLE_STYLE['body_size'], parameters=ARTICLE_STYLE)
         else:
-            text = TextLayout(spec, mode)
-            plans = text.pages(cover_only=bool(reuse))
-            total, body_page = len(plans)+len(reuse), 0
-            for n, plan in enumerate(plans, 1):
-                is_body = plan['kind'] != 'cover'
-                if is_body:
-                    body_page += 1
-                add(text.page_image(plan, n, total, body_page if is_body else None))
-            if mode == '刊物' and text.bilingual:
-                body_parameters = dict(body_size=JOURNAL_STYLE['bi_cn_size'], en_size=JOURNAL_STYLE['bi_en_size'],
-                                       parameters=JOURNAL_STYLE)
-            elif mode == '长文':
-                body_parameters = dict(body_size=ARTICLE_STYLE['body_size'], parameters=ARTICLE_STYLE)
-            else:
-                body_parameters = dict(body_size=text.p['size'], parameters=text.p)
-            if reuse:
-                record = Path(spec['reuse_record']) if spec.get('reuse_record') else None
-                old_result = (json.loads(record.read_text(encoding='utf-8-sig')).get('result', {})
-                              if record and record.is_file() else {})
-                body_parameters = {key: old_result.get(key) for key in body_parameters}
-            if mode == '长文':
-                warnings.extend(text.article_warnings)
-                result['article_fonts'] = text.article_fonts
-                result['article_layout_version'] = ARTICLE_LAYOUT_VERSION
-                result['figures'] = text._figure_report(text.pages() if reuse else plans)
-            elif mode == '刊物':
-                warnings.extend(text.journal_warnings)
-            result.update(paragraph_separator=text.separator, profile=mode, title=text.title_record,
-                          font_engine='RAQM' if RAQM else 'BASIC', **body_parameters)
-        reused_images = []
-        for path in reuse:
-            with Image.open(path, formats=['PNG']) as source:
-                reused_images.append(ImageOps.exif_transpose(source).convert('RGB'))
-        if not preview:
-            output.mkdir(parents=True, exist_ok=False)
+            body_parameters = dict(body_size=text.p['size'], parameters=text.p)
+        if reuse:
+            record = Path(spec['reuse_record']) if spec.get('reuse_record') else None
+            old_result = (json.loads(record.read_text(encoding='utf-8-sig')).get('result', {})
+                          if record and record.is_file() else {})
+            body_parameters = {key: old_result.get(key) for key in body_parameters}
+        if mode == '长文':
+            warnings.extend(text.article_warnings)
+            result['article_fonts'] = text.article_fonts
+            result['article_layout_version'] = ARTICLE_LAYOUT_VERSION
+            result['figures'] = text._figure_report(text.pages() if reuse else plans)
+        elif mode == '刊物':
+            warnings.extend(text.journal_warnings)
+        result.update(paragraph_separator=text.separator, profile=mode, title=text.title_record,
+                      font_engine='RAQM' if RAQM else 'BASIC', **body_parameters)
+    reused_images = []
+    for path in reuse:
+        with Image.open(path, formats=['PNG']) as source:
+            reused_images.append(ImageOps.exif_transpose(source).convert('RGB'))
     if preview:
         images = [im for _, im, _ in produced] + reused_images
         _warn_page_limit(warnings, len(images))
@@ -3626,6 +4035,9 @@ def render(spec_file, output, preview=False):
             gallery_id=spec.get('gallery_id'), photo=spec.get(photo_key), body_size=result.get('body_size'),
             warnings=warnings,
         )
+        if mode == '字幕':
+            preview_info['pages'] = [dict(page=n, gallery_id=d.get('gallery_id'), photo=d.get('background'))
+                                     for n,(_,_,d) in enumerate(produced,1)]
         if mode == '长文':
             preview_info['article_layout_version'] = ARTICLE_LAYOUT_VERSION
             preview_info['figure_previews'] = []
@@ -3645,53 +4057,43 @@ def render(spec_file, output, preview=False):
         _save_preview_cover_cache(spec_file, spec, produced)
         _prune_stale_cover_cache(spec_file, spec)
         return preview_info
+    output.mkdir()
     theme = re.sub(r'[/\\:\x00]', '-', spec.get('theme', '图文'))
     version = re.sub(r'[/\\:\x00]', '-', spec.get('version', '初稿01'))
     images = []
     for suffix, im, actual in produced:
         target = output/f'{theme}-{mode}-{version}-{suffix}.png'
         im.save(target)
-        record = dict(actual, file=str(target), pixels=list(im.size))
-        if actual.get('kind') != 'cover':
-            record['file_sha256'] = _sha256_file(target)
+        record = dict(actual, file=str(target_dir/target.name), pixels=list(im.size),
+                      physical_page=int(suffix), file_sha256=_sha256_file(target))
         result['pages'].append(record)
         images.append(im)
     reused_files = []
     for physical, (path, im) in enumerate(zip(reuse, reused_images), len(produced)+1):
         target = output/f'{theme}-{mode}-{version}-{physical:02d}.png'
         shutil.copyfile(path, target)
-        reused_files.append(str(target))
-        result['pages'].append(dict(kind='body', physical_page=physical, file=str(target), pixels=list(im.size), reused=True,
+        reused_files.append(str(target_dir/target.name))
+        result['pages'].append(dict(kind='body', physical_page=physical, file=reused_files[-1], pixels=list(im.size), reused=True,
                                     file_sha256=_sha256_file(target), source_record=spec.get('reuse_record')))
         images.append(im)
     if reused_files:
         spec['reuse_body'] = reused_files
         spec.pop('reuse_record', None)
-    if len(images) > 1:
-        build_overview_image(images, mode).save(output/'总览.png')
-    copy_body = str(spec.get('publish_copy') or spec.get('source_text') or '').strip()
-    if copy_body:
-        copy_title = str(
-            spec.get('publish_title')
-            or ' '.join(str(spec.get('title') or '').split())
-            or spec.get('theme')
-            or ''
-        ).strip()
-        copy_text = f'{copy_title}\n\n{copy_body}\n' if copy_title else f'{copy_body}\n'
-        copy_path = output/'发布文案.txt'
-        copy_path.write_text(copy_text, encoding='utf-8')
-        result['copy_file'] = str(copy_path)
+    build_overview_image(images, mode).save(output/'总览.png')
+    (output/'发布文案.txt').write_text(_copy_text(spec), encoding='utf-8')
+    result['copy_file'] = str(target_dir/'发布文案.txt')
     _warn_page_limit(warnings, len(images))
-    _finalize_journal_cover_record(result, mode)
+    _finalize_journal_cover_record(result, mode, output)
     result['warnings'] = warnings
     spec['result'] = result
     record_spec = {k: v for k, v in spec.items() if not k.startswith('_')}
     if mode == '长文':
         record_spec['article_layout_version'] = ARTICLE_LAYOUT_VERSION
+        record_spec['pagination_revision'] = spec.get('_pagination_revision',2)
     (output/'制作记录.json').write_text(json.dumps(record_spec, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
-    _cleanup_cover_cache(spec_file)
+    _check_delivery(output,record_spec,len(images))
     return dict(
-        output=str(output), mode=mode, images_written=len(images), total_pages=len(images),
+        output=str(target_dir), mode=mode, images_written=len(images), total_pages=len(images),
         body_size=result.get('body_size'), copy_file=result.get('copy_file'), warnings=warnings,
     )
 
@@ -3758,6 +4160,143 @@ def env_check(fonts=None, platform_name=None, user_fonts=USER_FONTS, mode=None):
     )
 
 
+def _replace_bytes(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(content)
+            f.flush()
+        except BaseException:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def maintain(args):
+    folder = args.maintain.resolve()
+    record, copy = folder/'制作记录.json', folder/'发布文案.txt'
+    original = record.read_bytes()
+    spec = json.loads(original.decode('utf-8-sig'))
+    result = spec['result']
+    pages = result['pages']
+    refs = [spec]+spec.get('pages',[])+spec.get('page_specs',[])+pages
+    ids = list(dict.fromkeys(x['gallery_id'] for x in refs if x.get('gallery_id') is not None))
+    dest = folder
+    if args.date:
+        match = re.fullmatch(r'(\d{2}|\d{4})([.-])\d{2}\2\d{2}(-.+)',folder.name)
+        if not match or not re.fullmatch(r'\d{4}-\d\d-\d\d',args.date):
+            raise ValueError('成品目录须以 YY.MM.DD- 或 YYYY-MM-DD- 等日期开头，参数用 YYYY-MM-DD。')
+        date = datetime.strptime(args.date,'%Y-%m-%d')
+        fmt = ('%Y' if len(match[1])==4 else '%y')+match[2]+'%m'+match[2]+'%d'
+        datetime.strptime(folder.name[:-len(match[3])],fmt)
+        dest = folder.with_name(date.strftime(fmt)+match[3])
+    if args.publish_title is not None:
+        if not args.publish_title.strip() or '\n' in args.publish_title or '\r' in args.publish_title:
+            raise ValueError('请提供非空单行发布标题。')
+        spec['publish_title'] = args.publish_title.strip()
+    if args.publish_copy_file:
+        body = args.publish_copy_file.read_text(encoding='utf-8-sig').strip()
+        if not body:
+            raise ValueError('发布正文为空。')
+        spec['publish_copy'] = body
+    if args.adopt:
+        result.update(state='已采用',adopted=ids)
+    state = None
+    if any(x.get('gallery_request') for x in refs):
+        state = Path(spec['gallery_state']).expanduser() if spec.get('gallery_state') else (
+            Path(spec.get('personal_config','~/.config/social-graphics/personal.json')).expanduser().parent/'gallery-state.json')
+        if not state.is_absolute():
+            raise ValueError('历史图库状态路径不明确，请核对制作记录。')
+    def move_file(name):
+        path = Path(name)
+        return str(dest/path.name) if path.parent==folder else name
+    def move_request(req):
+        if re.fullmatch(re.escape(str(folder))+r'(?:#p\d+)?:\d+', req):
+            return str(dest)+req[len(str(folder)):]
+        return req
+    lock_key = state
+    if lock_key is None:
+        digest = hashlib.sha256(os.fsencode(os.path.normcase(str(folder)))).hexdigest()
+        lock_key = Path(tempfile.gettempdir())/f'social-graphics-maintain-{digest}.lock'
+    with _gallery_lock(lock_key):
+        if record.read_bytes()!=original or (dest!=folder and dest.exists()):
+            raise ValueError('记录已变或目标目录已存在。')
+        saved = copy.read_bytes() if copy.exists() else None
+        hashes = {p.name:_sha256_file(p) for p in folder.glob('*.png')}
+        if not pages:
+            raise ValueError('缺成品页。')
+        for page in pages:
+            name = Path(page['file']).name
+            if name not in hashes or hashes[name] != page.get('file_sha256',page.get('cover_file_sha256',hashes[name])):
+                raise ValueError(f'成品缺失或散列不符：{name}')
+        requests = {x['gallery_request']:x.get('gallery_id') for x in refs if x.get('gallery_request')}
+        if dest != folder:
+            for x in refs:
+                for key in ('file','background','cover','screenshot','reuse_record'):
+                    if x.get(key):
+                        x[key] = move_file(x[key])
+                if x.get('gallery_request'):
+                    x['gallery_request'] = move_request(x['gallery_request'])
+            for key in ('copy_file','overview_file'):
+                if result.get(key):
+                    result[key] = move_file(result[key])
+            if spec.get('reuse_body'):
+                spec['reuse_body'] = list(map(move_file,spec['reuse_body']))
+        if state and state.exists() and (args.adopt or dest!=folder):
+            data = _state(state)
+            prior = data['legacy_requests']
+            data['legacy_requests'] = list(map(move_request,prior))
+            if len(set(prior)) != len(set(data['legacy_requests'])):
+                raise ValueError('改期后的历史图库请求编号冲突。')
+            for u in data['uses']:
+                if args.adopt and u['request'] in requests and u['id'] != requests[u['request']]:
+                    raise ValueError('原图库请求的编号与制作记录不符。')
+                if args.adopt and u['request'] in requests and u['id'] in ids:
+                    u['state'] = 'adopted'
+                u['request'] = move_request(u['request'])
+                u['record'] = move_file(u['record'])
+            known = [u['request'] for u in data['uses']]
+            if len(set(known)) != len(known):
+                raise ValueError('改期后的图库请求编号冲突。')
+            for req,ident in requests.items():
+                req = move_request(req)
+                if ident is not None and req not in known and req in data['legacy_requests']:
+                    data['uses'].append(dict(request=req,id=ident,record=str(dest/record.name),
+                                             state='adopted' if args.adopt else 'exported'))
+        else:
+            state = None
+        edited = args.publish_title is not None or args.publish_copy_file
+        if edited:
+            result['copy_file'] = str(dest/copy.name)
+        if dest != folder:
+            folder.rename(dest)
+        try:
+            if edited:
+                _replace_bytes(dest/copy.name,_copy_text(spec).encode())
+            _write_json_atomic(dest/record.name,spec)
+            if (json.loads((dest/record.name).read_bytes())!=spec or
+                    (edited and (dest/copy.name).read_bytes()!=_copy_text(spec).encode()) or
+                    {p.name:_sha256_file(p) for p in dest.glob('*.png')}!=hashes):
+                raise ValueError('维护后回读不一致。')
+            if state:
+                _write_json_atomic(state,data)
+        except BaseException:
+            if dest != folder:
+                dest.rename(folder)
+            _replace_bytes(record,original)
+            if edited:
+                if saved is None:
+                    copy.unlink(missing_ok=True)
+                else:
+                    _replace_bytes(copy,saved)
+            raise
+    return dict(output=str(dest),png_verified=len(hashes),state=result.get('state'),adopted=result.get('adopted'))
+
+
 def main():
     for _stream in (sys.stdout, sys.stderr):
         if hasattr(_stream, 'reconfigure'):
@@ -3769,7 +4308,27 @@ def main():
     parser.add_argument('--preview', action='store_true', help='只生成 1 张轻量总览预览图，不写全套高清 PNG、不推进图库序号')
     parser.add_argument('--spec', type=Path)
     parser.add_argument('--out', type=Path)
+    parser.add_argument('--gallery-sheet',action='store_true',help='将图库缩略图与编号写到 --out PNG')
+    parser.add_argument('--maintain',type=Path,help='维护成品目录，不重画 PNG')
+    parser.add_argument('--publish-title')
+    parser.add_argument('--publish-copy-file',type=Path)
+    parser.add_argument('--date')
+    parser.add_argument('--adopt',action='store_true')
     args = parser.parse_args()
+    if sum(map(bool,(args.maintain,args.env_check,args.gallery_sheet,args.preview,args.check)))>1:
+        parser.error('请选择一项操作。')
+    changes = args.publish_title is not None or args.publish_copy_file or args.date or args.adopt
+    if bool(changes)!=bool(args.maintain) or (args.maintain and (args.out or args.spec)):
+        parser.error('--maintain 须配维护参数，不与 --out 或 --spec 混用。')
+    if args.maintain:
+        print(json.dumps(maintain(args),ensure_ascii=False))
+        return
+    if args.gallery_sheet:
+        if not args.out or args.out.suffix.lower()!='.png':
+            parser.error('--gallery-sheet 需要 --out 联系表.png。')
+        print(json.dumps(gallery_sheet(args.spec,args.out),ensure_ascii=False))
+        return
+
     if args.env_check:
         print(json.dumps(env_check(mode=args.mode), ensure_ascii=False))
         return

@@ -58,6 +58,8 @@ Minimalist vintage editorial gouache and woodblock print illustration, matte pap
 - `--check` 只读零写盘；`--preview` 在 spec 旁存 `.cover-base.png`/`.cover-lock.json`。显式 `cover` 存在即读最新并刷新，换图/换来源须重跑 `--preview`；原图已变、锁不符或跨路径换图会报错；原图已删但匹配缓存可沿用；锁匹配沿用确认底图（不重画/不二次裁切），成功清缓存。
 - 封面页记 `cover_file_sha256`/`cover_rgb_sha256`；`reuse_record` 恢复只认 `mode=="刊物"` 唯一封面页，按记录目录+文件名读 PNG（不 glob）验尺寸/散列/RGB，原像素贴入、**禁二次 `cover_crop`**、新 `cover` 缺失不回退旧图。`reuse_body` 限原记录同目录原页，验页数/顺序/`file_sha256` 及有效字段（`title`、`header_title`/`header_title_en`、`footer`、`bilingual`、`source_text`/`blocks`/`pairs`）未改。
 
+新排内页保留页眉署名与页码，末页省去收尾标记。中文末页仅一两行时尝试整行平衡，双语按完整段组分页。复用旧内页时保留原图。
+
 ## 改版与复用：6 类场景对照表
 
 | 场景 | 做法 | 说明 |
