@@ -2,11 +2,11 @@
 
 聚焦 AI 超级个体，一个人在家用 AI 赚点小钱。—— 洪树自研自媒体工作流 AI 技能库
 
-6 项原创开源 Skill · MIT License · [官网一键下载](https://hongshuskill.pages.dev/)
+6 项原创开源 Skill · MIT License · [官网一键下载](https://imhongshu.pages.dev/skills)
 
 > [!TIP]
 > **如果你不熟悉 Git / 命令行，或者因为网络环境不方便稳定访问 GitHub**：
-> 请直接前往官网 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 一键下载单项或全部 29 项技能的 ZIP 压缩包，无需登录 GitHub，直连即可顺畅下载。
+> 请直接前往官网 **[https://imhongshu.pages.dev/skills](https://imhongshu.pages.dev/skills)** 一键下载单项或全部 29 项技能的 ZIP 压缩包，无需登录 GitHub，直连即可顺畅下载。
 
 ---
 
@@ -49,7 +49,7 @@
 
 ### 方式一：官网下载压缩包（最适合非技术创作者）
 
-1. 打开 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)**，选择单项技能或整包下载 ZIP 压缩包。
+1. 打开 **[https://imhongshu.pages.dev/skills](https://imhongshu.pages.dev/skills)**，选择单项技能或整包下载 ZIP 压缩包。
 2. 将压缩包完整解压到容易找到的目录（例如桌面）。
 3. 打开你的智能体软件，把解压后的文件夹拖进对话框（或告诉它文件夹路径），直接发送下面这句话：
 
@@ -202,7 +202,7 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 ## 更多技能与关注洪树
 
-- **完整 29 项技能工具箱**：前往 **[https://hongshuskill.pages.dev/](https://hongshuskill.pages.dev/)** 下载完整技能包，除上述 6 项自研核心技能外，还收录了精选的飞书办公、Obsidian 知识库、PPT 生成、网页正文提取与效率工具，以及对应第三方原始许可证。
+- **完整 29 项技能工具箱**：前往 **[https://imhongshu.pages.dev/skills](https://imhongshu.pages.dev/skills)** 下载完整技能包，除上述 6 项自研核心技能外，还收录了精选的飞书办公、Obsidian 知识库、PPT 生成、网页正文提取与效率工具，以及对应第三方原始许可证。
 - **关注洪树获取教程与更新**：
   - 抖音：[洪树的抖音主页](https://www.douyin.com/user/MS4wLjABAAAAJkMFatR9HAnpypRQCs3P5xOeGZjfCGys5IvUeAzTpWbHND7EVPjtEcfMKWkj3fTs)
   - 小红书：[洪树的小红书主页](https://www.xiaohongshu.com/user/profile/62cadf51000000000303fe09)
