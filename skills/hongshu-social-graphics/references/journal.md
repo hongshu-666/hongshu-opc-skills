@@ -4,6 +4,8 @@
 
 封面：通栏刊头（左 `channel_label`，右 `footer`）→ `cover_kicker`（默认留空；纯中文禁自拟“深度思考 · XX”）→ 粗宋 `title_lines`（语义两行优先；单行≥9实字或字号<220提醒）→ 箭头点线与可选 `cover_lead`（双语加 `cover_lead_en`）→ `2160×1280` 底半幅。**导语轻建议（非硬校验）**：单语 18–45 字、自然铺开 1–2 行。内页 `header_title`/`header_title_en` 印正式篇名；`blocks` 单栏，双语 `pairs`（`zh` 按 `paragraph_separator` 拼接逐字等于 `source_text`）；每页≥1处 `marks`（赭陶下划线），先 `--check` 消漏标、跨页切断与单字落行。
 
+封面 `title_lines` 非末行末尾省去分隔标点（，,：:；;、）及空格，行内标点、时间、比例、问号和感叹号保留。显式残留仅提示，`title`、页眉篇名与发布文案不变。
+
 ## 封面底半幅：先分流，再创作
 
 **分流**：① **已确认底图**（不重画）→ 沿用；② 用户**明确指定来源**（指定照片→`user_photo`、明确图库→`gallery`、明确掀页→`folio`）→ 照办；③ 否则**自动创作**：**有原生 AI 生图能力必须绝对优先实际调用 1 次**→无生图/调用失败/不贴题→四画风代码作画→绘图组件确实不可用才回退 `folio`。**红线：模型写错 Python 或传错参数属于脚本错误，须修正场景脚本，严禁借口“代码作画不可用”偷懒回退 `folio`。**
@@ -58,7 +60,7 @@ Minimalist vintage editorial gouache and woodblock print illustration, matte pap
 - `--check` 只读零写盘；`--preview` 在 spec 旁存 `.cover-base.png`/`.cover-lock.json`。显式 `cover` 存在即读最新并刷新，换图/换来源须重跑 `--preview`；原图已变、锁不符或跨路径换图会报错；原图已删但匹配缓存可沿用；锁匹配沿用确认底图（不重画/不二次裁切），成功清缓存。
 - 封面页记 `cover_file_sha256`/`cover_rgb_sha256`；`reuse_record` 恢复只认 `mode=="刊物"` 唯一封面页，按记录目录+文件名读 PNG（不 glob）验尺寸/散列/RGB，原像素贴入、**禁二次 `cover_crop`**、新 `cover` 缺失不回退旧图。`reuse_body` 限原记录同目录原页，验页数/顺序/`file_sha256` 及有效字段（`title`、`header_title`/`header_title_en`、`footer`、`bilingual`、`source_text`/`blocks`/`pairs`）未改。
 
-新排内页保留页眉署名与页码，末页省去收尾标记。中文末页仅一两行时尝试整行平衡，双语按完整段组分页。复用旧内页时保留原图。
+新排内页保留页眉署名与页码，末页省去收尾标记。中文连续顺排，仅非末页最后一行可就近收在标点，前一行照常排。用 `--check` 的 `seam` 核对翻页前后各 8 字，结合 `legal_extra_rows` 与 `space_reason` 区分可回收留白和硬保护。末页仅一两行时尝试整行平衡，双语按完整段组分页。复用旧内页时保留原图。
 
 ## 改版与复用：6 类场景对照表
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Render social graphics."""
 import argparse
+from copy import copy
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -131,6 +132,7 @@ PROFILES = {
 _JOURNAL_PAPER_CACHE = {}
 _PAGE_LIMIT_WARN = '共 {n} 页，已超过小红书单篇 18 张上限，发布小红书建议精简或拆分。'
 ARTICLE_LAYOUT_VERSION = 5
+PAGINATION_REVISION = 3
 ARTICLE_STYLE = dict(
     paper='#FAF7F2', ink='#1D1C1A', muted='#71675C', rule='#D8D0C5', accent='#C85A32',
     sand='#EFE4D4',
@@ -143,7 +145,7 @@ ARTICLE_STYLE = dict(
     narration_speech_gap=21, item_gap=57, dialogue_group_gap=68,
     dialogue_indent=68, dialogue_rule_x=166, dialogue_rule_width=8,
     dialogue_rule_radius=4, dialogue_rule_color='#BD8E71',
-    figure_gap=120,
+    figure_gap=100,
     mark_radius=7, mark_pad_x=7, mark_pad_top=3, mark_pad_bottom=4,
     page_warn_ratio=0.25,
 )
@@ -1027,6 +1029,19 @@ def _resolve_article_marks(text, raw_marks, warnings, where):
     return merged, details
 
 
+_TITLE_SEPARATORS = '，,：:；;、'
+
+
+def _title_separator(title, pos):
+    if pos >= len(title) or title[pos] not in _TITLE_SEPARATORS:
+        return False
+    left, right = title[:pos].rstrip(), title[pos+1:].lstrip()
+    if title[pos] in ':：' and (right.startswith('//') or
+            (left[-1:].isdigit() and right[:1].isdigit())):
+        return False
+    return not (title[pos] == ',' and left[-1:].isdigit() and re.match(r'\d{3}(?!\d)', right))
+
+
 def _article_title_reconstructs(lines, title):
     if not isinstance(lines, list) or not 1 <= len(lines) <= 3:
         return False
@@ -1038,10 +1053,14 @@ def _article_title_reconstructs(lines, title):
             return False
         pos += len(line)
         if idx < len(lines) - 1:
-            if pos < len(title) and title[pos] in '，,':
+            while pos < len(title) and title[pos] == ' ':
                 pos += 1
-            if pos < len(title) and title[pos] == ' ':
+            if not isinstance(lines[idx+1], str):
+                return False
+            if _title_separator(title, pos) and not lines[idx+1].startswith(title[pos]):
                 pos += 1
+                while pos < len(title) and title[pos] == ' ':
+                    pos += 1
     return pos == len(title)
 
 
@@ -1192,10 +1211,14 @@ class TextLayout:
         self.title_record = {}
         if mode == '长文':
             self.p = dict(ARTICLE_STYLE)
+            self.revision = spec.get('_pagination_revision', PAGINATION_REVISION)
+            if self.revision < 3:
+                self.p['figure_gap'] = 120
             self._init_article_layout()
             return
         self.p, self.blocks = dict(PROFILES[self.mode]), spec.get('blocks', [])
         self.bilingual, self.pairs, self.pair_marks = False, [], []
+        self.tail_warnings = []
         self.metric_cache, self.width_cache = {}, {}
         self.separator = spec.get('paragraph_separator', '\n\n')
         if self.mode == '刊物':
@@ -1258,7 +1281,7 @@ class TextLayout:
             return self.p['x'] + MEMO_CHROME['quote_bar_w'] + MEMO_CHROME['quote_bar_gap']
         return self.p['x']
 
-    def natural_lines(self, bi):
+    def natural_lines(self, bi, start=0):
         text = self.blocks[bi]['text']
         width = self.p['right']-self.block_x(bi)
         measure = lambda a, z: self.width(bi, a, z)
@@ -1272,11 +1295,12 @@ class TextLayout:
         elif self.mode == '备忘录' and self.blocks[bi].get('heading'):
             rows = balanced_heading_rows(text, width, measure)
         else:
-            rows = wrapped_rows(text, width, measure, strict=True)
+            rows = [(a+start, z+start, why) for a,z,why in wrapped_rows(
+                text[start:], width, lambda a,z: measure(a+start, z+start), strict=True)]
             if not self.blocks[bi].get('heading'):
                 rebalance_tail(rows, text, width, measure, self.marks[bi])
         return [dict(block=bi, offset=a, end=z,
-                     para_start=(idx == 0), para_end=(idx == len(rows)-1),
+                     para_start=(a == 0), para_end=(idx == len(rows)-1),
                      heading=bool(self.blocks[bi].get('heading')), break_reason=reason)
                 for idx, (a, z, reason) in enumerate(rows)]
 
@@ -1380,54 +1404,42 @@ class TextLayout:
             return False
         return True
 
-    def fit(self, rows, i, top, stop=None):
-        limit = len(rows) if stop is None else stop
-        bottom = self.p['bottom']
-        max_gap = 320 if self.mode == '备忘录' else 360
-        eligible, clean = {}, {}
-        for j in range(i+1, limit+1):
+    def _splits_mark(self, row, end=None):
+        bi = row['block']
+        marks = self.article_mark_ranges[bi] if self.mode == '长文' else self.marks[bi]
+        pos = row['end'] if end is None else end
+        return any(a < pos < z for a, z, *_ in marks)
+
+    def _row_cut_ok(self, rows, i, j):
+        last = rows[j-1]
+        if not self.legal_end(rows, i, j) or self._splits_mark(last):
+            return False
+        if j == len(rows) or last['para_end']:
+            return True
+        nxt = rows[j]
+        short = nxt['para_end'] and nxt['end']-nxt['offset'] <= (4 if self.mode == '备忘录' else 6)
+        orphan = self.mode == '刊物' and last['para_start'] and j-i >= 4
+        return not (short or orphan)
+
+    def fit(self, rows, i, top):
+        bottom, legal = self.p['bottom'], {}
+        for j in range(i+1, len(rows)+1):
             page = self.place(rows[i:j], top)
             if page['bottom'] > bottom:
                 break
-            if not self.legal_end(rows, i, j):
-                continue
-            eligible[j] = page
-            if j == limit or rows[j-1]['para_end']:
-                clean[j] = page
-                continue
-            last, following = rows[j-1], rows[j]
-            split = any(a < last['end'] < z for a, z in self.marks[last['block']])
-            widow = following['para_end'] and following['end']-following['offset'] <= (4 if self.mode == '备忘录' else 6)
-            orphan = self.mode != '备忘录' and last['para_start'] and (j-i) >= 4
-            if not split and not widow and not orphan:
-                clean[j] = page
-        if not eligible:
-            raise ValueError('阅读区容不下标题及后文或合法续行。')
-        fullest = max(eligible)
-        def fits_gap(j):
-            gap = bottom-eligible[j]['bottom']
-            return gap <= min(max_gap, (bottom-top)*0.35)
-
-        # Keep advancing even when an exceptionally long mark spans the whole page.
-        k = max(clean, default=fullest)
-        def score(j):
-            row = rows[j-1]
-            if row['para_end']:
-                return 3
-            ch = self.blocks[row['block']]['text'][row['end']-1]
-            return 2 if ch in '。！？…”》）】.!?' else 1 if ch in '；，：、,;:' else 0
-
-        if k < limit and not score(k):
-            block = rows[k-1]['block']
-            candidates = [j for j in (k-1, k-2) if j in clean and fits_gap(j)]
-            same = [j for j in candidates if rows[j-1]['block'] == block and score(j)]
-            if same:
-                k = max(same, key=score)
-            else:
-                # Only move a newly started, still unfinished paragraph as a whole.
-                k = next((j for j in candidates if rows[j]['block'] == block
-                          and rows[j]['para_start'] and rows[j-1]['para_end']), k)
-        return dict(eligible[k], stop=k)
+            if self._row_cut_ok(rows, i, j):
+                legal[j] = page
+        if not legal:
+            raise ValueError('阅读区容不下完整重点、标题及后文或合法续行。')
+        k = max(legal)
+        # Aesthetic retreat has its own budget after mandatory protections.
+        if (k < len(rows) and k-1 in legal and
+                bottom-legal[k-1]['bottom'] <= min(180, .10*(bottom-top))):
+            def pause(r):
+                return r['para_end'] or self.blocks[r['block']]['text'][r['end']-1] in '。！？…”》）】.!?；，：、,;:'
+            if not pause(rows[k-1]) and pause(rows[k-2]):
+                k -= 1
+        return dict(legal[k], top=top, kind='body', stop=k)
 
     def bilingual_pages(self):
         if not self.pairs:
@@ -1458,7 +1470,7 @@ class TextLayout:
         return pages
 
     def _journal_tail(self, pages):
-        if len(pages)<3 or len(pages[-1]['rows'])>2:
+        if len(pages)<2 or len(pages[-1]['rows'])>2:
             return
         rows = pages[-2]['rows']+pages[-1]['rows']
         top, bottom = self.p['top'], self.p['bottom']
@@ -1467,7 +1479,7 @@ class TextLayout:
                 return
             layout = self.place(part,top)
             if layout['bottom'] <= bottom:
-                return dict(layout,kind='body')
+                return dict(layout,kind='body',top=top)
         joined = fit(rows)
         if joined:
             pages[-2:] = [joined]
@@ -1475,7 +1487,7 @@ class TextLayout:
         def valid_cut(a,b):
             return a['para_end'] or not (a['para_start'] or (b['para_end'] and b['end']-b['offset']<=6)
                     or any(x<a['end']<z for x,z in self.marks[a['block']]))
-        if len(pages)>=4:
+        if len(pages)>=3:
             prev = pages[-3]['rows']
             for j in range(1,min(3,len(rows)-3)+1):
                 left = fit(prev+rows[:j])
@@ -1492,7 +1504,7 @@ class TextLayout:
             if left and right and bottom-left['bottom'] <= min(360,(bottom-top)*.35):
                 pages[-2:] = [left,right]
                 return
-        self.journal_warnings.append('刊物末页仅一两行，已保留原文及重点。')
+        self.tail_warnings.append('刊物末页仅一两行，已保留原文及重点。')
 
     def pages(self, cover_only=False):
         if self.mode == '长文':
@@ -1504,22 +1516,156 @@ class TextLayout:
         rows = [r for bi in range(len(self.blocks)) for r in self.natural_lines(bi)]
         if not rows:
             raise ValueError('缺少正文blocks。')
-        pages = [dict(kind='cover', rows=[])] if self.mode in ('长文', '刊物') else []
+        pages = [dict(kind='cover', rows=[])] if self.mode == '刊物' else []
         first_top = self.p['top']
         if self.mode == '备忘录':
             probe = Image.new('RGB', (W, H), self.p['paper'])
             self.titles(probe)
             first_top = self.title_record['body_top']
-        i = 0
+        self.tail_warnings = []
+        body = self._flow_rows(rows, first_top)
+        return pages + self._align_page_ends(body)
+
+    def _flow_rows(self, rows, top):
+        pages, i = [], 0
         while i < len(rows):
-            page = self.fit(rows, i, first_top if not pages else self.p['top'])
-            pages.append(dict(page, kind='body'))
-            i = page['stop']
-            if cover_only:
-                break
-        if self.mode == '刊物' and not cover_only:
+            page = self.fit(rows, i, self.p['top'] if pages else top)
+            pages.append(page)
+            i = page.pop('stop')
+        if self.mode == '刊物':
             self._journal_tail(pages)
         return pages
+
+    def _page_end_cut(self, row):
+        bi, a, end = row['block'], row['offset'], row['end']
+        block = self.blocks[bi]
+        text = block['text']
+        if (block.get('line_breaks') or block.get('heading') or block.get('dialogue')
+                or end == len(text) or text[end-1] in CLOSING):
+            return
+        for cut in range(end-1, max(a, end-4), -1):
+            if (text[cut-1] not in '。！？；，' or text[cut].isspace()
+                    or text[cut] in CLOSING or self._splits_mark(row, cut)):
+                continue
+            if self.mode == '长文':
+                glyphs, pos = [], a
+                for glyph in row['glyphs']:
+                    pos += len(glyph[0])
+                    glyphs.append(glyph)
+                    if pos >= cut:
+                        break
+                if pos != cut:
+                    continue
+                w = glyphs[-1][2] + glyphs[-1][3]
+                short = dict(row, end=cut, text=text[a:cut], glyphs=glyphs)
+            else:
+                w = self.width(bi, a, cut)
+                short = dict(row, end=cut, break_reason='page_punctuation')
+            if w >= .88 * (self.p['right'] - self.p['x']):
+                return short
+
+    def _article_suffix(self, row, start):
+        # Freeze every preceding row. Only the remaining text of this block needs new wraps.
+        bi, idx = row['block'], row['uid']
+        units = self._article_units
+        end = idx+1
+        while end < len(units) and units[end].get('para') == bi:
+            end += 1
+        suffix = [dict(row, offset=a, end=z, text=self.blocks[bi]['text'][a:z], glyphs=g)
+                  for a,z,g in self._article_body_wrap(bi, row['end'])]
+        self._article_units = units[:idx] + [row] + [
+            dict(u, uid=j) for j,u in enumerate(suffix+units[end:], idx+1)]
+        self._article_prepare_constraints()
+        if not self._article_page_end_ok(start, idx+1, len(self._article_units)):
+            return None
+        top = self.p['top']
+        part = self._article_stack(self._article_units[start:idx+1], top)
+        return [dict(part, top=top, kind='body')] + self._article_refine(self._article_paginate(idx+1))
+
+    def _align_page_ends(self, body):
+        article = self.mode == '长文'
+        key = 'items' if article else 'rows'
+
+        def count(p):
+            return sum(r.get('type', 'row') == 'row' for r in p[key])
+
+        for i, page in enumerate(body):
+            if i+1 == len(body):
+                break
+            rows = page[key]
+            short = self._page_end_cut(rows[-1])
+            if short is None:
+                continue
+            trial = copy(self)
+            try:
+                if article:
+                    candidate = trial._article_suffix(short, rows[0]['uid'])
+                else:
+                    bi, top = short['block'], page['top']
+                    rest = trial.natural_lines(bi, short['end'])
+                    rest.extend(r for p in body[i+1:] for r in p[key] if r['block'] != bi)
+                    trial.tail_warnings = []
+                    part = trial.place(rows[:-1]+[short], top)
+                    candidate = [dict(part, kind='body', top=top)] + trial._flow_rows(rest, self.p['top'])
+            except ValueError:
+                # The optional cut must never weaken a protection or prevent normal layout.
+                continue
+            if not candidate or len(candidate) > len(body)-i or candidate[0]['bottom'] > self.p['bottom']:
+                continue
+            if count(candidate[-1]) < min(3, count(body[-1])):
+                continue
+            body[i:] = candidate
+            if article:
+                self._article_units = trial._article_units
+                self._article_prepare_constraints()
+            else:
+                self.tail_warnings = trial.tail_warnings
+        return body
+
+    def page_break_report(self, plans, details, warnings):
+        body = [p for p in plans if p['kind'] != 'cover']
+        article = self.mode == '长文'
+        def content(page):
+            if article:
+                return ''.join(u.get('text','') for u in page['items'])
+            if self.bilingual:
+                return ''.join(self.pairs[u['pair']]['zh'] for u in page['items'])
+            return ''.join(self.blocks[r['block']]['text'][r['offset']:r['end']] for r in page['rows'])
+
+        for i, (page, nxt) in enumerate(zip(body, body[1:])):
+            detail = details[i]
+            detail['seam'] = content(page)[-8:] + ' ｜ ' + content(nxt)[:8]
+            physical = legal = 0
+            fits = False
+            if not article and self.bilingual:
+                # The next indivisible pair has already failed the measured height test.
+                reason = '双语整组保护'
+            else:
+                key = 'items' if article else 'rows'
+                cur = page[key]
+                rows = cur + nxt[key]
+                for j in range(len(cur)+1, len(rows)+1):
+                    if article:
+                        part = self._article_stack(rows[:j], page['top'])
+                    else:
+                        part = self.place(rows[:j], page['top'])
+                    if part['bottom'] > self.p['bottom']:
+                        break
+                    fits = True
+                    if article:
+                        physical += rows[j-1].get('style') not in (None, 'heading')
+                        ok = self._article_page_end_ok(cur[0]['uid'],rows[j-1]['uid']+1,len(self._article_units))
+                    else:
+                        physical += not rows[j-1]['heading']
+                        ok = self._row_cut_ok(rows, 0, j)
+                    if i+2 == len(body) and self.mode != '备忘录' and 0 < len(rows)-j < 3:
+                        ok = False
+                    if ok:
+                        legal = physical
+                reason = '可回收留白' if legal else '硬保护' if fits else '正常排满'
+            detail.update(legal_extra_rows=legal, space_reason=reason)
+            if legal >= 2:
+                warnings.append(f"第{detail['page']}页还能合法容纳 {legal} 行正文，请复核翻页接缝。")
 
     def toolbar(self, im, show_date=False):
         c, S = MEMO_CHROME, 4
@@ -1630,8 +1776,7 @@ class TextLayout:
         self._optical_cache, self._article_row_meta_cache = {}, {}
         self._article_ink_cache = {}
         self.article_blocks, self.article_mark_ranges, self.article_mark_details = [], [], []
-        self.article_figures, self.article_dialogue = {}, {}
-        self._article_heading_info, self._figure_spans = {}, {}
+        self.article_figures = {}
         self.article_label = str(spec.get('channel_label') or author_meta(spec)[2]).strip()
         self.article_fonts = self.font.article_audit()
         for role, info in self.article_fonts.items():
@@ -1701,10 +1846,13 @@ class TextLayout:
             self.article_mark_ranges.append(ranges)
             self.article_mark_details.append(details)
             if 'figure' in block:
-                if len(self.article_figures) >= 2:
-                    raise ValueError(f'blocks[{bi}].figure 超出全篇两张上限。')
-                if heading or dialogue is not None or bi + 1 >= len(blocks) or bi-1 in self.article_figures:
-                    raise ValueError(f'blocks[{bi}].figure 须挂在两个普通段之间，两图至少隔一个未挂图的段落。')
+                limit = 3 if self.revision >= 3 else 2
+                if len(self.article_figures) >= limit:
+                    raise ValueError(f'blocks[{bi}].figure 超出全篇 {limit} 张上限。')
+                if heading or dialogue is not None or bi + 1 >= len(blocks):
+                    raise ValueError(f'blocks[{bi}].figure 须挂在两个普通段之间。')
+                if self.revision < 3 and bi - 1 in self.article_figures:
+                    raise ValueError('历史版两图之间须有未挂图段落。')
                 brush = _figure_module()
                 item['figure'] = brush.normalize(block['figure'], bi)
                 self.article_figures[bi] = brush.paint(item['figure'], bi, self.font, self.lang,
@@ -1844,15 +1992,17 @@ class TextLayout:
         return None
 
     def _article_title_candidates(self, title):
-        punct = [m.end() for m in re.finditer(r'[，。！？；：,.!?;:]', title) if m.end() < len(title)]
+        punct = [i for i, ch in enumerate(title[:-1]) if _title_separator(title, i)
+                 or ch in '。！？!?' or (ch == '.' and not title[i+1].isdigit())]
         raw = []
-        for i, p in enumerate(punct):
-            a, b = title[:p], title[p:]
-            if a and b and a == a.strip() and b == b.strip():
-                raw.append([a, b])
-            for q in punct[i + 1:]:
-                parts = [title[:p], title[p:q], title[q:]]
-                if all(parts) and all(x == x.strip() for x in parts):
+        for k, first in enumerate(punct):
+            for cuts in [(first,)] + [(first, q) for q in punct[k+1:]]:
+                parts, start = [], 0
+                for pos in cuts:
+                    parts.append(title[start:pos + (title[pos] not in _TITLE_SEPARATORS)].strip())
+                    start = pos + 1
+                parts.append(title[start:].strip())
+                if all(parts) and _article_title_reconstructs(parts, title):
                     raw.append(parts)
         out, seen = [], set()
         for cand in raw:
@@ -1893,7 +2043,7 @@ class TextLayout:
         if not auto:
             lines = spec['title_lines']
             if not _article_title_reconstructs(lines, title):
-                raise ValueError('长文 title_lines 须为 1–3 行语义断行，并逐字还原 title：只允许在换行处省去行尾逗号及分隔用的原有空格，禁止删字、改字、丢问号或增补空格。')
+                raise ValueError('长文 title_lines 须为 1–3 行语义断行，并逐字还原 title：仅换行处可省分隔标点（，,：:；;、）及空格，保留时间、比例和语气标点。')
             fit = self._article_title_fit(lines, sub_layout)
             if fit is None:
                 raise ValueError(f'长文封面标题在 {cfg["max_size"]}px 至 {cfg["size_floor"]}px 内仍超出版心或无法在照片上方保留 100px 净距；请精简标题或调整 title_lines。')
@@ -1986,12 +2136,13 @@ class TextLayout:
         return wrapped_rows(text, usable, lambda a, z: mixed_width(self.font(size, role), text[a:z], self.lang),
                             strict=True, pattern=ARTICLE_TOKEN_PATTERN)
 
-    def _article_body_wrap(self, bi):
+    def _article_body_wrap(self, bi, start=0):
         """One advance plan for wrapping, drawing and the edges of sand marks."""
-        text = self.article_blocks[bi]['text']
+        text = self.article_blocks[bi]['text'][start:]
         size, limit = self.p['body_size'], self.p['right'] - self.p['x']
         roles = ['article_regular'] * len(text)
         for a, z, style in self.article_mark_ranges[bi]:
+            a, z = max(0, a-start), max(0, z-start)
             roles[a:z] = ['article_semibold' if style == 'bold' else 'article_medium'] * (z - a)
 
         # Keep Latin runs intact. The wrap tokens (including number + unit) remain indivisible.
@@ -2046,11 +2197,11 @@ class TextLayout:
                     rows, starts, ends = trial, xs, xe
                     break
             else:
-                if len(tail) == 1:
+                if len(tail) == 1 and not start:
                     self.article_warnings.append(f'blocks[{bi}] 段尾单字无法微收，保留自然折行。')
         for a, z, _ in rows:
             lo, hi = edges[a], edges[z]
-            yield a, z, [(atoms[j][0], atoms[j][1], starts[j] - starts[lo],
+            yield a+start, z+start, [(atoms[j][0], atoms[j][1], starts[j] - starts[lo],
                           (starts[j+1] if j+1 < hi else ends[hi]) - starts[j]) for j in range(lo, hi)]
 
     def _article_build_units(self):
@@ -2095,6 +2246,7 @@ class TextLayout:
 
     def _article_prepare_constraints(self):
         units, blocks, p = self._article_units, self.article_blocks, self.p
+        self._article_heading_info, self._figure_spans, self.article_dialogue = {}, {}, {}
         covered = {bi: [] for bi in range(len(blocks))}
         for u in units:
             if u['type'] == 'row' and u.get('source'):
@@ -2158,6 +2310,11 @@ class TextLayout:
             if u['type'] == 'figure':
                 first = idx-2 if idx >= 2 and units[idx-2]['block'] == u['block'] else idx-1
                 last = idx+2 if idx+2 < len(units) and units[idx+2]['block'] == u['block']+1 else idx+1
+                if self.revision >= 3 and self._figure_spans:
+                    prev = next(reversed(self._figure_spans))
+                    count = sum(v.get('style') == 'body' for v in units[prev+1:idx])
+                    if count < 5:
+                        raise ValueError(f"blocks[{u['block']}].figure 与前图只隔 {count} 行，至少需要 5 行普通正文。")
                 self._figure_spans[idx] = (first, last)
 
     def _figure_break_error(self, start, end):
@@ -2212,7 +2369,8 @@ class TextLayout:
             ink = [p['x'], layout['ink_box'][1], p['x'] + layout['ink_width'], layout['ink_box'][3]]
             return {'ink_rel': ink, 'decor_rel': ink, 'rects_rel': [], 'style': 'heading',
                     'optical': layout, 'x_origin': x_origin}
-        key = ('row-meta', unit['uid'])
+        # A punctuation trial can reuse a UID with a different range or tracking.
+        key = (unit['style'], unit['block'], unit['offset'], unit['end'], tuple(unit.get('glyphs', ())))
         if key not in self._article_row_meta_cache:
             self._article_row_meta_cache[key] = self._article_row_layer(unit)[1]
         return self._article_row_meta_cache[key]
@@ -2312,6 +2470,8 @@ class TextLayout:
         if end <= start or self._figure_break_error(start, end):
             return False
         if end < n:
+            if self.revision >= 3 and self._splits_mark(units[end-1]):
+                return False
             # 整行分页点微调（不改自然行内折行、不搬字）：末页不只剩一行文本；自然段不把唯一短尾行留到下一页顶部。
             if n - end == 1 and end - start >= 2 and units[end]['type'] == 'row':
                 return False
@@ -2330,9 +2490,9 @@ class TextLayout:
             return False
         return True
 
-    def _article_paginate(self):
+    def _article_paginate(self, start=0):
         units, p, n = self._article_units, self.p, len(self._article_units)
-        plans, start = [], 0
+        plans = []
         while start < n:
             top = p['top']
             max_end = start
@@ -2343,6 +2503,8 @@ class TextLayout:
                 max_end = end
             if max_end == start:
                 raise ValueError(f'长文第{len(plans) + 2}页起始内容过高：单行文字或单个示意图超出页面可用高度。')
+            if self.revision >= 3 and sum(start <= a and b < max_end for a, b in self._figure_spans.values()) > 1:
+                raise ValueError('两张示意图连同上下文落在同一页，每页至多 1 图，请换位置或删图。')
             chosen = next((end for end in range(max_end, start, -1) if self._article_page_end_ok(start, end, n)), None)
             if chosen is None:
                 chosen = max_end
@@ -2353,13 +2515,15 @@ class TextLayout:
                     raise ValueError(
                         '长文分页无法在保留对话规则的前提下断页：不允许旁白独留页底、原话全部掉到下一页，'
                         '也不允许拆开完整对话项；请精简过长的旁白或原话，或将该段回归普通正文。')
+                if self.revision >= 3:
+                    raise ValueError('长文无法同时保留完整重点、标题和正文续行，请核对过长重点与段组。')
             stack = self._article_stack(units[start:chosen], top)
             plans.append({'kind': 'body', 'items': stack['items'], 'bottom': stack['bottom'], 'top': top})
             start = chosen
         return plans
 
     def _article_refine(self, plans):
-        if len(plans)<2 or self.spec.get('_pagination_revision',2)==1:
+        if len(plans)<2 or self.revision == 1:
             return plans
         units, p = self._article_units, self.p
         n = len(units)
@@ -2380,12 +2544,15 @@ class TextLayout:
             return int(tail.endswith(('，','：','；','、',',',':',';')))
 
         # Retain the best prefix for each reachable cut, so an early move cannot add a page.
-        states = {0: ((0,0,0,0),[])}
-        baseline = 0
+        baseline = plans[0]['items'][0]['uid']
+        states = {baseline: ((0,0,0,0),[])}
         for page in plans:
             baseline += len(page['items'])
             last = baseline == n
-            options = [baseline] if last else range(max(1,baseline-2),min(n,baseline+3))
+            options = [baseline]
+            if not last:
+                options = (range(max(1, baseline-1), baseline+1) if self.revision >= 3
+                           else range(max(1,baseline-2),min(n,baseline+3)))
             following = {}
             for j in options:
                 score = rank(j)
@@ -2397,8 +2564,13 @@ class TextLayout:
                     part = self._article_stack(units[i:j],p['top'])
                     if part['bottom'] > p['bottom']:
                         continue
-                    if not last and part['bottom'] < min(page['bottom'],p['bottom']-p['page_warn_ratio']*(p['bottom']-p['top'])):
-                        continue
+                    if not last:
+                        gap = p['bottom'] - part['bottom']
+                        if self.revision >= 3:
+                            if j < baseline and gap > .12 * (p['bottom']-p['top']):
+                                continue
+                        elif gap > max(p['bottom']-page['bottom'], p['page_warn_ratio']*(p['bottom']-p['top'])):
+                            continue
                     if last and sum(t['type']=='row' for t in part['items']) < min(
                             3,sum(t['type']=='row' for t in page['items'])):
                         continue
@@ -2454,6 +2626,8 @@ class TextLayout:
             return [{'kind': 'cover', 'rows': []}]
         if self._article_full_plans is None:
             body = self._article_refine(self._article_paginate())
+            if self.revision >= 3:
+                body = self._align_page_ends(body)
             self._article_full_plans = [{'kind': 'cover', 'rows': []}] + body
             self._article_collect_page_warnings(body)
         return list(self._article_full_plans)
@@ -2518,6 +2692,7 @@ class TextLayout:
         cover = self.article_cover_layout()
         info = {
             'mode': '长文', 'total_pages': total_pages, 'article_layout_version': ARTICLE_LAYOUT_VERSION,
+            'pagination_revision': self.revision,
             'cover': {k: cover[k] for k in (
                 'title', 'title_lines', 'title_auto', 'title_size', 'line_widths', 'advance_widths',
                 'first_line_ink_top', 'accent_box', 'accent_to_title_px', 'photo_box', 'title_photo_gap_px',
@@ -2737,7 +2912,7 @@ class TextLayout:
 
         self.title_record = dict(size=size, sizes=[size]*len(lines), kicker=kicker, lead=lead,
                                  bilingual=self.bilingual, photo_box=[0, illo_top, W, H])
-        self.journal_warnings = cover_warnings('刊物', size, widths)
+        self.journal_warnings = self.tail_warnings + cover_warnings('刊物', size, widths)
         if len(lines) == 1 and (len(real_chars(lines[0])) >= 9 or size < 220):
             self.journal_warnings.append(f'刊物封面单行标题偏长（{size}px），建议按语义拆为两行以改善上下留白。')
         if lead_info and len(lead_info['cn_rows']) >= 2:
@@ -3593,6 +3768,8 @@ def prepare_spec(spec_file, *, preview=False, readonly=False):
     mode = canonical_mode(spec['mode'])
     spec['mode'] = mode
     input_keys = set(spec)
+    if readonly and 'title_lines' in spec:
+        spec['_explicit_title_lines'] = True
     _validate_cover_style(spec, mode)
     resolve = lambda name: resolved(spec_file.parent, name)
     for key in ('screenshot', 'background', 'cover', 'reuse_body', 'reuse_record'):
@@ -3707,7 +3884,7 @@ def prepare_spec(spec_file, *, preview=False, readonly=False):
             raise ValueError('复用长文正文请提供可读取的原制作记录 reuse_record（当前布局版本，内页 PNG 同目录）。')
         _validate_reuse_body_against_record(reuse, old, record, spec=spec)
         rev = old.get('pagination_revision',1)
-        if type(rev) is not int or rev not in (1,2):
+        if type(rev) is not int or rev not in (1, 2, PAGINATION_REVISION):
             raise ValueError('原稿分页版本异常。')
         spec['_pagination_revision'] = rev
         spec['_prior_figures'] = old['result'].get('figures')
@@ -3799,6 +3976,15 @@ def check_spec(spec_file):
                             if len(chars) <= 1:
                                 warnings.append(f'第{page}页高亮单字落行：「{phrase}」，落单片段「{chars or fragment}」。')
             _warn_page_limit(warnings, total_pages)
+        if mode in ('长文','刊物','备忘录'):
+            lines = spec['title_lines'] if spec.get('_explicit_title_lines') else []
+            for i, line in enumerate(lines[:-1]):
+                if line[-1] in _TITLE_SEPARATORS:
+                    hint = ('请去掉换行处的分隔标点，保留正式标题' if _title_separator(line + lines[i+1], len(line)-1)
+                            else '请调整断行，保留完整的数字或网址及其中的标点')
+                    warnings.append(f'封面 title_lines 第{i+1}行末有「{line[-1]}」，{hint}。')
+            if not reuse:
+                text.page_break_report(plans, page_details, warnings)
     except Exception as e:
         errors.append(str(e))
     report = dict(ok=not errors, mode=mode, total_pages=total_pages, errors=errors, warnings=warnings)
@@ -4089,7 +4275,7 @@ def _produce(spec_file,spec,mode,reuse,output,preview,target_dir=None):
     record_spec = {k: v for k, v in spec.items() if not k.startswith('_')}
     if mode == '长文':
         record_spec['article_layout_version'] = ARTICLE_LAYOUT_VERSION
-        record_spec['pagination_revision'] = spec.get('_pagination_revision',2)
+        record_spec['pagination_revision'] = spec.get('_pagination_revision', PAGINATION_REVISION)
     (output/'制作记录.json').write_text(json.dumps(record_spec, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
     _check_delivery(output,record_spec,len(images))
     return dict(
