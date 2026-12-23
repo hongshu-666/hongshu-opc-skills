@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -71,7 +72,7 @@ def date(row: dict, normalized: bool = True) -> str:
 
 
 def likes(value) -> tuple[float | None, bool]:
-    match = re.fullmatch(r"((?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?)\s*([万亿kKwW]?)(\+?)", str(value if value is not None else "").strip())
+    match = re.fullmatch(r"((?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?)\s*([万亿kKwW]?)(\+?)", str(value).strip())
     if not match:
         return (None, False)
     scale = {"": 1, "万": 10000, "亿": 100000000, "k": 1000, "w": 10000}[match[2].lower()]
@@ -80,6 +81,14 @@ def likes(value) -> tuple[float | None, bool]:
 
 def merge(old: dict, update: dict) -> dict:
     row = {**old, **update}
+    if old and old.get("id") == update.get("id"):
+        def approved(item):
+            return item.get("title_reviewed") is True and valid_title(item.get("title"))
+        source = old if "title" not in update or (approved(old) and not approved(update)) else update
+        for key in ("title", "title_reviewed", "title_generated"):
+            row.pop(key, None)
+            if key in source:
+                row[key] = source[key]
     if (old.get("id") == update.get("id") and all(isinstance(item.get("url"), str) for item in (old, row))
             and urlsplit(old["url"]).query and not urlsplit(row["url"]).query and same_work(old["url"], row["url"])):
         row["url"] = old["url"]
@@ -90,7 +99,7 @@ def merge(old: dict, update: dict) -> dict:
         row[key] = {**old.get(key, {}), **incoming}
     if update.get("date_display") and not update.get("published_display"):
         row["published_display"] = update["date_display"]
-    if old.get("date_kind") == "published" and date(old) and (update.get("date_kind") != "published" or not date(update)):
+    if has_published_date(old) and not has_published_date(update):
         row["published_display"], row["date_kind"] = old["published_display"], old["date_kind"]
         if old.get("evidence", {}).get("published"):
             row["evidence"]["published"] = old["evidence"]["published"]
@@ -104,6 +113,15 @@ def validate(row: dict, platform: str) -> None:
     url_check(row["url"], platform, str(row["id"]))
 
 
+def merged_rows(rows, items, platform):
+    result = rows.copy()
+    for item in items:
+        key = str(item["id"])
+        result[key] = merge(result.get(key, {}), item)
+        validate(result[key], platform)
+    return result
+
+
 def view(directory: Path) -> tuple[dict, dict, list, list]:
     meta, rows, batches, invalid = load(directory / "run.json"), {}, [], []
     for path in sorted((directory / "batches").glob("*.json")):
@@ -112,12 +130,7 @@ def view(directory: Path) -> tuple[dict, dict, list, list]:
             payload = saved["payload"]
             if (saved.get("payload_sha256") and sha(raw(payload)) != saved["payload_sha256"]) or not isinstance(payload["source"], dict):
                 raise ValueError("invalid batch")
-            pending = dict(rows)
-            for item in payload.get("records", []):
-                row = merge(pending.get(str(item["id"]), {}), item)
-                validate(row, meta["platform"])
-                pending[str(item["id"])] = row
-            rows = pending
+            rows = merged_rows(rows, payload.get("records", []), meta["platform"])
             batches.append((path, saved))
         except (ValueError, KeyError, TypeError, OSError) as exc:
             invalid.append({"path": str(path), "error": str(exc)})
@@ -174,67 +187,65 @@ def title_issue(title):
     return ""
 
 
+def valid_title(title):
+    return title_issue(title) not in ("空题", "平台占位")
+
+
 def ordered(rows) -> list[dict]:
     rows = list(rows)
-    if any(not has_published_date(r) for r in rows):
+    if not all(map(has_published_date, rows)):
         return rows
-    groups: dict[str, list[dict]] = {}
-    for row in sorted(rows, key=date, reverse=True):
-        groups.setdefault(date(row), []).append(row)
+
+    def clock(row):
+        match = re.search(r"\b(\d{1,2}:\d{2}(?::\d{2})?)", str(row.get("published_display") or ""))
+        return dt.time(*map(int, match[1].split(":"))) if match else None
+
     result = []
-    for day, group in groups.items():
-        clocks = [re.search(r"\b(\d{1,2}:\d{2}(?::\d{2})?)", str(r.get("published_display") or "")) for r in group]
+    for _, items in groupby(sorted(rows, key=date, reverse=True), key=date):
+        group = list(items)
         try:
-            if day and all(clocks):
-                group = [r for _t, r in sorted(zip([dt.time(*map(int, (m[1] + ":0").split(":")[:3])) for m in clocks], group), key=lambda pair: pair[0], reverse=True)]
+            result.extend(sorted(group, key=clock, reverse=True) if all(map(clock, group)) else group)
         except ValueError:
-            pass
-        result.extend(group)
+            result.extend(group)
     return result
 
 
 def choose(meta: dict, rows: dict, explicit: list[str] | None, sort_mode: str = "likes", select_mode: str | None = None) -> list[dict]:
     count = meta.get("count")
     if meta.get("since") or meta.get("until"):
-        if any(not has_published_date(r) for r in rows.values()):
+        if not all(map(has_published_date, rows.values())):
             raise ValueError("publication dates required to select time range")
         rows = {k: r for k, r in rows.items() if (not meta.get("since") or date(r) >= meta["since"]) and (not meta.get("until") or date(r) <= meta["until"])}
+
+    def ranked(items, mode):
+        if mode == "likes":
+            return sorted(items, key=likes_key, reverse=True)
+        if mode == "date":
+            if not all(map(has_published_date, items)):
+                raise ValueError("publication dates unproven: use order")
+            return ordered(items)
+        return items
+
     if explicit is not None:
         if select_mode is not None:
             raise ValueError("cannot combine selected_ids with select mode")
         if len(explicit) != len(set(explicit)) or any(x not in rows for x in explicit) or (count and len(explicit) > count):
             raise ValueError("selected_ids duplicate, unknown or over count")
-        chosen = [rows[x] for x in explicit]
-    else:
-        items = list(rows.values())
-        mode = select_mode or sort_mode
-        if not select_mode and mode == "likes" and not any(likes(r.get("likes_display"))[0] is not None for r in items):
-            mode = "order"
-        if mode == "likes":
-            if count and len(items) > count and any(likes(r.get("likes_display"))[0] is None for r in items):
-                raise ValueError("candidate likes unproven: confirm the ranking or explicitly select verified IDs")
-            chosen = sorted(items, key=likes_key, reverse=True)[:count]
-        elif mode == "order":
-            chosen = items[:count]
-        else:
-            if any(not has_published_date(r) for r in items):
-                raise ValueError("candidate publication dates unproven: use --select order or provide evidence-based selected_ids")
-            chosen = ordered(items)[:count]
-    if sort_mode == "likes":
-        return sorted(chosen, key=likes_key, reverse=True)
-    if sort_mode == "date":
-        if any(not has_published_date(r) for r in chosen):
-            raise ValueError("selected publication dates unproven for date sort: use --sort order or --sort likes")
-        return ordered(chosen)
-    return chosen
+        return ranked([rows[x] for x in explicit], sort_mode)
+    items = list(rows.values())
+    mode = select_mode or sort_mode
+    if mode == "likes" and count and len(items) > count:
+        missing = sum(likes_key(r)[0] < 0 for r in items)
+        if missing and (select_mode or missing < len(items)):
+            raise ValueError("候选缺赞，请核实排名或指定已核 ID")
+    chosen = ranked(items, mode)[:count]
+    return chosen if mode == sort_mode else ranked(chosen, sort_mode)
 
 
 def summary(meta: dict, rows: dict, config: dict, sort_mode: str = "likes", select_mode: str | None = None) -> dict:
-    effective_sort = config.get("sort") or sort_mode
-    effective_select = config.get("select") or select_mode
-    selected = choose(meta, rows, config.get("selected_ids"), sort_mode=effective_sort, select_mode=effective_select)
+    selected = choose(meta, rows, config.get("selected_ids"), config.get("sort") or sort_mode, config.get("select") or select_mode)
     if any(not r.get("title_reviewed") for r in selected):
-        raise ValueError("read every final topic against its source before marking title_reviewed=true")
+        raise ValueError("逐项核题后再标 title_reviewed=true")
     return {"selected": len(selected), "selected_records": selected, "selected_field_complete": sum(not gaps(r) for r in selected)}
 
 
@@ -254,13 +265,11 @@ def homepage_key(value: str) -> tuple[str, str] | None:
 
 def _first_collected_day(batches: list) -> str:
     days = []
-    for _path, saved in batches:
-        source = saved["payload"]["source"]
-        observed, stored = stamp(source.get("observed_at")), stamp(saved.get("saved_at"))
-        if stored is not None:
-            collected = min(observed, stored) if observed is not None else stored
+    for _, saved in batches:
+        if stored := stamp(saved.get("saved_at")):
+            observed = stamp(saved["payload"]["source"].get("observed_at"))
             try:
-                days.append(collected.astimezone(dt.timezone(dt.timedelta(hours=8))).date())
+                days.append(min(observed or stored, stored).astimezone(dt.timezone(dt.timedelta(hours=8))).date())
             except OverflowError:
                 continue
     return min(days).isoformat() if days else ""
@@ -268,10 +277,7 @@ def _first_collected_day(batches: list) -> str:
 
 def render_list(result: dict, config: dict, with_date: bool = False, clean_titles: bool = False, *, meta: dict | None = None, batches: list | None = None) -> tuple[bytes, list[dict]]:
     rows = result["selected_records"]
-    default_fields = ["序号", "选题"]
-    if with_date:
-        default_fields.append("日期")
-    fields = config.get("works_fields") or [*default_fields, "点赞数", "链接", "录入状态"]
+    fields = config.get("works_fields") or ["序号", "选题", *(["日期"] if with_date else []), "点赞数", "链接", "录入状态"]
     title_warnings, prepared_rows = [], []
     for i, row in enumerate(rows, 1):
         raw_title = str(row.get("title") or "未知")
@@ -314,22 +320,18 @@ def render_list(result: dict, config: dict, with_date: bool = False, clean_title
 def main() -> dict:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("init", "save", "status", "export"))
-    parser.add_argument("--dir")
-    for option in ("homepage", "input", "config", "output"):
+    parser.add_argument("--dir", required=True)
+    for option in ("homepage", "input", "config", "output", "since", "until"):
         parser.add_argument("--" + option)
     parser.add_argument("--count", type=int)
     parser.add_argument("--platform", choices=tuple(PLATFORMS))
-    parser.add_argument("--since")
-    parser.add_argument("--until")
-    parser.add_argument("--select", choices=("date", "likes", "order"))
-    parser.add_argument("--sort", choices=("likes", "date", "order"), default="likes")
-    parser.add_argument("--with-date", action="store_true")
-    parser.add_argument("--clean-titles", action="store_true")
-    parser.add_argument("--records", action="store_true")
+    order = ("likes", "date", "order")
+    parser.add_argument("--select", choices=order)
+    parser.add_argument("--sort", choices=order, default="likes")
+    for flag in ("with-date", "clean-titles", "records"):
+        parser.add_argument("--" + flag, action="store_true")
     parser.add_argument("--replace", action="store_true", help="替换已获确认的同名清单")
     args = parser.parse_args()
-    if not args.dir:
-        parser.error("请提供 --dir")
     directory = Path(args.dir).expanduser().resolve()
 
     if args.command == "init":
@@ -343,11 +345,13 @@ def main() -> dict:
                 dt.date.fromisoformat(bound)
         if args.since and args.until and args.since > args.until:
             raise ValueError("since follows until")
-        meta = {"platform": args.platform, "task": "list", "homepage": args.homepage, "count": args.count, "since": args.since, "until": args.until, "created_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+        options = {k: vars(args)[k] for k in ("platform", "homepage", "count", "since", "until")}
+        meta = dict(options, task="list", created_at=dt.datetime.now(dt.timezone.utc).isoformat())
         path = directory / "run.json"
         if path.exists():
-            if any(load(path).get(k) != meta[k] for k in ("platform", "homepage", "count", "since", "until")):
-                raise ValueError("existing run differs; use a fresh authorized directory")
+            current = load(path)
+            if any(current.get(k) != v for k, v in options.items()):
+                raise ValueError("任务不同，请另建缓存")
             return {"path": str(path), "already_initialized": True}
         return write_file(path, raw(meta))
 
@@ -362,11 +366,7 @@ def main() -> dict:
             raise ValueError("批次主页与任务主页不符")
         if any(b["payload"] == payload for _p, b in batches):
             return {"already_saved": True, "durable_unique": len(rows)}
-        proposed = dict(rows)
-        for item in records:
-            identifier = str(item["id"])
-            proposed[identifier] = merge(proposed.get(identifier, {}), item)
-            validate(proposed[identifier], meta["platform"])
+        proposed = merged_rows(rows, records, meta["platform"])
         saved_at = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         saved = {"saved_at": saved_at, "payload_sha256": sha(raw(payload)), "payload": payload}
         path = directory / "batches" / (saved_at + ".json")
@@ -381,7 +381,8 @@ def main() -> dict:
         if missing:
             notes = row.get("notes", {})
             unresolved.append({"id": identifier, "unread": [k for k in missing if not row.get(FIELDS[k]) and not notes.get(k)], "attempted_gaps": {k: notes.get(k) or "已读值不完整／不能解析" for k in missing if row.get(FIELDS[k]) or notes.get(k)}})
-    result: dict = {"durable_unique": len(rows), "field_complete": sum(not gaps(r) for r in rows.values()), "unresolved": unresolved, "invalid_batches": invalid}
+    result = dict(durable_unique=len(rows), field_complete=len(rows) - len(unresolved), unresolved=unresolved,
+                  invalid_batches=invalid, work_dir=str(directory), source_times=times(batches))
 
     if args.command == "export":
         if invalid:
@@ -407,11 +408,9 @@ def main() -> dict:
             if path.read_bytes() != original:
                 raise ValueError("清单已被其他窗口修改，请重新确认替换")
             result["report"] = {**write_file(path, content, replace=True), "backup": str(backup), "replaced": True}
-        result["work_dir"] = str(directory)
         result["title_warnings"] = title_warnings
-        result["source_times"] = times(batches)
     else:
-        result.update(requested_count=meta.get("count"), work_dir=str(directory), source_times=times(batches))
+        result["requested_count"] = meta.get("count")
         if args.records:
             result["records"] = list(rows.values())
     review = result.get("selected_records", rows.values())

@@ -43,9 +43,31 @@ async function webPage(input, mode) {
     const platform = platformOf(url);
     const match = mode === 'list' ? homePattern[platform]?.test(url.pathname) : workId(url, platform);
     if (url.protocol !== 'https:' || !platform || !match || url.username || url.password) {
-        throw new Error('请使用正常桌面网页里的同一账号主页或作品 HTTPS 链接');
+        throw new Error('请提供 HTTPS 主页或作品网页链接');
     }
     return {url, platform};
+}
+
+async function listHistory(path, {url, platform}) {
+    const text = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
+    const parts = text.split(/^---[ \t]*\r?$/m);
+    const yaml = !parts[0].trim() && parts.length > 1;
+    if (yaml && parts.length < 3) throw new Error('清单属性缺少结束行');
+    const xhs = platform === 'xiaohongshu';
+    const home = u => u.host.replace(/^www\./, '') + (xhs ? u.pathname.toLowerCase() : u.pathname).replace(/\/$/, '');
+    for (const [, key, raw] of (yaml ? parts[1] : '').matchAll(/^[ \t]*(平台|原文链接):[ \t]*(.*?)[ \t]*$/gm)) {
+        const value = (raw.startsWith('"') ? JSON.parse(raw) : raw.replace(/^'|'$/g, '')).trim();
+        const matches = key === '平台' ? value === (xhs ? '小红书' : '抖音')
+            : !value || home((await webPage(value, 'list')).url) === home(url);
+        if (!matches) throw new Error('增量清单与目标主页不符');
+    }
+    const ids = new Set();
+    for (const link of (yaml ? parts.slice(2).join('\n') : text).match(/https:\/\/[^\s<>\[\])|]+/g) || []) {
+        const target = URL.parse(link);
+        const id = target && platformOf(target) === platform && workId(target, platform);
+        if (id && !target.username && !target.password && !target.port) ids.add(id.toLowerCase());
+    }
+    return ids;
 }
 
 function readJsonFile(filePath) {
@@ -72,15 +94,12 @@ function persistentAppDir() {
 
 function dedicatedChromeProfiles(stamp) {
     const root = persistentAppDir();
-    let recorded;
-    try { recorded = JSON.parse(readFileSync(join(root, 'launcher-meta.json'), 'utf8'))?.profile; } catch {}
+    const recorded = readJsonFile(join(root, 'launcher-meta.json'))?.profile;
     return [...new Set([stamp?.chrome_profile, join(root, 'chrome-profile'), recorded].filter(Boolean))];
 }
 
 function browserError(code, message) {
-    const err = new Error(message);
-    err.code = code;
-    return err;
+    return Object.assign(new Error(message), {code});
 }
 
 function requireMachineReady() {
@@ -104,24 +123,20 @@ function requireMachineReady() {
 
 async function chromeEndpoint() {
     const explicit = process.env.HONGSHU_CHROME_URL || process.env.REACH_CHROME_URL;
-    const stamp = readReadyStamp();
-    const profiles = dedicatedChromeProfiles(stamp);
-    const activePorts = [];
+    const profiles = dedicatedChromeProfiles(readReadyStamp());
+    const activePorts = new Set();
     const dapWsByPort = new Map();
-    const addWs = (map, portStr, wsPath) => {
-        if (!portStr || !wsPath?.startsWith('/devtools/browser/')) return;
-        if (!map.has(portStr)) map.set(portStr, new Set());
-        map.get(portStr).add(wsPath);
-    };
     const dedicatedPsPorts = new Set();
     const unsafePsPorts = new Set();
     const foreignPsPorts = new Set();
     for (const profileDir of profiles) {
         try {
-            const lines = readFileSync(join(profileDir, 'DevToolsActivePort'), 'utf8').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-            if (lines[0] && /^\d{1,5}$/.test(lines[0])) {
-                activePorts.push(lines[0]);
-                addWs(dapWsByPort, lines[0], lines[1]);
+            const [port, ws] = readFileSync(join(profileDir, 'DevToolsActivePort'), 'utf8').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+            if (!/^\d{1,5}$/.test(port)) continue;
+            activePorts.add(port);
+            if (ws?.startsWith('/devtools/browser/')) {
+                if (!dapWsByPort.has(port)) dapWsByPort.set(port, new Set());
+                dapWsByPort.get(port).add(ws);
             }
         } catch {}
     }
@@ -136,14 +151,14 @@ async function chromeEndpoint() {
                     unsafePsPorts.add(port);
                 } else if (profiles.some(dir => line.includes(dir))) {
                     dedicatedPsPorts.add(port);
-                    activePorts.push(port);
+                    activePorts.add(port);
                 } else {
                     foreignPsPorts.add(port);
                 }
             }
         } catch {}
     }
-    const addresses = explicit ? [explicit] : [...new Set(activePorts)].map(p => 'http://127.0.0.1:' + p);
+    const addresses = explicit ? [explicit] : [...activePorts].map(p => 'http://127.0.0.1:' + p);
     let sandboxBlocked = false;
     let occupiedDetail = '';
     for (const address of addresses) {
@@ -158,11 +173,11 @@ async function chromeEndpoint() {
                 const dapMatched = Boolean(dapWs?.has(wsPath));
                 const psMatched = dedicatedPsPorts.has(url.port) && (!dapWs || dapMatched);
                 if (unsafePsPorts.has(url.port)) {
-                    occupiedDetail = `端口 ${url.port} 上运行的是关闭安全保护（--no-sandbox）的旧浏览器实例，拒绝复用，请正常退出该实例后再用安全入口打开`;
+                    occupiedDetail = `端口 ${url.port} 关闭了安全保护（--no-sandbox），请正常退出旧实例再从安全入口打开`;
                     continue;
                 }
                 if (foreignPsPorts.has(url.port) || (!dapMatched && !psMatched)) {
-                    occupiedDetail = `端口 ${url.port} 已被其他浏览器实例占用（与专用采集资料目录不匹配），保留现场不强行连接`;
+                    occupiedDetail = `端口 ${url.port} 被其他浏览器占用，专用目录不符，未连接`;
                     continue;
                 }
                 return {origin: url.origin, browser: info.Browser, wsUrl: info.webSocketDebuggerUrl};
@@ -172,13 +187,9 @@ async function chromeEndpoint() {
             if (code === 'EPERM' || code === 'EACCES') sandboxBlocked = true;
         }
     }
-    if (sandboxBlocked) {
-        throw browserError('needs_permission', '当前会话缺少连接本机专用采集浏览器的权限（EPERM），请申请本机执行权限后重试，无需重新打开浏览器');
-    }
-    if (occupiedDetail) {
-        throw browserError('port_occupied', occupiedDetail);
-    }
-    throw browserError('needs_launch', '未检测到运行中的专用采集浏览器，请通过统一启动入口打开');
+    if (sandboxBlocked) throw browserError('needs_permission', '连接专用浏览器受阻（EPERM），请申请本机执行权限后重试，无需重开');
+    if (occupiedDetail) throw browserError('port_occupied', occupiedDetail);
+    throw browserError('needs_launch', '请用统一入口打开专用采集浏览器');
 }
 
 async function openSocket(debug, timeoutMs = 4000) {
@@ -235,36 +246,30 @@ async function createBackgroundTarget(browserWsUrl, background) {
     } catch { return ''; } finally { socket?.close(); }
 }
 
-async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background = true, strictBackground = false) {
+async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background = true, strictBackground = false, list = false) {
     const request = (path, method = 'GET') => fetch(endpoint + path, {
         method, redirect: 'error', signal: AbortSignal.timeout(5000),
     });
     const findTab = async id => {
         try {
             const listed = await request('/json/list');
-            if (!listed.ok) return null;
-            const tabs = await listed.json();
-            return tabs.find(item => item && item.id === id && item.type === 'page' && item.webSocketDebuggerUrl) || null;
+            const tabs = listed.ok ? await listed.json() : [];
+            return tabs.find(tab => tab?.id === id && tab.type === 'page' && tab.webSocketDebuggerUrl);
         } catch { return null; }
     };
     let target = resumeId ? await findTab(resumeId) : null;
+    if (list && resumeId && !target) throw browserError('tab_expired', '原采集页已失效，保留批次，未重新开页');
     const reused = Boolean(target);
-    if (!target && browserWsUrl) {
-        const bgId = await createBackgroundTarget(browserWsUrl, background);
-        if (bgId) {
-            for (let attempt = 0; attempt < 5 && !target; attempt++) {
-                target = await findTab(bgId);
-                if (!target) await wait(200);
-            }
-            if (!target) {
-                throw new Error('专用 Chrome 已返回新标签页 ID 但暂未查到该页，保留现场不重复开第二张标签页');
-            }
+    const created = !target && browserWsUrl && await createBackgroundTarget(browserWsUrl, background);
+    if (created) {
+        for (let attempt = 0; attempt < 5 && !target; attempt++) {
+            target = await findTab(created);
+            if (!target) await wait(200);
         }
+        if (!target) throw new Error('未查到已开的采集页，保留现场，不重复开页');
     }
     if (!target) {
-        if (background && strictBackground) {
-            throw new Error('后台新建采集标签页失败（当前要求全程静默，未执行普通开页），保留现场请重试或传入已有任务 --tab');
-        }
+        if (background && strictBackground) throw new Error('静默开页失败，未转前台，请重试或传已有任务 --tab');
         const response = await request('/json/new?about:blank', 'PUT');
         if (!response.ok) throw new Error('专用 Chrome 无法新建临时标签页');
         target = await response.json();
@@ -307,12 +312,14 @@ async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background 
             return origClick.apply(this, a);
         };
     })();`;
-    await call('Page.enable').catch(() => {});
-    await call('Page.addScriptToEvaluateOnNewDocument', {source: tabGuard}).catch(() => {});
     return {
         id,
         reused,
         call,
+        async guard() {
+            await call('Page.enable').catch(() => {});
+            await call('Page.addScriptToEvaluateOnNewDocument', {source: tabGuard}).catch(() => {});
+        },
         async evaluate(fn, ...args) {
             const value = await call('Runtime.evaluate', {
                 expression: '(' + fn + ')(...' + JSON.stringify(args) + ')',
@@ -396,14 +403,15 @@ function pageGate() {
 }
 
 function accountStep(platform, home, pull) {
+    const hidden = Boolean(document.hidden);
     if (location.protocol !== 'https:' || location.hostname !== home.host
-        || location.pathname.replace(/\/$/, '') !== home.path) return {pending: true};
+        || location.pathname.replace(/\/$/, '') !== home.path) return {pending: true, hidden};
     const xhs = platform === 'xiaohongshu';
     const postLink = xhs ? 'section.note-item a.cover[href]' : 'a[href*="/video/"], a[href*="/note/"]';
     const first = document.querySelector(postLink);
     const root = xhs ? document.querySelector('#userPostedFeeds, .user-posted-feeds') || first?.closest('.feeds-container')
         : document.querySelector('[data-e2e="user-post-list"], [data-e2e="user-post-list-container"]') || first?.closest('ul');
-    if (!root) return {pending: true};
+    if (!root) return {pending: true, hidden};
     const douyinScroller = xhs ? null : root.closest('.route-scroll-container');
     let scroller = root;
     while (scroller && scroller !== document.body && !(
@@ -411,24 +419,36 @@ function accountStep(platform, home, pull) {
     )) scroller = scroller.parentElement;
     if (douyinScroller?.scrollHeight > douyinScroller?.clientHeight) scroller = douyinScroller;
     if (!scroller || scroller === document.body) scroller = document.scrollingElement;
-    const end = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 3;
+    const {scrollTop, scrollHeight, clientHeight} = scroller;
+    const end = scrollTop + clientHeight >= scrollHeight - 3;
+    const links = root.querySelectorAll(postLink), hasCards = links.length > 0;
+    if (window.__hongshuCards?.path !== home.path || (home.first && !scrollTop))
+        window.__hongshuCards = {path: home.path, seen: new WeakMap(), pending: new WeakMap()};
+    const {seen, pending} = window.__hongshuCards;
     const textOf = node => node?.textContent?.trim() || '';
     const metric = value => /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?\s*[万亿kw]?\+?$/i.test(value) ? value : '';
     const records = [];
     let playCounts = false;
-    for (const link of root.querySelectorAll(postLink)) {
-        if (!link.getClientRects().length) continue;
-        const url = new URL(link.href, location.href);
-        if (url.hostname !== location.hostname || url.protocol !== 'https:') continue;
+    for (const link of links) {
         const card = xhs ? link.closest('section.note-item') : link.closest('li') || link;
-        const id = xhs ? card?.getAttribute('data-note-id') : /^\/(?:video|note)\/(\d+)\/?$/.exec(url.pathname)?.[1];
-        if (!id || !card || !url.pathname.replace(/\/$/, '').endsWith('/' + id)) continue;
-        const title = textOf(card.querySelector(xhs ? '.title span, .title' : '[data-e2e="video-desc"], p'))
+        const id = xhs ? card?.getAttribute('data-note-id') : /^\/(?:video|note)\/(\d+)\/?$/.exec(link.pathname)?.[1];
+        if (!id || seen.get(card) === id || !link.getClientRects().length) continue;
+        const url = new URL(link.href, location.href);
+        if (url.origin !== location.origin || !url.pathname.replace(/\/$/, '').endsWith('/' + id)) continue;
+        let title = textOf(card.querySelector(xhs ? '.title span, .title' : '[data-e2e="video-desc"], p'))
             || link.getAttribute('title') || link.querySelector('img[alt]')?.getAttribute('alt')
             || link.innerText.split('\n').map(s => s.trim()).find(s => s && !metric(s)) || '';
+        if (/^(未知|待补|.+于\d{8}发布的作品)$/.test(title.trim())) title = '';
         const like = xhs ? card.querySelector('.like-wrapper .count') : card.querySelector('[data-e2e="video-like-count"], [aria-label^="点赞"], .author-card-user-video-like');
         const likes = metric(textOf(like)) || metric(like?.getAttribute('aria-label')?.replace(/^点赞\s*/, '') || '');
-        if (!xhs && !like && card.querySelector('[aria-label^="播放量"], [data-e2e="video-play-count"]')?.getClientRects().length) playCounts = true;
+        const plays = !xhs && !like && card.querySelector('[aria-label^="播放量"], [data-e2e="video-play-count"]')?.getClientRects().length;
+        if (plays) playCounts = true;
+        const prior = pending.get(card);
+        if (title && (likes || plays) || prior?.id === id) {
+            seen.set(card, id);
+            pending.delete(card);
+        } else pending.set(card, {id, title, likes});
+        if (prior?.id === id && !(title && !prior.title || likes && !prior.likes)) continue;
         const coverUrl = [...(xhs ? card : link).querySelectorAll(xhs ? 'a.cover img[src]' : 'img, video[poster]')]
             .filter(el => !el.closest('[class*="avatar" i],[class*="icon" i],[data-e2e*="avatar"]')
                 && !(el.naturalWidth && (el.naturalWidth < 60 || el.naturalHeight < 60)))
@@ -436,6 +456,8 @@ function accountStep(platform, home, pull) {
             .find(src => /^https:\/\//i.test(src) && !/avatar|transparent|placeholder|spacer|\/icons?\/|\.svg(?:[?#]|$)/i.test(src));
         records.push({
             id, url: url.href, title,
+            pinned: home.incremental && (!!card.querySelector('[aria-label*="置顶"]') || card.getAttribute('aria-label')?.includes('置顶')
+                || [...card.querySelectorAll('*')].some(el => /^(已)?置顶$/.test(textOf(el)))),
             ...(likes ? {likes_display: likes, evidence: {likes: '作品卡片点赞'}} : {}),
             ...(coverUrl ? {cover_url: coverUrl} : {}),
         });
@@ -454,8 +476,8 @@ function accountStep(platform, home, pull) {
         !node.closest('li, section.note-item') && node.getClientRects().length && !node.childElementCount) : [];
     const loading = footer.some(node => /^加载中[.。…]*$/.test(textOf(node)) || node.matches('[aria-busy="true"], .loading'));
     const endText = footer.some(node => /^[-—–\s]*(?:你到底啦[！!~～]?|没有更多(?:作品|笔记)?(?:了)?|已经到底了|THE\s+END)[-—–\s]*$/i.test(textOf(node)));
-    if (records.length) scroller.scrollTop += Math.floor(scroller.clientHeight * (pull ? -0.45 : 0.8));
-    return {records, count, accountName: accountName || null, end, endText, loading, playCounts, scrollHeight: scroller.scrollHeight};
+    if (hasCards) scroller.scrollTop += Math.floor(clientHeight * (pull ? -0.45 : 0.8));
+    return {records, hasCards, scrollTop, count, accountName, end, endText, loading, playCounts, scrollHeight, hidden};
 }
 
 function playerEvidence(platform, targetHost, expectedId) {
@@ -705,8 +727,8 @@ async function gateReply(tab, gate, input) {
     const url = new URL(gate.href);
     const code = url.searchParams.get('error_code');
     const missing = restricted && input ? !input.searchParams.get('xsec_token')?.trim() : undefined;
-    const guidance = missing ? '小红书限制了本次访问；当前输入链接缺少 xsec_token 访问参数，请先从原作品清单取完整带参链接重试，暂不能据此判断账号受限'
-        : restricted ? '请暂停本平台批量访问，保留页面供人工核查'
+    const guidance = missing ? '小红书限制了本次访问；链接缺 xsec_token，请先用原清单完整带参链接重试，暂不能判断账号受限'
+        : restricted ? '请暂停本平台，留页人工核查'
         : gate.gate === 'needs_login' ? '请完成登录，确认后带原标签页继续' : '请完成平台验证后带原标签页继续';
     return {
         status: gate.gate,
@@ -724,55 +746,37 @@ async function gateReply(tab, gate, input) {
 }
 
 function pageInterruption(tab, gate, input) {
-    if (gate.gate === 'not_found') return {status: gate.gate, page_accessible: false, message: '此作品不存在、已删除或暂不可见，单列后继续其余作品'};
+    if (gate.gate === 'not_found') return {status: gate.gate, page_accessible: false, message: '作品不存在、已删或暂不可见，单列后继续'};
     if (['needs_login', 'needs_verification', 'site_restricted'].includes(gate.gate)) return gateReply(tab, gate, input);
     return null;
 }
 
 async function verifyBrowser(tab, endpointInfo, output, customUrl) {
-    const targetUrl = customUrl || defaultVerifyUrl;
-    if (customUrl) {
-        const parsed = new URL(customUrl);
-        if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-            throw new Error('校验链接仅支持正常 HTTPS 网页');
-        }
-    }
-    const nav = await tab.call('Page.navigate', {url: targetUrl});
-    if (nav.errorText) throw new Error('浏览器校验页未能加载：' + nav.errorText);
-    let read = null;
+    const target = new URL(customUrl || defaultVerifyUrl);
+    if (customUrl && (target.protocol !== 'https:' || target.username || target.password))
+        throw new Error('校验链接仅支持正常 HTTPS 网页');
+    const nav = await tab.call('Page.navigate', {url: target.href});
+    if (nav.errorText) throw new Error('校验页未加载：' + nav.errorText);
     for (let attempt = 0; attempt < 10; attempt++) {
         await wait(350);
         const snap = await tab.evaluate(() => ({
             readyState: document.readyState,
-            href: location.href,
             title: document.title || '',
             text: (document.body?.innerText || '').trim().slice(0, 120),
         }));
         const matched = customUrl ? Boolean(snap.title || snap.text) : (snap.title === 'hongshu-env-verify' && snap.text.includes('READY'));
-        if (matched && snap.readyState !== 'loading') {
-            read = snap;
-            break;
-        }
+        if (!matched || snap.readyState === 'loading') continue;
+        const proof = {
+            status: 'verified', channel: 'cdp-script', browser_connected: true,
+            page_read_ok: true, file_write_ok: true, endpoint: endpointInfo.origin, browser: endpointInfo.browser,
+            url_checked: customUrl || 'self-contained-html', page_title: snap.title, verified_at: new Date().toISOString(),
+        };
+        save(output, proof);
+        const readback = readJsonFile(output);
+        if (readback?.status !== proof.status || readback.page_title !== snap.title) throw new Error('校验文件写回核对失败');
+        return proof;
     }
-    if (!read) throw new Error('浏览器未能读回校验页内容');
-    const proof = {
-        status: 'verified',
-        channel: 'cdp-script',
-        browser_connected: true,
-        page_read_ok: true,
-        file_write_ok: true,
-        endpoint: endpointInfo.origin,
-        browser: endpointInfo.browser,
-        url_checked: customUrl || 'self-contained-html',
-        page_title: read.title,
-        verified_at: new Date().toISOString(),
-    };
-    save(output, proof);
-    const readback = JSON.parse(readFileSync(output, 'utf8'));
-    if (readback.status !== 'verified' || readback.page_title !== proof.page_title) {
-        throw new Error('校验文件写回核对失败');
-    }
-    return proof;
+    throw new Error('浏览器未能读回校验页内容');
 }
 
 function cleanDouyinAuthor(value) {
@@ -781,9 +785,8 @@ function cleanDouyinAuthor(value) {
     return badge > 0 ? name.slice(0, badge).trimEnd() : name;
 }
 
-async function collect(tab, address, platform, mode, output, limit, expectMin = 0, deadline = Date.now() + 480000, inputUrl = address.href) {
+async function collect(tab, address, platform, mode, output, limit, expectMin = 0, deadline = Date.now() + 480000, inputUrl = address.href, knownIds = new Set()) {
     const accessible = {browser_connected: true, page_accessible: true, platform_logged_in: null};
-    const expectedPath = address.pathname.replace(/\/$/, '');
     if (mode === 'media') {
         const maxAttempts = 16;
         const id = workId(address, platform);
@@ -829,78 +832,97 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
         };
         throw browserError(reason, failures[reason]);
     }
+    const home = {incremental: knownIds.size > 0, host: address.hostname, path: address.pathname.replace(/\/$/, '')};
     let batch;
     try {
         batch = JSON.parse(readFileSync(output, 'utf8'));
         if (batch.source?.url !== address.href || !Array.isArray(batch.records)) {
-            throw new Error('过程文件属于其他采集任务，请另选路径');
+            throw new Error('批次不符，请换路径');
         }
     } catch (error) {
         if (error.code !== 'ENOENT') throw error;
         batch = {source: {url: address.href, column: '账号作品', observed_at: new Date().toISOString(), evidence: '主页作品卡片'}, records: []};
     }
-    if (inputUrl !== address.href && shortHost.has(new URL(inputUrl).hostname)) batch.source.input_url = inputUrl;
-    if (platform === 'douyin' && batch.source.account_name) batch.source.account_name = cleanDouyinAuthor(batch.source.account_name);
+    const {source} = batch;
+    if (inputUrl !== address.href && shortHost.has(new URL(inputUrl).hostname)) source.input_url = inputUrl;
     const captured = new Map(batch.records.map(item => [item.id, item]));
-    if (batch.coverage) delete batch.coverage.displayed;
-    const seen = new Set(); // 续采时，旧缓存不能代替这一轮实际看见的作品。
-    const checkpoint = (complete, reason) => {
-        batch.records = [...captured.values()].slice(0, limit || undefined);
-        batch.coverage = {...batch.coverage, complete, observed: batch.records.length, reason};
+    const previousIds = new Set(captured.keys());
+    let nonPinnedSeen = 0, knownStreak = 0, hidden = false;
+    let displayed, resumedInPlace, changes = 0;
+    const seen = new Set(); // 新页只计本轮实见。
+    const checkpoint = (reason, complete) => {
+        if (platform === 'douyin' && source.account_name)
+            source.account_name = cleanDouyinAuthor(source.account_name);
+        const ids = resumedInPlace ? captured.keys()
+            : limit || knownIds.size ? seen : new Set([...seen, ...previousIds]);
+        const records = [...ids].slice(0, limit || undefined).map(id => captured.get(id));
+        batch.records = records;
+        batch.coverage = {displayed, complete: !!complete, observed: records.length, seen_this_run: seen.size, reason};
+        if (knownIds.size) Object.assign(batch.coverage, {mode: 'incremental', known_list_count: knownIds.size,
+            new_vs_known: records.filter(row => !knownIds.has(String(row.id).toLowerCase())).length});
+        const cardLikesAbsent = complete != null && platform === 'douyin' && records.length > 0 && records.every(missingLikes);
+        if (cardLikesAbsent) batch.notes = {...(typeof batch.notes === 'string' ? {general: batch.notes} : batch.notes),
+            likes: '作品卡片未显示点赞' + (playCounts ? '，观察到播放量控件' : '')};
         save(output, batch);
+        return cardLikesAbsent;
     };
+    const delta = () => ({new_count: batch.records.filter(row => !previousIds.has(row.id)).length,
+        resumed_in_place: !!resumedInPlace});
     const interrupt = async gate => {
         const reply = await pageInterruption(tab, gate);
         if (!reply) return null;
-        if (captured.size) checkpoint(false, gate.gate);
-        return {...reply, stop_reason: gate.gate, ...(captured.size ? {partial_count: batch.records.length, path: output} : {})};
+        if (seen.size) checkpoint(gate.gate);
+        return {...reply, ...delta(), stop_reason: gate.gate, ...(seen.size || resumedInPlace ? {partial_count: batch.records.length, path: output} : {})};
     };
-    let stableEnd = 0;
-    let stale = 0;
+    let stableEnd = 0, stale = 0;
     let reached = false, reason = 'step_limit', scrollHeight = 0;
     let retriedServiceError = false, playCounts = false, pull = false, checks = 0, wakes = 0, idle = 0;
     let belowHistory = false;
     for (let step = 0; step < 1200 && Date.now() < deadline; step++) {
-        const page = await tab.evaluate(accountStep, platform, {host: address.hostname, path: expectedPath}, pull);
+        const page = await tab.evaluate(accountStep, platform, {...home, first: resumedInPlace == null}, pull);
+        if (page.hasCards) resumedInPlace ??= Boolean(tab.samePage && page.scrollTop > 0);
+        hidden ||= page.hidden;
         playCounts ||= Boolean(page.playCounts);
         const previousCount = seen.size;
-        let changed = false;
-        for (const item of page.records || []) {
-            seen.add(item.id);
-            const old = captured.get(item.id);
-            const current = {...old, ...item, title: item.title || old?.title || ''};
-            if (old?.url && !new URL(item.url).search) {
-                const prior = URL.parse(old.url);
-                if (prior?.search && platformOf(prior) === platform && workId(prior, platform) === item.id
-                        && workId(new URL(item.url), platform) === item.id) current.url = old.url;
+        for (const {pinned, ...item} of page.records || []) {
+            if (knownIds.size && !pinned && !seen.has(item.id)) {
+                nonPinnedSeen++;
+                knownStreak = knownIds.has(item.id.toLowerCase()) ? knownStreak + 1 : 0;
             }
-            if (JSON.stringify(old) !== JSON.stringify(current)) changed = true;
+            seen.add(item.id);
+            const {title, title_reviewed, title_generated, ...prior} = captured.get(item.id) || {};
+            const reviewed = title_reviewed === true && !/^(未知|待补|.+于\d{8}发布的作品)?$/.test(String(title || '').trim());
+            const current = {...prior, ...item};
+            if (reviewed || !item.title) Object.assign(current, {title: title || '', title_reviewed, title_generated});
+            const previous = prior.url && URL.parse(prior.url), next = new URL(item.url);
+            if (!next.search && previous?.search && platformOf(previous) === platform
+                && workId(previous, platform) === item.id && workId(next, platform) === item.id) current.url = prior.url;
             captured.set(item.id, current);
         }
-        if (page.accountName && !batch.source.account_name)
-            batch.source.account_name = platform === 'douyin' ? cleanDouyinAuthor(page.accountName) : page.accountName;
-        if (page.count) batch.coverage = {...batch.coverage, displayed: Number(page.count)};
+        source.account_name ||= page.accountName;
+        if (page.count) displayed = Number(page.count);
         const grew = page.scrollHeight > scrollHeight;
         scrollHeight = page.scrollHeight ?? scrollHeight;
-        const displayed = batch.coverage?.displayed;
-        const progress = tab.reused ? captured.size : seen.size;
+        const progress = resumedInPlace ? captured.size : seen.size;
         const short = n => progress < n * 0.9 && n - progress >= 10;
         belowHistory = (!displayed || progress < displayed) && short(expectMin);
         const fresh = seen.size > previousCount;
         if (fresh) checks = wakes = 0;
         idle = fresh ? 0 : idle + 1;
         stale = fresh || grew || pull ? 0 : stale + 1;
-        stableEnd = stale && page.end && page.records?.length ? stableEnd + 1 : 0;
+        stableEnd = stale && page.end && page.hasCards ? stableEnd + 1 : 0;
         pull = false;
-        if (limit && captured.size >= limit) reason = 'limit_reached';
-        else if (stableEnd >= 3 && seen.size > 0 && displayed && progress >= displayed) reason = 'count_reached';
-        else if (stableEnd >= 3 && !belowHistory && !displayed && page.endText) reason = 'explicit_end';
+        if (limit && progress >= limit) reason = 'limit_reached';
+        else if (nonPinnedSeen >= 30 && knownStreak >= 15) reason = 'incremental_caught_up';
+        else if (stableEnd >= 3 && progress && (displayed ? progress >= displayed : !belowHistory && page.endText))
+            reason = displayed ? 'count_reached' : 'explicit_end';
         reached = reason !== 'step_limit';
-        if (reached || stale >= 4) {
+        if (reached) break;
+        if (stale >= 4) {
             const gated = await tab.evaluate(pageGate);
             const blocked = await interrupt(gated);
             if (blocked) return blocked;
-            if (!reached && gated.gate === 'service_error' && !captured.size && !retriedServiceError) {
+            if (gated.gate === 'service_error' && !progress && !retriedServiceError) {
                 retriedServiceError = true;
                 stale = 0;
                 await tab.call('Page.reload', {ignoreCache: true}).catch(() => {});
@@ -908,10 +930,9 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
                 continue;
             }
         }
-        if (changed || reached) checkpoint(reached, reached ? reason : undefined);
-        if (reached) break;
+        if (page.records?.length && ++changes % 12 === 1) checkpoint();
         const long = Math.max(progress, displayed || 0, expectMin) > 300;
-        if (long && stale === 4 && !page.end && page.records?.length && wakes < 2) {
+        if (long && stale === 4 && !page.end && page.hasCards && wakes < 2) {
             pull = true;
             wakes++;
             continue;
@@ -923,37 +944,38 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
             await wait(page.loading ? 1500 : 350);
             continue;
         }
-        if (bottom || idle >= 60 || (stale >= (long ? 16 : 12) && (!page.end || !page.records?.length))) {
+        if (bottom || idle >= 60 || (stale >= (long ? 16 : 12) && (!page.end || !page.hasCards))) {
             reason = bottom && !short(displayed) && !belowHistory ? 'bottom_stable' : 'stalled_before_bottom';
             break;
         }
         await wait(fresh ? 550 : 750);
     }
-    const finalGate = !reached && await tab.evaluate(pageGate);
-    if (finalGate) {
-        const blocked = await interrupt(finalGate);
-        if (blocked) return blocked;
-    }
-    if (!captured.size) {
+    const finalGate = await tab.evaluate(pageGate);
+    const blocked = await interrupt(finalGate);
+    if (blocked) return blocked;
+    if (!seen.size && !(resumedInPlace && captured.size)) {
         if (finalGate.gate === 'service_error') throw new Error('页面提示' + finalGate.detail + '，请稍后重试或在专用浏览器刷新确认');
-        if (finalGate.gate === 'blank_page') throw new Error('页面为空白页，未能加载目标主页');
-        throw new Error('账号作品栏未加载或无法确认主页身份');
+        if (finalGate.gate === 'blank_page') throw new Error('目标主页空白');
+        throw new Error('作品栏未就绪或主页不符');
     }
-    batch.coverage = {...batch.coverage, complete: reached, observed: batch.records.length, seen_this_run: seen.size, reason};
-    const {displayed} = batch.coverage;
-    const observed = tab.reused ? `续采累计实收 ${captured.size}` : `本轮实收 ${seen.size}`;
-    const bottomCount = displayed ? `${observed}/${displayed} 条，未达到页面显示总数` : observed + ' 条，平台未提供全量证明';
-    const message = reached ? '已完成本次采集范围，直接保存、按要求排序并导出。'
-        : reason === 'bottom_stable' ? `已到页面底部且连续无新增。${bottomCount}。直接保存并导出，无需重跑或开页探查。`
-        : `${reason === 'step_limit' ? '达到单次扫描上限' : '未确认到底，复核后无进展'}。${observed}${displayed ? '/' + displayed : ''} 条${belowHistory ? '，明显少于历史 ' + expectMin + ' 条' : ''}，先保存并交付已有结果。`;
-    const cardLikesAbsent = platform === 'douyin' && batch.records.length > 0 && batch.records.every(missingLikes);
-    if (cardLikesAbsent) batch.notes = {...(typeof batch.notes === 'string' ? {general: batch.notes} : batch.notes),
-        likes: playCounts ? '作品卡片未显示点赞，观察到播放量控件' : '作品卡片未显示点赞'};
-    save(output, batch);
+    const cardLikesAbsent = checkpoint(reason, reached);
+    const progress = delta();
+    const keep = reason === 'step_limit';
+    const observed = resumedInPlace ? `续采累计实收 ${captured.size}` : `本轮实收 ${seen.size}`;
+    const count = observed + (displayed ? '/' + displayed : '') + ' 条';
+    const obscured = hidden && reason === 'stalled_before_bottom';
+    const message = reached ? '范围完成，核题导出。'
+        : reason === 'bottom_stable' ? `已到底，${count}，未证实全量。直接导出，勿重跑或探查。`
+        : keep ? count + (resumedInPlace && !progress.new_count ? '，续采无新增，停报。' : '，达上限，获准后原批 --tab 续采。')
+        : `${count}，未证实到底${belowHistory ? '，明显少于历史 ' + expectMin + ' 条' : ''}，先交付已有结果。`;
     return {
-        ...(cardLikesAbsent ? {card_likes_absent: true} : {}),
+        ...progress, ...(keep ? {tab_id: tab.id, tab_kept_open: true} : {}),
+        card_likes_absent: cardLikesAbsent || undefined,
         status: reached ? 'complete' : 'partial', ...accessible,
-        reason, message, coverage: batch.coverage, count: batch.records.length, ...(batch.source.account_name ? {account_name: batch.source.account_name} : {}), path: output,
+        reason, coverage: batch.coverage, count: batch.records.length, account_name: source.account_name, path: output,
+        page_hidden: obscured || undefined,
+        message: (knownIds.size ? '增量，沿用历史。' : '') + message
+            + (obscured ? '页面曾处于后台/被遮挡，请保持专用 Chrome 窗口可见后重试。' : ''),
     };
 }
 
@@ -962,14 +984,12 @@ const missingLikes = row => row.likes_display == null || String(row.likes_displa
 function likeBatch(path) {
     const batch = JSON.parse(readFileSync(path, 'utf8'));
     const home = new URL(batch?.source?.url || 'about:blank');
-    const valid = url => platformOf(url) === 'douyin' && url.protocol === 'https:'
-        && !url.port && !url.username && !url.password;
+    const valid = url => platformOf(url) === 'douyin' && url.protocol === 'https:' && !url.port && !url.username && !url.password;
     if (!Array.isArray(batch?.records) || Object.hasOwn(batch, 'payload_sha256')
         || !valid(home) || !homePattern.douyin.test(home.pathname)
         || batch.records.some(row => {
-            if (typeof row?.id !== 'string' || !/^\d{15,22}$/.test(row.id)) return true;
             const url = new URL(row.url);
-            return !valid(url) || workId(url, 'douyin') !== row.id;
+            return typeof row.id !== 'string' || !valid(url) || workId(url, 'douyin') !== row.id;
         })) throw new Error('补点赞只接受普通抖音主页过程批次及同篇作品链接');
     return {batch, home};
 }
@@ -1026,25 +1046,16 @@ async function collectLikes(tab, path, deadline) {
 async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
     const raw = JSON.parse(readFileSync(resolve(batchPath), 'utf8'));
     const records = Array.isArray(raw?.records) ? raw.records : (Array.isArray(raw?.payload?.records) ? raw.payload.records : []);
-    const byId = new Map(records.map(r => [String(r.id), r]));
-    const selected = [];
-    const missingIds = [];
-    for (const id of ids) {
-        const rec = byId.get(id);
-        if (/^https:\/\//.test(rec?.cover_url)) {
-            selected.push({id, cover_url: rec.cover_url});
-        } else {
-            missingIds.push(id);
-        }
-    }
+    const covers = new Map(records.map(r => [String(r.id), r.cover_url]));
+    const valid = id => /^https:\/\//.test(covers.get(id));
+    const selected = ids.filter(valid), missingIds = ids.filter(id => !valid(id));
     mkdirSync(resolve(outDir), {recursive: true});
     const sheets = [];
     const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
     for (let offset = 0; offset < selected.length; offset += batchSize) {
         const chunk = selected.slice(offset, offset + batchSize);
-        const tilesHtml = chunk.map((item, i) => {
-            return `<div class="tile"><div class="hdr">#${offset + i + 1} · ${esc(item.id)}</div><div class="box"><img src="${esc(item.cover_url)}" referrerpolicy="no-referrer" /><div class="err">封面加载失败</div></div></div>`;
-        }).join('');
+        const tilesHtml = chunk.map((id, i) =>
+            `<div class="tile"><div class="hdr">#${offset + i + 1} · ${esc(id)}</div><div class="box"><img src="${esc(covers.get(id))}" referrerpolicy="no-referrer" /><div class="err">封面加载失败</div></div></div>`).join('');
         const sheetKey = '__coversDone_' + (sheets.length + 1);
         const html = `<!doctype html><html><head><meta charset="utf-8"><style>
             body{margin:0;padding:12px;background:#111;font:12px/1.3 -apple-system,BlinkMacSystemFont,sans-serif;color:#fff;}
@@ -1086,47 +1097,29 @@ async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
         const sheetNum = String(sheets.length + 1).padStart(2, '0');
         const sheetPath = join(resolve(outDir), `covers-${sheetNum}.png`);
         writeFileSync(sheetPath, Buffer.from(shot.data, 'base64'));
-        sheets.push({
-            path: sheetPath,
-            items: chunk.map((item, i) => ({
-                index: offset + i + 1,
-                id: item.id,
-                loaded: Boolean(loaded[i]),
-            })),
-        });
+        const items = chunk.map((id, i) => ({id, index: offset + i + 1, loaded: Boolean(loaded[i])}));
+        sheets.push({path: sheetPath, items});
     }
     return {status: 'ready', sheets, missing_ids: missingIds};
 }
 
 function parseCli(argv) {
-    let tabId = '', expectMin;
-    let ids = [];
-    let batchSize = 16;
-    let strictBackground = (process.env.HONGSHU_STRICT_BACKGROUND?.trim() || process.env.REACH_STRICT_BACKGROUND?.trim()) === '1';
-    const positional = [];
-    for (let i = 0; i < argv.length; i++) {
-        if (argv[i] === '--tab') {
-            if (!argv[i + 1]) throw new Error('--tab 缺少标签页 ID');
-            tabId = argv[++i];
-        } else if (argv[i] === '--expect-min') {
-            const n = argv[++i];
-            if (!/^\d+$/.test(n) || !Number.isSafeInteger(Number(n))) throw new Error('--expect-min 须为非负整数');
-            expectMin = Number(n);
-        } else if (argv[i] === '--ids') {
-            if (!argv[i + 1]) throw new Error('--ids 缺少作品 ID 列表');
-            ids = argv[++i].split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
-        } else if (argv[i] === '--batch-size') {
-            const n = Number(argv[++i]);
-            if (!Number.isInteger(n) || n < 1 || n > 24) throw new Error('--batch-size 须为 1–24 的整数');
-            batchSize = n;
-        } else if (argv[i] === '--strict-background') {
-            strictBackground = true;
-        } else {
-            positional.push(argv[i]);
-        }
-    }
-    if (expectMin !== undefined && positional[0] !== 'list') throw new Error('--expect-min 仅用于 list');
-    return {positional, tabId, ids, batchSize, strictBackground, expectMin};
+    const string = {type: 'string'};
+    const {values, positionals: positional} = require('node:util').parseArgs({
+        args: argv, allowPositionals: true,
+        options: {tab: string, ids: string, 'batch-size': string, 'expect-min': string, 'since-list': string, 'strict-background': {type: 'boolean'}},
+    });
+    if (values.tab === '' || values.ids === '') throw new Error('--tab 或 --ids 缺少 ID');
+    const ids = (values.ids || '').split(/[\s,]+/).filter(Boolean);
+    const batchSize = Number(values['batch-size'] ?? 16);
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 24) throw new Error('--batch-size 须为 1–24 的整数');
+    const min = values['expect-min'];
+    if (min != null && (!/^\d+$/.test(min) || !Number.isSafeInteger(+min))) throw new Error('--expect-min 须为非负整数');
+    const strictBackground = values['strict-background']
+        || (process.env.HONGSHU_STRICT_BACKGROUND?.trim() || process.env.REACH_STRICT_BACKGROUND?.trim()) === '1';
+    const sinceList = values['since-list'];
+    if (sinceList === '' || ((min != null || sinceList) && positional[0] !== 'list')) throw new Error('请在 list 传清单参数');
+    return {positional, sinceList, tabId: values.tab, ids, batchSize, strictBackground, expectMin: Number(min || 0)};
 }
 
 async function acquireBrowserLock(mode, scope = 'active-tab') {
@@ -1180,22 +1173,28 @@ async function acquireBrowserLock(mode, scope = 'active-tab') {
     throw browserError('needs_permission', '无法建立浏览器采集锁，请检查临时目录权限');
 }
 
-async function visitTab(info, tabId, url, background, strictBackground, settle, visit) {
-    const tab = await chromeTab(info.origin, tabId, info.wsUrl, background, strictBackground);
+async function visitTab(info, tabId, url, background, strictBackground, settle, visit, list = false) {
+    const tab = await chromeTab(info.origin, tabId, info.wsUrl, background, strictBackground, list);
     let outcome;
     try {
-        if (url) {
+        if (url && tab.reused) {
             const key = u => u.origin + u.pathname.replace(/\/$/, '');
-            const samePage = tab.reused && await tab.evaluate(() => location.href)
-                .then(href => key(new URL(href)) === key(url)).catch(() => false);
-            if (!samePage) {
-                const result = await tab.call('Page.navigate', {url: url.href});
-                if (result.errorText) throw new Error('指定网页未能在桌面打开：' + result.errorText);
-                await wait(settle);
+            const current = URL.parse(await tab.evaluate(() => location.href).catch(() => null));
+            tab.samePage = Boolean(current && key(current) === key(url));
+            if (list && !tab.samePage && !(current?.protocol === 'https:' && platformOf(current) === platformOf(url)
+                && /^\/(login|signin|passport|verify|captcha|secsdk|website-login\/login)(\/|$)/i.test(current.pathname))) {
+                outcome = {tab_kept_open: true};
+                throw browserError('tab_mismatch', '原页与目标主页不符，未操作该页');
             }
         }
+        await tab.guard();
+        if (url && !tab.samePage) {
+            const result = await tab.call('Page.navigate', {url: url.href});
+            if (result.errorText) throw new Error('指定网页未能在桌面打开：' + result.errorText);
+            await wait(settle);
+        }
         outcome = await visit(tab);
-        console.log(JSON.stringify(outcome));
+        return outcome;
     } finally {
         if (outcome?.tab_kept_open) tab.disconnect();
         else await tab.close();
@@ -1204,7 +1203,7 @@ async function visitTab(info, tabId, url, background, strictBackground, settle, 
 
 async function main() {
     if (typeof WebSocket !== 'function') throw new Error('直连桌面 Chrome 需要支持 WebSocket 的 Node.js 22+');
-    const {positional, tabId, ids, batchSize, strictBackground, expectMin} = parseCli(process.argv.slice(2));
+    const {positional, sinceList, tabId, ids, batchSize, strictBackground, expectMin} = parseCli(process.argv.slice(2));
     const [mode, arg1, arg2, arg3] = positional;
     if (mode === 'probe') {
         const attempts = arg1 === 'wait' ? 10 : 1;
@@ -1212,13 +1211,11 @@ async function main() {
             if (attempts > 1) await wait(800);
             try {
                 const {origin, browser} = await chromeEndpoint();
-                console.log(JSON.stringify({status: 'connected', browser_connected: true, endpoint: origin, browser}));
-                return;
+                return {status: 'connected', browser_connected: true, endpoint: origin, browser};
             } catch (error) {
                 if (error.code === 'needs_launch' && i + 1 < attempts) continue;
-                console.log(JSON.stringify({status: error.code || 'needs_launch', browser_connected: false, message: error.message}));
                 process.exitCode = 1;
-                return;
+                return {status: error.code || 'needs_launch', browser_connected: false, message: error.message};
             }
         }
     }
@@ -1228,43 +1225,40 @@ async function main() {
         return visitTab(info, '', null, true, strictBackground, 0, tab => verifyBrowser(tab, info, resolve(arg1), arg2 || ''));
     }
     const covers = mode === 'covers', likes = mode === 'likes';
-    const deadline = Date.now() + 480000;
     if (likes) {
         if (!arg1 || arg2 || ids.length) throw new Error('用法：browser_collect.js likes <过程批次.json> [--tab <tabId>]');
         const {batch} = likeBatch(resolve(arg1));
         if (!batch.records.some(missingLikes)) {
-            console.log(JSON.stringify({status: 'complete', path: resolve(arg1), filled: 0, remaining: 0, unread_count: 0, unread_ids: [], not_attempted: 0}));
-            return;
+            return {status: 'complete', path: resolve(arg1), filled: 0, remaining: 0, unread_count: 0, unread_ids: [], not_attempted: 0};
         }
     } else if (covers) {
-        if (!arg1 || !arg2 || !ids.length) {
-            throw new Error('用法：browser_collect.js covers <批次JSON> <输出目录> --ids <id1,id2,...> [--batch-size 16]');
-        }
+        if (!arg1 || !arg2 || !ids.length) throw new Error('用法：covers <批次JSON> <输出目录> --ids <id1,id2,...> [--batch-size 16]');
     } else if (!['list', 'media'].includes(mode) || !arg1 || !arg2 || (arg3 && (mode !== 'list' || !/^[1-9]\d*$/.test(arg3)))) {
-        throw new Error('用法：browser_collect.js probe | verify <凭证.json> [URL] | list|media <网页链接> <输出 JSON> [条数] [--tab <tabId>] | covers <批次JSON> <输出目录> --ids <id1,id2> | likes <过程批次.json>');
+        throw new Error('用法：probe | verify <凭证.json> [URL] | list|media <网页链接> <输出 JSON> [条数] [--tab <tabId>] | covers | likes');
     }
     const notReady = requireMachineReady();
     if (notReady) {
-        console.log(JSON.stringify(notReady));
         process.exitCode = 2;
-        return;
+        return notReady;
     }
-    const info = await chromeEndpoint();
     const media = mode === 'media';
     const target = covers || likes ? null : await webPage(arg1, mode);
+    const knownIds = sinceList ? await listHistory(sinceList, target) : undefined;
+    const info = await chromeEndpoint();
     const background = !likes && (media || strictBackground);
     const releaseLock = await acquireBrowserLock(mode, media ? 'media-' + target.platform : 'active-tab');
     try {
+        const deadline = Date.now() + 480000;
         const output = likes ? resolve(arg1) : covers ? null : resolve(arg2);
-        await visitTab(info, tabId, target?.url, background, strictBackground || media, 650, tab => {
+        return await visitTab(info, tabId, target?.url, background, strictBackground || media, 650, tab => {
             if (likes) return collectLikes(tab, output, deadline);
             if (covers) return renderCoverSheets(tab, arg1, arg2, ids, batchSize);
-            return collect(tab, target.url, target.platform, mode, output, Number(arg3) || null, expectMin, deadline, arg1);
-        });
+            return collect(tab, target.url, target.platform, mode, output, Number(arg3) || null, expectMin, deadline, arg1, knownIds);
+        }, mode === 'list');
     } finally { releaseLock(); }
 }
 
-main().catch(error => {
+main().then(result => console.log(JSON.stringify(result))).catch(error => {
     if (error.code) console.error(JSON.stringify({status: error.code, message: error.message}));
     else console.error(error.message);
     process.exitCode = 1;

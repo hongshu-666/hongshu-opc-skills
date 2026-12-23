@@ -11,45 +11,39 @@ from urllib.parse import parse_qs, unquote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import account_data as ad
 from media_common import same_work, work_identity, yaml_line, clean_topic_title
-from account_data import likes, write_file
 
 STANDARD = ("序号", "选题", "点赞数", "链接", "录入状态")
 URL = re.compile(r"https?://[^\s<>\[\])]+")
 
 
-def cells(line):
-    text = line.rstrip("\r\n")
-    pieces = re.split(r"(?<!\\)\|", text)
-    left, right = pieces[0].strip() == "", pieces[-1].strip() == ""
-    return pieces, int(left), len(pieces) - int(right)
+def cells(line, raw=False):
+    pieces = re.split(r"(?<!\\)\|", line.rstrip("\r\n"))
+    start = int(not pieces[0].strip())
+    if raw:
+        return pieces, start
+    end = len(pieces) - int(not pieces[-1].strip())
+    return [s.strip() for s in pieces[start:end]]
 
 
 def table(lines):
     matches = []
     for i in range(len(lines) - 1):
-        parts, start, end = cells(lines[i])
-        labels = [s.strip() for s in parts[start:end]]
-        sep, a, b = cells(lines[i + 1])
-        if (
-            len(labels) > 1
-            and len(sep[a:b]) == len(labels)
-            and all(re.fullmatch(r":?-{3,}:?", s.strip()) for s in sep[a:b])
-        ):
-            links = [j for j, s in enumerate(labels) if s in ("链接", "原文链接")]
-            if links:
-                matches.append((i, labels, links))
+        if "链接" not in lines[i]:
+            continue
+        labels, sep = cells(lines[i]), cells(lines[i + 1])
+        if len(labels) != len(sep) or len(labels) < 2 or not all(re.fullmatch(r":?-{3,}:?", s) for s in sep):
+            continue
+        if links := {"链接", "原文链接"}.intersection(labels):
+            matches.append((i, labels, links))
     if len(matches) != 1:
         raise ValueError("须有且只有一份含链接列的作品表；不猜选多个表")
     i, labels, links = matches[0]
-    if len(links) != 1 or labels.count("录入状态") > 1:
-        raise ValueError("链接列或状态列冲突")
+    if len(links) != 1 or len(set(labels)) != len(labels):
+        raise ValueError("链接列冲突或列名重复")
     end = i + 2
-    while end < len(lines) and "|" in lines[end] and lines[end].strip():
-        p, a, b = cells(lines[end])
-        if b - a != len(labels):
-            raise ValueError("表行列数不一致，未修改")
+    while end < len(lines) and "|" in lines[end]:
         end += 1
-    return i, end, labels, links[0]
+    return i, end, labels, links.pop()
 
 
 def note_url(path, text=None):
@@ -69,13 +63,13 @@ def load_table(path):
     original = path.read_bytes()
     lines = original.decode("utf-8-sig").splitlines(keepends=True)
     first, last, labels, link = table(lines)
-    if len(set(labels)) != len(labels):
-        raise ValueError("列名重复")
     rows = {}
     for i in range(first + 2, last):
-        parts, a, b = cells(lines[i])
-        row = dict(zip(labels, parts[a:b]))
-        urls = URL.findall(row[labels[link]])
+        values = cells(lines[i])
+        if len(values) != len(labels):
+            raise ValueError("表行列数不一致，未修改")
+        row = dict(zip(labels, values))
+        urls = URL.findall(row[link])
         if len(urls) != 1:
             raise ValueError(f"第 {i+1} 行链接缺失或冲突")
         key = work_identity(urls[0])
@@ -85,12 +79,16 @@ def load_table(path):
     return original, lines, first, last, labels, rows
 
 
+def row_url(row):
+    return URL.search(row.get("链接", row.get("原文链接")))[0]
+
+
 def records(rows):
     for i, (key, row) in enumerate(rows.items(), 1):
-        title = row.get("选题", row.get("标题", "")).strip().replace("\\|", "|").removesuffix("〔生成〕").strip()
+        title = row.get("选题", row.get("标题", "")).replace("\\|", "|").removesuffix("〔生成〕").strip()
         yield {"row_index": i, "id": key[1], "title": "" if title == "未知" else title,
-               "url": URL.search(row.get("链接", row.get("原文链接")))[0],
-               "likes_display": row.get("点赞数", "").strip()}
+               "url": row_url(row),
+               "likes_display": row.get("点赞数", "")}
 
 
 def batches(path):
@@ -121,25 +119,36 @@ def short_home_matches(original, input_url, key, rows):
         urlsplit(item["url"]).path.rstrip("/").rsplit("/", 1)[0] == key[1] for item in records(rows))
 
 
-def merge_rows(rows, labels, batches_path, header, allow_missing, watch=None):
+def has_token(url):
+    query = urlsplit(url.replace("&amp;", "&")).query
+    return any(v.strip() for v in parse_qs(query).get("xsec_token", []))
+
+
+def qualifies(rank, minimum, strict):
+    return rank > (strict, False) if strict is not None else minimum is None or rank[0] >= minimum
+
+
+def merge_rows(rows, labels, batches_path, header, allow_missing, watch=None, strict=None):
     home = ad.homepage_key(header.get("原文链接", ""))
     link = "链接" if "链接" in labels else "原文链接"
     if header.get("原文链接") and not home:
         raise ValueError("旧清单主页无效")
     if not home and not allow_missing:
         raise ValueError("缺少清单主页，核实后方可用 --allow-missing-homepage")
-    old = {k: row["点赞数"].strip() for k, row in rows.items()}
+    old = {k: row["点赞数"] for k, row in rows.items()}
     platforms = {k[0] for k in rows}
-    seen, warnings = {}, []
+    seen, warnings, incremental = {}, [], False
     for batch in batches(batches_path):
+        coverage = batch.get("coverage") or {}
+        incremental |= coverage.get("mode") == "incremental" or coverage.get("reason") == "incremental_caught_up"
         source = batch["source"]["url"]
         key = ad.homepage_key(source)
         parsed = urlsplit(source)
         if not key or not key[1] or parsed.username is not None or parsed.port not in (None, 443):
-            raise ValueError("清单与批次主页不一致")
+            raise ValueError("批次主页不符")
         if home and home != key:
             if parsed.scheme != "https" or not short_home_matches(header["原文链接"], batch["source"].get("input_url", ""), key, rows):
-                raise ValueError("清单与批次主页不一致")
+                raise ValueError("批次主页不符")
             header["原文链接"] = f"https://{parsed.hostname}{key[1]}"
         if not home and not re.fullmatch(r"/(?:user/(?:profile/[a-fA-F0-9]{24}|[\w.-]+)|\d+(?:/upload/video|/video)?)", key[1]):
             raise ValueError("请先确认规范账号主页")
@@ -159,33 +168,48 @@ def merge_rows(rows, labels, batches_path, header, allow_missing, watch=None):
                 raise ValueError("作品链接中的账号与主页不符")
             if header.get("平台", ad.PLATFORMS[platform]) != ad.PLATFORMS[platform] or platforms - {platform}:
                 raise ValueError("清单平台不符")
-            seen[identity] = True
-            row = rows.setdefault(identity, dict.fromkeys(labels, ""))
-            if not row[link]:
-                row[link] = f"[链接](<{url}>)"
-            elif platform == "xiaohongshu" and parse_qs(urlsplit(url).query).get("xsec_token"):
-                row[link] = URL.sub(lambda _: url, row[link])
-            value = item.get("likes_display")
-            if likes(value)[0] is not None and row["点赞数"].strip() != str(value).strip():
-                row["点赞数"] = str(value).strip()
-            title = clean_topic_title(item.get("title"))
-            if ad.title_issue(row["选题"]) in ("空题", "平台占位") and ad.title_issue(title) not in ("空题", "平台占位"):
-                row["选题"] = ad.md_cell(title + ("〔生成〕" if item.get("title_generated") else ""))
-            if not row["选题"]:
-                row["选题"] = "未知"
+            seen[identity] = ad.merge(seen[identity], item) if identity in seen else item
+    unreviewed = []
+    for identity, item in seen.items():
+        row = rows.setdefault(identity, dict.fromkeys(labels, ""))
+        url = item["url"]
+        if not row[link]:
+            row[link] = f"[链接](<{url}>)"
+        elif identity[0] == "xiaohongshu" and has_token(url):
+            row[link] = URL.sub(lambda _: url, row[link])
+        value = item.get("likes_display")
+        if ad.likes(value)[0] is not None:
+            row["点赞数"] = str(value).strip()
+        title = clean_topic_title(item.get("title"))
+        if identity not in old or (not ad.valid_title(row["选题"].removesuffix("〔生成〕")) and ad.valid_title(title)):
+            if item.get("title_reviewed") is not True:
+                unreviewed.append({k: item.get(k) for k in ("id", "title", "url", "likes_display")})
+            tag = "〔生成〕" if item.get("title_generated") else ""
+            row["选题"] = ad.md_cell(title + tag) if ad.valid_title(title) else "未知"
+    if unreviewed:
+        return dict(status="needs_title_review", unreviewed_count=len(unreviewed), unreviewed_new=unreviewed), seen
     if not seen:
         raise ValueError("没有可合并的作品")
-    if len(seen) < len(old) * .9 and len(old) - len(seen) >= 10:
+    if not incremental and len(seen) < len(old) * .9 and len(old) - len(seen) >= 10:
         warnings.append(f"本批仅 {len(seen)} 条，历史 {len(old)} 条，旧作已保留")
-    changed = sum(rows[k]["点赞数"].strip() != value for k, value in old.items())
-    stats = {"added_count": len(rows) - len(old), "likes_changed_count": changed, "refreshed_count": len(seen),
-            "preserved_history_count": len(old.keys() - seen.keys()), "previous_count": len(old), "added": len(rows) - len(old), "likes_updated": changed,
-            "preserved_history": len(old.keys() - seen.keys()), "preserved_recorded": sum(rows[k]["录入状态"].strip() == "已录入" for k in old),
-            "total": len(rows), "warnings": warnings}
-    if watch is not None:
-        stats["crossed"] = [dict(id=k[1], url=URL.search(rows[k][link])[0], old=old[k], new=rows[k]["点赞数"].strip())
-                            for k in seen if k in old and 0 <= ad.likes_key(old[k])[0] < watch <= ad.likes_key(rows[k]["点赞数"])[0]
-                            and rows[k]["录入状态"].strip() not in ("已录入", "过期")]
+    changed = sum(rows[k]["点赞数"] != value for k, value in old.items())
+    added_ids = [k[1] for k in seen if k not in old]
+    history = len(old.keys() - seen.keys())
+    stats = dict(added_ids=added_ids, added_count=len(added_ids), added=len(added_ids), previous_count=len(old),
+                 likes_changed_count=changed, likes_updated=changed, refreshed_count=len(seen), total=len(rows),
+                 preserved_history_count=history, preserved_history=history, warnings=warnings,
+                 preserved_recorded=sum(rows[k].get("录入状态") == "已录入" for k in old))
+    if incremental:
+        stats["incremental"] = True
+    if watch is not None or strict is not None:
+        stats.update(crossed=[], crossed_unknown=[])
+        for k in seen:
+            if k not in old or rows[k].get("录入状态") in ("已录入", "过期"):
+                continue
+            prior, current = ad.likes_key(old[k]), rows[k]["点赞数"]
+            if not qualifies(prior, watch, strict) and qualifies(ad.likes_key(current), watch, strict):
+                stats["crossed_unknown" if prior[0] < 0 else "crossed"].append(
+                    dict(id=k[1], url=row_url(rows[k]), old=old[k], new=current))
     return stats, seen
 
 
@@ -194,8 +218,6 @@ def apply_batch(args, lines, first, labels, rows, newline):
         raise ValueError("缺少选题列")
     if "录入状态" not in labels:
         labels.append("录入状态")
-        for row in rows.values():
-            row["录入状态"] = ""
     end = 0
     if lines[0].strip() == "---":
         end = next((i for i in range(1, first) if lines[i].strip() == "---"), 0)
@@ -210,8 +232,10 @@ def apply_batch(args, lines, first, labels, rows, newline):
             slots[name] = i
             v = value.strip()
             header[name] = json.loads(v) if v.startswith('"') else v.strip("'")
-    stats, seen = merge_rows(rows, labels, args.input, header, args.allow_missing_homepage, args.watch_min_likes)
-    keys = list(rows) if args.sort == "likes" else list(dict.fromkeys([*seen, *rows]))
+    stats, seen = merge_rows(rows, labels, args.input, header, args.allow_missing_homepage, args.min_likes, args.gt_likes)
+    if "status" in stats:
+        return stats, [], 0
+    keys = list(rows if args.sort == "likes" else seen | rows)
     header["采集日期"] = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
     extra = []
     for name in ("原文链接", "采集日期"):
@@ -220,11 +244,32 @@ def apply_batch(args, lines, first, labels, rows, newline):
             lines[slots[name]] = field
         else:
             extra.append(field)
-    if extra:
-        if not end:
-            extra = ["---" + newline, *extra, "---" + newline, newline]
-        lines[end:end] = extra
+    if not end:
+        extra = ["---" + newline, *extra, "---" + newline, newline]
+    lines[end:end] = extra
     return stats, keys, len(extra)
+
+
+def changes(before, rows):
+    previous = load_table(before)[-1]
+    result = dict(previous_total=len(previous), added_ids=[k[1] for k in rows if k not in previous],
+                  missing_ids=[], status_downgraded=[], xsec_degraded=[], likes_changed=[], status_changes=[], title_changed_ids=[])
+    for key, old in previous.items():
+        if (new := rows.get(key)) is None:
+            result["missing_ids"].append(key[1])
+            continue
+        for column, field in (("录入状态", "status_changes"), ("点赞数", "likes_changed")):
+            a, b = (row.get(column, "") for row in (old, new))
+            if a != b:
+                result[field].append(dict(id=key[1], old=a, new=b))
+                if column == "录入状态" and a == "已录入":
+                    result["status_downgraded"].append(key[1])
+        if key[0] == "xiaohongshu" and has_token(row_url(old)) and not has_token(row_url(new)):
+            result["xsec_degraded"].append(key[1])
+        a, b = (row.get("选题", "").removesuffix("〔生成〕") for row in (old, new))
+        if a != b and ad.valid_title(a):
+            result["title_changed_ids"].append(key[1])
+    return result
 
 
 def process(args):
@@ -235,12 +280,19 @@ def process(args):
     def rank(k):
         return ad.likes_key(rows[k].get("点赞数"))
     if action == "check":
-        invalid = [i for i, k in enumerate(keys, 1) if rank(k)[0] < 0]
+        missing, invalid, sequence = [], [], True
+        for i, (k, row) in enumerate(rows.items(), 1):
+            sequence &= row.get("序号") == str(i)
+            if row.get("点赞数", "") in ("", "未知"):
+                missing.append(i)
+            elif rank(k)[0] < 0:
+                invalid.append(i)
         ordered = keys == sorted(keys, key=rank, reverse=True)
-        sequence = all(row.get("序号", "").strip() == str(i) for i, row in enumerate(rows.values(), 1))
-        valid = sequence and not invalid and (ordered or args.sort == "order") and all(f in labels for f in STANDARD)
-        return {"status": "ok" if valid else "issues", "total": len(rows), "columns": labels, "unique": True,
-                "numbered": sequence, "likes_desc": ordered, "invalid_likes": invalid}
+        valid = sequence and not invalid and (ordered or args.sort == "order") and set(STANDARD) <= set(labels)
+        diff = changes(args.before, rows) if args.before else {}
+        valid &= not any(diff.get(name) for name in ("missing_ids", "status_downgraded", "xsec_degraded"))
+        return dict(diff, status="ok" if valid else "issues", total=len(rows), columns=labels, unique=True,
+                    numbered=sequence, likes_desc=ordered, missing_likes=missing, invalid_likes=invalid)
     if action == "select":
         include = {s.strip() for group in args.include_status for s in group.split(",")}
         if include and (include & {"", "过期", "已录入"} or (args.min_likes is None and args.gt_likes is None)):
@@ -250,21 +302,16 @@ def process(args):
         selected, skipped = [], 0
         counts = {"视频": 0, "图文": 0, "待页面确认": 0}
         for key, item in zip(rows, records(rows)):
-            value, plus = rank(key)
-            if (args.unrecorded or include) and rows[key].get("录入状态", "").strip() not in ("", *include):
+            if (args.unrecorded or include) and rows[key].get("录入状态", "") not in ("", *include):
                 continue
-            if args.min_likes is not None and value < args.min_likes:
-                continue
-            if args.gt_likes is not None and (value, plus) <= (args.gt_likes, False):
+            if not qualifies(rank(key), args.min_likes, args.gt_likes):
                 continue
             if key in excluded:
                 skipped += 1
                 continue
-            kind = "待页面确认"
-            if key[0] == "douyin":
-                kind = "图文" if unquote(urlsplit(item["url"]).path).startswith("/note/") else "视频"
-            elif key[0] == "bilibili":
-                kind = "视频"
+            kind = "视频" if key[0] in ("douyin", "bilibili") else "待页面确认"
+            if key[0] == "douyin" and unquote(urlsplit(item["url"]).path).startswith("/note/"):
+                kind = "图文"
             item["url_type"] = kind
             counts[kind] += 1
             selected.append(item)
@@ -274,7 +321,7 @@ def process(args):
         if args.exclude_file:
             result["excluded_count"] = skipped
         if args.save:
-            write_file(args.save, ad.raw(result))
+            ad.write_file(args.save, ad.raw(result))
         return result
 
     result = {"path": str(path)}
@@ -296,7 +343,7 @@ def process(args):
             else:
                 source = note_url(args.verified_note)
             target = rows.get(work_identity(source))
-            state = target.get("录入状态", "").strip() if target else None
+            state = target.get("录入状态", "") if target else None
             if not target or state == "过期" or state not in ("", "已录入", args.from_status):
                 raise ValueError("未找到目标作品或已有不同状态")
             target["录入状态"] = "已录入"
@@ -306,11 +353,12 @@ def process(args):
             raise ValueError("缺少点赞数或序号列")
         if action == "update":
             stats, keys, shift = apply_batch(args, lines, first, labels, rows, newline)
+            if "status" in stats:
+                return stats
             first, last = first + shift, last + shift
             result.update(status="updated", **stats)
         else:
-            if args.min_likes is not None:
-                keys = [k for k in keys if rank(k)[0] >= args.min_likes]
+            keys = [k for k in keys if qualifies(rank(k), args.min_likes, None)]
             result.update(status="reordered", count=len(keys))
         if args.sort == "likes":
             keys.sort(key=rank, reverse=True)
@@ -321,8 +369,8 @@ def process(args):
         return "|" + "|".join(value.strip() for value in values) + "|" + newline
     if action == "mark" and had_state:
         index = first + 2 + keys.index(work_identity(source))
-        parts, a, _ = cells(lines[index])
-        parts[a + labels.index("录入状态")] = "已录入"
+        parts, start = cells(lines[index], raw=True)
+        parts[start + labels.index("录入状态")] = "已录入"
         lines[index] = "|".join(parts) + (newline if lines[index].endswith("\n") else "")
     else:
         lines[first:last] = [line(labels), line(["---"] * len(labels)), *(line(rows[k].get(s, "") for s in labels) for k in keys)]
@@ -332,11 +380,11 @@ def process(args):
             backup = args.work_dir.resolve() / "replaced-list.md"
             if backup.parent == path.parent or backup.is_symlink() or (backup.exists() and backup.samefile(path)):
                 raise ValueError("请指定独立过程缓存")
-            write_file(backup, original, replace=True)
+            ad.write_file(backup, original, replace=True)
             result["backup"] = str(backup)
         if path.read_bytes() != original:
             raise RuntimeError("清单已被其他窗口修改，停止写入")
-        write_file(path, content, replace=True)
+        ad.write_file(path, content, replace=True)
     return {**result, "changed": content != original}
 
 
@@ -350,18 +398,21 @@ if __name__ == "__main__":
             sub.add_argument("--work-dir", type=Path, required=True)
         if name in ("update", "check"):
             sub.add_argument("--sort", choices=("likes", "order"), default="likes")
-        if name in ("select", "reorder"):
+        if name in ("select", "reorder", "update"):
+            prefix = "--watch-" if name == "update" else "--"
             threshold = sub.add_mutually_exclusive_group()
-            threshold.add_argument("--min-likes", type=int)
+            threshold.add_argument(prefix + "min-likes", dest="min_likes", type=int)
+            if name != "reorder":
+                threshold.add_argument(prefix + "gt-likes", dest="gt_likes", type=int)
+        if name == "check":
+            sub.add_argument("--before", type=Path)
         if name == "select":
-            threshold.add_argument("--gt-likes", type=int)
             sub.add_argument("--include-status", action="append", default=[])
             sub.add_argument("--unrecorded", action="store_true")
             sub.add_argument("--limit", type=int)
             sub.add_argument("--exclude-file", type=Path, help="暂缓作品链接，每行一条")
             sub.add_argument("--save", type=Path)
         if name == "update":
-            sub.add_argument("--watch-min-likes", type=int)
             sub.add_argument("--input", type=Path, required=True)
             sub.add_argument("--allow-missing-homepage", action="store_true")
         if name == "mark":
@@ -371,11 +422,11 @@ if __name__ == "__main__":
             group.add_argument("--verified-note", type=Path)
     parser.set_defaults(min_likes=None, gt_likes=None, limit=None, sort="likes")
     args = parser.parse_args()
-    if min(args.min_likes or 0, args.gt_likes or 0, getattr(args, "watch_min_likes", 0) or 0) < 0 or (args.limit is not None and args.limit < 1):
+    if min(args.min_likes or 0, args.gt_likes or 0) < 0 or (args.limit is not None and args.limit < 1):
         parser.error("点赞阈值须非负，条数须为正")
     try:
         result = process(args)
     except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError) as exc:
         result = {"status": "error", "message": str(exc)}
     print(json.dumps(result, ensure_ascii=False))
-    sys.exit(int(result["status"] in ("error", "issues")))
+    sys.exit(int(result["status"] in ("error", "issues", "needs_title_review")))

@@ -1,46 +1,39 @@
 # 逐篇录入
 
-高赞续录按账号各选指定篇数，只补影响排名的字段，报缺口与实际选集。复用同篇完整字幕或可信媒体。核源后即跑 `prepare`，可同时取下一篇，转写和声纹跨窗排队。过程目录用 `~/.cache/hongshu-work/hongshu-content-collect/`，失败补录续原项原目录。
+高赞续录分账号选足指定篇数，仅补排名所需字段，报实选与缺口。复用同篇完整字幕或可信媒体，核源即 `prepare`，可并取下篇。转写与声纹跨窗排队。缓存 `~/.cache/hongshu-work/hongshu-content-collect/`，失败原目录续办。
 
-**主 Agent 逐篇通读、直校、定标签。** 跨窗接力先核 `draft_sha256` 再通读。禁存底稿原文，禁用正则、词表批改字词数字、定长切段或关键词打标代替判断。建议每 15–20 篇校对回读一次。
+**主 Agent 逐篇通读、直校、定标签。** 跨窗先核 `draft_sha256`。禁底稿直存、正则或词表批改、定长切段、关键词打标。建议每 15–20 篇回读。
 
 ## 来源清单状态回写
 
-独立链接不回写。仅读指定清单，缺状态列才用 `source_list.py init "$SOURCE_LIST"`。`select` 按行序选，`--gt-likes N` 大于，`--min-likes N` 至少。看 `type_counts`、`url_type`（旧选集可缺），类型以页面为准，不漏图文。续用原选集，按身份跳过完成项。核实题名传 `finalize --title`。
+仅回写指定清单。用 `"$PYTHON" "$SKILL_DIR/scripts/source_list.py"`，缺状态列先 `init <清单>`。
 
-```sh
-"$PYTHON" "$SKILL_DIR/scripts/source_list.py" select "$SOURCE_LIST" [--gt-likes N] [--unrecorded] [--exclude-file held.txt] [--limit N] --save "<本批目录/selection.json>"
-"$PYTHON" "$SKILL_DIR/scripts/source_list.py" mark "$SOURCE_LIST" --manifest "$SAVED_MANIFEST"
-"$PYTHON" "$SKILL_DIR/scripts/source_list.py" mark "$SOURCE_LIST" --verified-note "$COMPLETE_NOTE"
-```
-
-仅 `saved` 回读通过或核实有完整稿才选一种 `mark` 标「已录入」。门槛明确可 `--include-status 阈值以下` 补选未录项，核实后 `mark --from-status 阈值以下`。同号分轮 `--exclude-file held.txt` 仅排本项目留守或失效链接（UTF-8，每行一条，# 注释），禁排中断、登录验证或环境受阻项。无新候选即停，列累计未完成项。
+- `select <清单> [--gt-likes N] [--unrecorded] [--exclude-file held.txt] [--limit N] --save <本批目录/selection.json>` 按行选，至少 N 赞改用 `--min-likes N`。type_counts、url_type 仅供参考，按页面核类型，含图文。续原选集按身份跳过已录。复核旧题，重复、截断或空格分句按同篇证据修正后传 `finalize --title`。
+- `held.txt` 只列本项目留守或失效链接（UTF-8，每行一条，# 注释），禁排中断、登录验证或环境受阻项。无新候选即停，列累计未完成项。
+- 回读 saved 或核实完整旧稿后 `mark <清单> (--manifest 凭证 | --verified-note 成稿)` 标已录入。明确门槛用 `--include-status 阈值以下` 补选，标记加 `--from-status 阈值以下`。
 
 ## 视频与图文处理校对
 
-默认单人。标题、文案或画面有对谈、访谈、专访、对话、连麦、采访、问答、播客、嘉宾、共创或分屏信号用 `prepare --speakers`。读稿见问答交替、人称对调或情景对白，用 `diarize --manifest <manifest.json>` 复用音频／字幕和 `asr.json` 补声纹，标说话人 1／2／3。无词级对齐的跨人段按原音语义拆分，核准归属才去待复核标记。缺声纹按语义分段并说明。共创照录并注明。
+默认单人。题文或画面见对谈、专访、访谈、对话、连麦、采访、问答、播客、嘉宾、共创或分屏用 `prepare --speakers`。稿中问答、人称互换或对白用 `diarize --manifest <manifest.json>` 复用同篇材料补声纹，标说话人 1／2／3。跨人段缺词时码按原音语义拆，核准才去待复核标记。缺声纹按语义分段并说明，共创照录注明。
 
-**画面核查**。按 `prepare` 的 `visual_hint`（B站逐项）跑 `visual_sheet.py <模式> --manifest <manifest.json>`。短片、`no_speech`、低密度或长文卡必扫 `overview`。强线索用 `cues`，教程或线索片加 `tail`。`audio` 默认直校，弱词看语境。定位才用 `plan`，段级时间仅供选窗。
+按 `visual_hint`（B站逐项）跑 `visual_sheet.py <模式> --manifest <manifest.json>`。短片、no_speech、低密度或长文卡必扫 overview，强线索用 cues，教程或线索片加 tail。audio 默认直校，弱词看语境。定位才用 plan，段级时间仅供选窗。
 
-| 内容 | 正文排版 |
-|---|---|
-| 纯画面或背景音配长文 | 首段 `## 画面文字`，可附 `## 作品文案`，有声底稿最后必写 `## 背景音频` |
-| 口播另有独立画面信息 | 口播保持连贯，文末加 `## 画面补充`，不插口播标签 |
-| 纯口播、同步字幕或装饰标题 | 只写口播原文 |
+- 纯画面或背景音配长文先写 `## 画面文字`，可附 `## 作品文案`，有声底稿末尾必附 `## 背景音频`。
+- 口播连贯无标签，独立画面信息末附 `## 画面补充`，同步字幕、装饰标题不加。口播单验，混排短稿也须保留去重有效字数的 **78%**。
 
-`choose_window` 或 `remaining` 逐窗核。换卡用 `window --window 起秒 止秒`（每窗≤60秒，半秒一帧），细字或疑字定点看原帧。无水印按 `pages_ms` 从左到右逐行读。逐张看完用 `review --read 相对图路径 …` 登记，漏帧、未读或不清留待核，换片或重转后重抽。遮挡模糊只标 [画面模糊/被遮挡]，禁猜填或混入补录时间、过程时码和核验说明。单独核音频，混排短稿也须保留去重底稿有效字数的 **78%**，画面不抵口播。
+choose_window 或 remaining 逐窗核。换卡用 `window --window 起秒 止秒`（每窗≤60秒，半秒一帧），细字疑字看原帧。无水印按 pages_ms 逐行从左读。逐张看完用 `review --read 相对图路径 …` 登记，漏帧、未读或不清待核，换片或重转须重抽。模糊遮挡标 [画面模糊/被遮挡]，禁猜填或混入补录时间、过程时码和核验说明。
 
-1. **通读**。结合标题、文案和原音核对专名、同音字、数字、否定词、序数词、重叠字与约数（如“三四个”“两三万”）。保留原话、顺序、有意义重复、英文、网址、代码和小数，禁臆改、续写、摘要、删段或用省略号代原话。按语义断句，禁机械插句号。长稿带上下文按话题分段，通读后仅在副本定向修正已核错点。
-2. **复听**。`draft.txt` 无时码，查 `asr.json`。`repetition_loop` 须复听。抖音／小红书仅因重复被拦的旧视频可原目录重跑 `prepare` 验签重评。抖音模型循环可用一次 `recover --manifest`。`invalid_draft` 先恢复，仍受阻留现场单列。
-3. **补缺**。`low_text_ratio` 核原音画面。`【未覆盖 X–Ys】` 或专名、地名、品牌、术语、数字、同音词存疑，统一用 `retry-excerpt --manifest <manifest.json> --clip <起秒> <止秒>`（同窗一次，复用结果，禁直调内部函数、微调重跑或手填凭证）。仍存疑须 `visual_sheet.py detail --at 秒数` 核原片字幕与画面文字（同步字幕仅校词不另附，有误不盲抄）。无画面证据禁猜填，疑词标“（此处转写存疑）”，核清去标。按语境和字幕纠成语，通顺原句不改。补齐口播，仅配乐停顿可删标。空档核清无漏转才用 `--verified-silence`，大段坏音停存单列。
-4. **保存**。图文逐图核对，必要时留 `【图N】`。统一用平台脚本 `finalize --manifest <manifest.json> --reviewed <文件或-> --tags <词1> <词2>`（分两参传入，以返回 `tags` 为准），只交正文，`-` 读 UTF-8。受阻据报错修正，禁改底稿、篡改状态或借 `save-note` 绕过凭证。回读首尾、分段与七字段。改正文或标签重跑 `finalize`，保完整链接，匹配 `output_sha256` 才备份原位更新。
+1. **通读**。据题文原音核专名、同音字、数字、否定词、序数词、重叠字及约数（三四个、两三万）。原序保留原话、有效重复、英文、网址、代码和小数。禁臆改、续写、摘要、删段、省略或机械断句。长稿通读后在副本按语义分段、定向修错。
+2. **复听**。repetition_loop 查 asr.json 时码复听。抖音／小红书仅重复被拦的旧视频可原地 prepare 验签重评。抖音循环可用一次 `recover --manifest`。invalid_draft 先恢复，仍受阻留现场单列。
+3. **补缺**。low_text_ratio 核原音画面。遇【未覆盖 X–Ys】或专名、地名、品牌、术语、数字、同音词存疑用 `retry-excerpt --manifest <manifest.json> --clip <起秒> <止秒>`。同窗一次，复用结果，禁直调内部函数、微调重跑或手填凭证。仍疑必用 `visual_sheet.py detail --at 秒数` 核字幕与画面文字，禁盲抄。无证据不猜，标“（此处转写存疑）”，核清去标。据语境字幕纠成语，通顺不改。补齐口播，纯配乐停顿可删标。无漏转才用 `--verified-silence`，大段坏音停存单列。
+4. **保存**。图文逐图核，必要时留【图N】。平台脚本 `finalize --manifest <manifest.json> --reviewed <文件或-> --tags <词1> <词2>`（标签分两参传入）。只交正文，`-` 读 UTF-8。受阻按报错修正，禁改底稿、状态或借 save-note 绕过。回读首尾、分段及七字段，核返回 tags。改稿或标签重跑 finalize，保链接，匹配 output_sha256 才备份原位更新。
 
 ## 旧稿处理
 
-合规稿沿用，属性与正文分开修。规范化先备份，按七字段映射（如 `tags→标签`）或清已知废弃项（如 `点赞数采集日期`），不动正文。未知、冲突或不明留原件。保留非空旧标签，首词超长、空标或异常单列，明确要求才统一。仅摘要、纯链接或指定替换才备份补全文。重命名先核引用，难保全留原名。
+属性正文分修。规范化先备份，按七字段映射（tags→标签）或清已废项（点赞数采集日期），保正文。未知、冲突留原件。保留非空标签，首词超长、空标等异常单列，按明确要求统一。仅摘要、纯链接或指定替换才备份补全文。重命名先核引用，难保全留原名。
 
 ## 批末验收
 
-`media_common.py audit-batch --dir <本批目录> [--source-list <清单.md>]`，按 `selection.json`（另存加 `--selection <路径>`）核成稿、manifest、清单与 `status`、`issues`。跨目录按身份去重，仅计有凭证时段，阶段和不作墙钟。`review` 若仅含核实保留的个别 `doubtful`，可带说明交付并留原媒体，其余缺口须处理或单列。
+以最新实跑 `media_common.py audit-batch --dir <本批目录> [--source-list <清单.md>]` 和最新成稿散列为准。按 selection.json（另存加 `--selection <路径>`）核成稿、manifest、清单、status、issues。`metrics` 含口播保留率，供抽检。跨目录按身份去重，有凭证才计时，阶段耗时之和不作墙钟。仅余核实的零星 doubtful 可说明交付并留原媒体，其余处理或单列。
 
-验收后 `media_common.py cleanup-batch --dir <本批目录>` 预览。仅将用完的下载媒体、声纹音频、登记画面和旁路视频，加 `--apply` 移入废纸篓。保留 `media_hold`、无凭证文件、原件、补转片段、底稿、元数据和失败现场。受限则保留并报告，禁永久删除。
+验收后同脚本 `cleanup-batch --dir <本批目录>` 预览，`--apply` 仅将用完的下载媒体、声纹音频、登记画面与旁路视频移入废纸篓。保留 media_hold、无凭证文件、原件、补转片段、底稿、元数据与失败现场。受限留存并报告，禁永久删除。

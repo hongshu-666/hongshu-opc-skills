@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
 PLATFORM_REFERERS = {"douyin": "https://www.douyin.com/", "xiaohongshu": "https://www.xiaohongshu.com/", "bilibili": "https://www.bilibili.com/"}
-PLATFORM_ORIGINS = {"douyin": "https://www.douyin.com", "xiaohongshu": "https://www.xiaohongshu.com", "bilibili": "https://www.bilibili.com"}
+PLATFORM_ORIGINS = {k: v.rstrip("/") for k, v in PLATFORM_REFERERS.items()}
 # Optional rules come from the installed skill tree, never from a job input or the user's environment.
 NOTE_PLATFORMS = tuple(
     json.loads(path.read_text(encoding="utf-8"))
@@ -156,23 +156,13 @@ def dedicated_chrome_profile() -> Path:
     if recorded and Path(recorded).is_dir():
         return Path(recorded)
     app_dir = persistent_app_dir()
-    meta = app_dir / "launcher-meta.json"
-    try:
-        saved_profile = read_json(meta).get("profile")
-    except (OSError, ValueError, AttributeError):
-        saved_profile = None
-    if saved_profile and Path(saved_profile).is_dir():
-        return Path(saved_profile)
-    return app_dir / "chrome-profile"
+    saved = _read_state(app_dir / "launcher-meta.json").get("profile")
+    return Path(saved) if saved and Path(saved).is_dir() else app_dir / "chrome-profile"
 
 
 def dedicated_chrome_launcher() -> Path:
-    system = platform.system()
-    if system == "Darwin":
-        return persistent_app_dir() / "采集浏览器.app"
-    if system == "Windows":
-        return persistent_app_dir() / "采集浏览器.lnk"
-    return persistent_app_dir() / "open-collect-browser.sh"
+    names = {"Darwin": "采集浏览器.app", "Windows": "采集浏览器.lnk"}
+    return persistent_app_dir() / names.get(platform.system(), "open-collect-browser.sh")
 
 
 def _default_chrome_path() -> str:
@@ -228,14 +218,19 @@ def _probe_local_chrome(node: str, *, wait_for_launch: bool = False) -> dict:
     return data
 
 
-def _applescript_string(text: str) -> str:
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+CHROME_FLAGS = ("--profile-directory=Default --remote-debugging-port=0 --mute-audio --no-first-run "
+                "--no-default-browser-check --disable-backgrounding-occluded-windows about:blank")
+
+
+def _shortcut(script, link, **env):
+    subprocess.run(["powershell", "-NoProfile", "-Command", script], check=True, capture_output=True,
+                   text=True, env={**os.environ, "REACH_LNK": str(link), **env})
 
 
 def env_browser_launcher(chrome_path: str = "", launch: bool = False, node_path: str = "") -> dict:
     chrome = str(Path(chrome_path).expanduser().resolve()) if chrome_path else _default_chrome_path()
     if not chrome or not Path(chrome).is_file():
-        raise EnvironmentBlocked("未找到本机 Google Chrome；请先经用户确认安装官方 Chrome")
+        raise EnvironmentBlocked("缺 Google Chrome，请先确认安装官方版")
     app_dir = persistent_app_dir()
     profile = dedicated_chrome_profile()
     launcher = dedicated_chrome_launcher()
@@ -254,77 +249,47 @@ def env_browser_launcher(chrome_path: str = "", launch: bool = False, node_path:
             return {"status": "needs_permission", **base, "message": "当前会话缺少访问采集浏览器目录的权限"}
         return {"status": "launcher_build_failed", **base, "message": f"未能准备专用采集浏览器目录：{safe_error(exc)}"}
     meta_path = app_dir / "launcher-meta.json"
-    meta = {"chrome": chrome, "profile": str(profile), "port": 0}
+    meta = {**base, "flags": CHROME_FLAGS}
     system = platform.system()
-    existing_meta = read_json(meta_path) if meta_path.is_file() else None
-    static_match = isinstance(existing_meta, dict) and all(existing_meta.get(k) == v for k, v in meta.items())
-    needs_build = (not launcher.exists()) or (not static_match)
-    if needs_build:
+    if not launcher.exists() or not meta.items() <= _read_state(meta_path).items():
         try:
-            if system == "Darwin":
-                cmd = (
-                    f"{shlex.quote(chrome)} --user-data-dir={shlex.quote(str(profile))} --profile-directory=Default "
-                    f"--remote-debugging-port=0 --mute-audio --no-first-run --no-default-browser-check about:blank >/dev/null 2>&1 &"
-                )
-                with tempfile.TemporaryDirectory(prefix="hongshu-launcher-") as tmp_dir:
-                    compiled = Path(tmp_dir) / launcher.name
-                    run(["osacompile", "-o", str(compiled), "-e", f"do shell script {_applescript_string(cmd)}"])
-                    if not (compiled / "Contents/MacOS").is_dir():
+            with tempfile.TemporaryDirectory(dir=app_dir) as tmp_dir:
+                staged = Path(tmp_dir) / launcher.name
+                cmd = f"{shlex.quote(chrome)} --user-data-dir={shlex.quote(str(profile))} {CHROME_FLAGS} >/dev/null 2>&1 &"
+                if system == "Darwin":
+                    run(["osacompile", "-o", str(staged), "-e", "do shell script " + json.dumps(cmd, ensure_ascii=False)])
+                    if not (staged / "Contents/MacOS").is_dir():
                         raise RuntimeError("osacompile 未生成有效应用包")
-                    sibling_new = app_dir / f".{launcher.name}.new"
-                    if sibling_new.exists():
-                        shutil.rmtree(sibling_new, ignore_errors=True)
-                    try:
-                        shutil.copytree(compiled, sibling_new)
-                    except Exception:
-                        shutil.rmtree(sibling_new, ignore_errors=True)
-                        raise
-                    backup: Path | None = None
-                    if launcher.exists():
-                        backup = app_dir / f".{launcher.name}.prev"
-                        if backup.exists():
-                            shutil.rmtree(backup, ignore_errors=True)
-                        launcher.rename(backup)
-                    try:
-                        sibling_new.rename(launcher)
-                    except Exception:
-                        if backup is not None and backup.exists() and not launcher.exists():
-                            backup.rename(launcher)
-                        shutil.rmtree(sibling_new, ignore_errors=True)
-                        raise
-                    if backup is not None and backup.exists():
-                        shutil.rmtree(backup, ignore_errors=True)
-            elif system == "Windows":
-                args_str = f'--user-data-dir="{profile}" --profile-directory=Default --remote-debugging-port=0 --mute-audio --no-first-run --no-default-browser-check about:blank'
-                ps = (
-                    "$ws=New-Object -ComObject WScript.Shell;"
-                    "$sc=$ws.CreateShortcut($env:REACH_LNK);"
-                    "$sc.TargetPath=$env:REACH_CHROME;"
-                    "$sc.Arguments=$env:REACH_ARGS;"
-                    "$sc.IconLocation=$env:REACH_CHROME+',0';"
-                    "$sc.Save()"
-                )
-                with tempfile.TemporaryDirectory(prefix="hongshu-launcher-") as tmp_dir:
-                    staged = Path(tmp_dir) / launcher.name
-                    subprocess.run(
-                        ["powershell", "-NoProfile", "-Command", ps], check=True, capture_output=True, text=True,
-                        env={**os.environ, "REACH_LNK": str(staged), "REACH_CHROME": chrome, "REACH_ARGS": args_str},
-                    )
+                elif system == "Windows":
+                    ps = """$ws=New-Object -ComObject WScript.Shell
+$sc=$ws.CreateShortcut($env:REACH_LNK)
+$sc.TargetPath=$env:REACH_CHROME
+$sc.Arguments=$env:REACH_ARGS
+$sc.IconLocation=$env:REACH_CHROME+',0'
+$sc.Save()"""
+                    args = f'--user-data-dir="{profile}" {CHROME_FLAGS}'
+                    _shortcut(ps, staged, REACH_CHROME=chrome, REACH_ARGS=args)
                     if not staged.is_file():
                         raise RuntimeError("快捷方式生成失败")
-                    sibling_new = app_dir / f".{launcher.name}.new"
-                    shutil.copyfile(staged, sibling_new)
-                    os.replace(sibling_new, launcher)
-            else:
-                staged_text = (
-                    f"#!/bin/sh\nexec {shlex.quote(chrome)} --user-data-dir={shlex.quote(str(profile))} --profile-directory=Default "
-                    f"--remote-debugging-port=0 --mute-audio --no-first-run --no-default-browser-check about:blank >/dev/null 2>&1 &\n"
-                )
-                launcher.write_text(staged_text, encoding="utf-8")
-                launcher.chmod(0o755)
+                else:
+                    staged.write_text(f"#!/bin/sh\nexec {cmd}\n", encoding="utf-8")
+                    staged.chmod(0o755)
+                if system == "Darwin" and launcher.exists():
+                    backup = app_dir / f".{launcher.name}.prev"
+                    shutil.rmtree(backup, ignore_errors=True)
+                    launcher.rename(backup)
+                    try:
+                        staged.rename(launcher)
+                    except Exception:
+                        if not launcher.exists():
+                            backup.rename(launcher)
+                        raise
+                    shutil.rmtree(backup, ignore_errors=True)
+                else:
+                    staged.replace(launcher)
             write_json(meta_path, meta)
         except Exception as exc:
-            return {"status": "launcher_build_failed", **base, "message": f"未能生成专用采集浏览器启动器，请勿自行改用其他 Chrome 启动参数：{safe_error(exc)}"}
+            return {"status": "launcher_build_failed", **base, "message": f"启动器生成失败，勿改 Chrome 参数：{safe_error(exc)}"}
     if not launch:
         return {"status": "ready", **base}
     node = node_path or executable("node")
@@ -335,7 +300,7 @@ def env_browser_launcher(chrome_path: str = "", launch: bool = False, node_path:
         if system == "Darwin":
             run(["open", str(launcher)])
         elif system == "Windows":
-            subprocess.run(["powershell", "-NoProfile", "-Command", "Start-Process -FilePath $env:REACH_LNK"], check=True, capture_output=True, text=True, env={**os.environ, "REACH_LNK": str(launcher)})
+            _shortcut("Start-Process -FilePath $env:REACH_LNK", launcher)
         else:
             subprocess.Popen([str(launcher)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as exc:
@@ -354,11 +319,11 @@ def env_browser_launcher(chrome_path: str = "", launch: bool = False, node_path:
         )
         if launch_denied:
             return {"status": "needs_permission", **base, "message": "当前会话缺少打开采集浏览器的权限"}
-        return {"status": "needs_manual_launch", **base, "message": f"未能自动打开采集浏览器，请用户直接点击打开：{launcher}"}
+        return {"status": "needs_manual_launch", **base, "message": f"自动启动失败，请点击打开：{launcher}"}
     probe = _probe_local_chrome(node, wait_for_launch=True)
-    if probe["status"] != "needs_launch":
-        return {**base, **probe}
-    return {"status": "needs_manual_launch", **base, "message": f"未能自动连上采集浏览器，请不要改用 --no-sandbox，直接请用户点击打开一次：{launcher}"}
+    if probe["status"] == "needs_launch":
+        return {"status": "needs_manual_launch", **base, "message": f"未连上，请点击打开 {launcher}，勿加 --no-sandbox"}
+    return {**base, **probe}
 
 
 def smoke_audio_path() -> Path:
@@ -2265,8 +2230,9 @@ def finalize_manifest_note(
     started = time.perf_counter()
     data = read_json(manifest_path)
     status = data.get("status")
+    images_missing = "图文尚未核齐，按原图序补齐 image_texts 后重跑 prepare"
     if status == "needs_image_ocr":
-        raise ValueError("图文尚未核齐，按原图序补齐 image_texts 后重跑 prepare")
+        raise ValueError(images_missing)
     if status in ("acquiring", "preparing", "needs_media", "failed", "environment_blocked", "invalid_draft") or (data.get("draft_quality") or {}).get("usable") is False:
         raise ValueError("当前任务未就绪或底稿质量不合格，请先核实并恢复原稿")
     draft_text = checked_draft(data)
@@ -2279,7 +2245,7 @@ def finalize_manifest_note(
         if data.get("content_type") == "图文" and (expected := image_count(data)):
             count = data.get("provided_image_count") if platform == "抖音" else image_text_count(data.get("image_texts"))
             if count != expected:
-                raise ValueError("图文尚未核齐，按原图序补齐 image_texts 后重跑 prepare")
+                raise ValueError(images_missing)
     body = (sys.stdin.buffer.read().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
             if str(reviewed_path) == "-" else reviewed_path.read_text(encoding="utf-8"))
     final_tags = tags if tags is not None else data.get("tags")
@@ -2325,7 +2291,7 @@ def finalize_manifest_note(
         data.update(audio_source_kind="no_speech", audio_source_sig=cur_sig)
     if allow_silence:
         data.update(verified_silence=True, verified_silence_sig=cur_sig)
-    data.update(status="saved", url=url, output_dir=str(target_dir), **{k: saved[k] for k in ("output", "title", "published", "tags", "output_sha256")})
+    data.update(status="saved", url=url, output_dir=str(target_dir), **{k: saved[k] for k in ("output", "title", "published", "tags", "output_sha256", "review_stats")})
     data.pop("replace_sha256", None)
     timings = data.setdefault("timings", {})
     timings["finalize"] = round(time.perf_counter() - started, 3)
@@ -2335,7 +2301,7 @@ def finalize_manifest_note(
         if "prepare_total" in timings:
             timings["review_and_finalize"] = round(elapsed - float(timings["prepare_total"]), 3)
     write_json(manifest_path, data)
-    return {**data, "used_entry_date": saved["used_entry_date"], "review_stats": saved["review_stats"]}
+    return {**data, "used_entry_date": saved["used_entry_date"]}
 
 
 def source_prepare_args(parser):
@@ -2405,8 +2371,7 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
     counts = dict(saved=0, failed=0, prepared=0, no_speech=0)
     issues, seen = defaultdict(list), set()
     stages = dict(download=0.0, asr=0.0, prepare_total=0.0)
-    starts, ends = [], []
-    complete = matched = marked = 0
+    starts, ends, metrics = [], [], []
     for path in paths:
         item = str(path.relative_to(directory))
         try:
@@ -2427,8 +2392,7 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
             if key in seen:
                 issues["duplicates"].append(item)
             seen.add(key)
-            if data.get("status") != "saved":
-                state = data.get("status")
+            if (state := data.get("status")) != "saved":
                 counts[state if state in counts else "failed"] += 1
                 issues["unfinished"].append(item)
                 continue
@@ -2455,10 +2419,15 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
             if video:
                 try:
                     audio, mixed = video_parts(body.strip().lstrip("\ufeff"), data, draft, verified_text=draft)
-                    if audio and _low_text_ratio(_effective_chars(audio), data.get("duration")) and not recorded_media_evidence(data)[1]:
+                    spoken = _effective_chars(audio or "")
+                    if audio and _low_text_ratio(spoken, data.get("duration")) and not recorded_media_evidence(data)[1]:
                         issues["low_text_ratio"].append(item)
                     base = _effective_chars(draft or "", dedupe_loops=True)
-                    if audio and (mixed or base >= 150) and 100 * _effective_chars(audio) < 78 * base:
+                    metrics.append(dict(id=f"{key[1]}-p{key[2]}" if key[0] == "bilibili" else key[1],
+                                        spoken_chars=spoken, draft_chars=base, speaker_count=data.get("speaker_count"),
+                                        retention_pct=round(100 * spoken / base, 2) if base else None,
+                                        visual_count=len((data.get("visual") or {}).get("read") or [])))
+                    if audio and (mixed or base >= 150) and 100 * spoken < 78 * base:
                         issues["audio_retention"].append(item)
                 except (ValueError, OSError, KeyError, TypeError):
                     issues["visual"].append(item)
@@ -2469,19 +2438,12 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
         counts["saved"] += 1
         if audited is not None:
             audited[path] = data
-        if re.findall(r"^([^\s:]+):", header, re.M) == CANONICAL_FIELDS and re.search(r"^  - \S", header, re.M):
-            complete += 1
-        else:
+        if re.findall(r"^([^\s:]+):", header, re.M) != CANONICAL_FIELDS or not re.search(r"^  - \S", header, re.M):
             issues["fields"].append(item)
-        if hashlib.sha256(raw).hexdigest() == data.get("output_sha256"):
-            matched += 1
-        else:
+        if hashlib.sha256(raw).hexdigest() != data.get("output_sha256"):
             issues["sha256"].append(item)
-        if rows is not None:
-            if rows.get(key, {}).get("录入状态", "").strip() == "已录入":
-                marked += 1
-            else:
-                issues["unmarked"].append(item)
+        if rows is not None and rows.get(key, {}).get("录入状态", "").strip() != "已录入":
+            issues["unmarked"].append(item)
         for token, name in (("【未覆盖", "uncovered"), ("（此处转写存疑）", "doubtful")):
             if token in body:
                 issues[name].append({"manifest": item, "count": body.count(token)})
@@ -2493,13 +2455,15 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
     for reason in ("unfinished", "invalid", "sha256", "platform", "draft_sha256", "draft_quality", "doubtful", "uncovered", "low_text_ratio", "visual", "audio_retention"):
         for entry in issues.get(reason, []):
             hold[entry if isinstance(entry, str) else entry["manifest"]].append(reason)
+    passed = lambda name: counts["saved"] - len(issues.get(name, []))
     stamp = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat(timespec="milliseconds")
     span = ({"start": stamp(min(starts)), "end": stamp(max(ends)), "seconds": round(max(ends) - min(starts), 3)}
             if starts else {})
     return {"status": "ok" if paths and not issues else "review", "planned": len(planned) if planned is not None else None,
+            "metrics": sorted(metrics, key=lambda m: m["retention_pct"] if m["draft_chars"] else float("inf")),
             "media_hold": [{"manifest": item, "reasons": hold[item]} for item in sorted(hold)],
-            "discovered": len(paths), **counts, "seven_fields": complete, "sha256_matched": matched,
-            "marked": marked if rows is not None else None, "wall": {**span, "timed": len(starts)},
+            "discovered": len(paths), **counts, "seven_fields": passed("fields"), "sha256_matched": passed("sha256"),
+            "marked": passed("unmarked") if rows is not None else None, "wall": {**span, "timed": len(starts)},
             "stage_seconds": {k: round(v, 3) for k, v in stages.items()},
             **{k: sum(e["count"] for e in issues.get(k, [])) for k in ("doubtful", "uncovered")}, "issues": dict(issues)}
 
@@ -2623,17 +2587,12 @@ def _cli_main() -> int:
         )
     elif command == "env":
         add("action", choices=("status", "check", "mark-ready", "browser-launcher"))
-        add("--agent", default="")
-        add("--output-dir", type=Path)
-        add("--smoke", action="store_true")
-        add("--speakers", action="store_true")
-        add("--browser-proof", type=Path)
-        add("--asr-proof", type=Path)
-        add("--reuse-machine-asr", action="store_true")
-        add("--reuse-machine-browser", action="store_true")
-        add("--chrome", default="")
-        add("--node", default="")
-        add("--launch", action="store_true")
+        for option in ("--agent", "--chrome", "--node"):
+            add(option, default="")
+        for option in ("--output-dir", "--browser-proof", "--asr-proof"):
+            add(option, type=Path)
+        for flag in ("--smoke", "--speakers", "--reuse-machine-asr", "--reuse-machine-browser", "--launch"):
+            add(flag, action="store_true")
         args = parser.parse_args()
         if args.action == "status":
             result = env_status(args.agent or None)
