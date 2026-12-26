@@ -6,7 +6,7 @@ import {bookingTime} from "./schedule.js";
 import {material,platformAssets,digest} from "./material.js";
 import {photoMaterial} from "./photo-material.js";
 import {boundAccount} from "./account.js";
-import {validateFields,platformBody} from "./editor.js";
+import {validateFields,platformBody,bodyTopics} from "./editor.js";
 import {validateChoices} from "./original.js";
 
 const prefsFile=path.join(home,"preferences.json");
@@ -32,12 +32,20 @@ function applyItemChoices(target,item,scope){
 }
 // Inspect the original request, before defaults or a previously compiled plan can hide intent.
 export function checkTiming(input){
-  const items=input.items??[input];
+  const batch=Object.hasOwn(input,"items");
+  const items=batch?input.items:[input];
   if(!Array.isArray(items))throw Error("请提供作品清单 items");
-  for(const entry of input.items?[input,...items]:items){
+  if(batch && Object.hasOwn(input,"action"))throw Error("批量清单请将 action 写到对应篇目或平台目标");
+  for(const entry of batch?[input,...items]:items){
     if(!entry || entry.targets!=null && !Array.isArray(entry.targets))throw Error("请提供有效的平台清单 targets");
-    for(const v of [entry.scheduleAt,...(entry.targets??[]).map(t=>t.scheduleAt)])
-      if(v!=null && (typeof v!=="string" || !v.trim()))throw Error("预约时刻无效，立即发布请省略 scheduleAt");
+    if(entry!==input && Object.hasOwn(entry,"mode"))throw Error("mode 仅支持写在清单顶层，单篇预约请填写 scheduleAt");
+    for(const obj of [entry,...(entry.targets??[])]){
+      if(obj==null)throw Error("请提供有效的平台清单 targets");
+      if(Object.hasOwn(obj,"scheduleAt") && (typeof obj.scheduleAt!=="string" || !obj.scheduleAt.trim()))
+        throw Error("预约时刻无效，立即发布请省略 scheduleAt");
+      if(Object.hasOwn(obj,"action") && !["draft","publish","broadcast","schedule"].includes(obj.action))
+        throw Error("动作 action 无效，请填写明确动作或省略该字段");
+    }
   }
   const targets=i=>i.targets??input.targets??[];
   const scheduled=input.mode==="scheduled" || input.scheduleAt!=null ||
@@ -156,7 +164,7 @@ export async function makePlan(input,snapshot=undefined) {
         t.topics??=[];t.body??="";
         if(!t.title?.trim()||typeof t.body!=="string")throw Error(key+" 缺少视频标题或正文");
         if(["douyin","xhs"].includes(k)){
-          const missing=t.topics.filter(n=>!t.body.includes("#"+n));
+          const present=bodyTopics(t.body), missing=[...new Set(t.topics)].filter(n=>!present.has(n));
           t.body=[t.body,...missing.map(n=>"#"+n)].filter(Boolean).join(" ");
         }
         if(k==="channels")t.body=[t.title,t.topics.map(n=>"#"+n).join(" ")].filter(Boolean).join("\n");
@@ -183,6 +191,8 @@ export async function makePlan(input,snapshot=undefined) {
       const approval=at?digest({job,assets:[sig]}):photo?
         digest({mode:job.mode,targets:[compiled],title:assets.title,caption:assets.caption,signature:assets.signature,testBatch:job.testBatch,receiptDir:job.receiptDir}):
         digest({targets:[compiled],assets,durationSeconds:job.durationSeconds,testBatch:job.testBatch});
+      // Execution metadata must not change approval hashes for existing plans.
+      if(photo && k==="douyin")compiled.includeTitle=Boolean(t.includeTitle);
       const execution={tasks:[{key:taskKey,t:compiled,photo,index:0,assets,signature:sig}],approval};
       rows.push({execution,key,platform:k,type,accountId,account,at:at||null,action,job,signature:assetHash(assets),applied});
     }

@@ -48,43 +48,68 @@ def find_existing_note(vault, urls):
 
 def fetch_html(url, output, timeout):
     result = subprocess.run([
-        _find_executable('curl'), '--location', '--compressed', '--fail-with-body', '--silent', '--show-error',
+        _find_executable('curl'), '--disable', '--location', '--compressed', '--fail-with-body', '--silent', '--show-error',
         '--max-time', str(timeout), '--user-agent', USER_AGENT,
-        '--referer', 'https://mp.weixin.qq.com/', '--output', str(output), url,
+        '--referer', 'https://mp.weixin.qq.com/', '--output', str(output), '-w', '%{http_code}\n%{url_effective}', url,
     ], text=True, capture_output=True)
+    code, _, effective = result.stdout.strip().partition('\n')
     output.with_name('fetch.log').write_text(
-        f'EXIT: {result.returncode}\n{result.stdout}{result.stderr}', encoding='utf-8')
+        f'EXIT: {result.returncode}\nHTTP: {code}\n{result.stderr}', encoding='utf-8')
     kind = ''
     if result.returncode in {5, 6, 7, 28} or re.search(
         r'could not resolve host|failed to connect|operation timed out|network is unreachable',
         result.stderr, re.I,
     ):
         kind = 'network_unavailable'
-    elif result.returncode:
+    elif result.returncode or code != '200':
         kind = 'http_fetch_failed'
     elif not output.is_file() or not output.stat().st_size:
         kind = 'empty_response'
     if kind and output.exists():
         output.replace(output.with_name('rejected.html'))
-    return kind, result.stderr.strip()
+    return kind, result.stderr.strip(), effective if not kind else ""
 
 
-def _weixin_url_mismatch(input_url: str, page_url: str) -> bool:
-    if not input_url or not page_url:
-        return False
-    u1, u2 = urlsplit(input_url.strip()), urlsplit(page_url.strip())
-    if u2.hostname and not u2.hostname.lower().endswith('weixin.qq.com'):
+def _weixin_url_mismatch(input_url, page_url, fields=(), effective=''):
+    claims = {}
+    keys = ('biz', 'mid', 'idx')
+
+    def claim(key, value):
+        if not value or claims.setdefault(key, value) != value:
+            raise ValueError('文章身份缺失或冲突')
+
+    def identity(url):
+        url = (url or '').strip().replace('&amp;', '&')
+        parsed = urlsplit(url)
+        if parsed.netloc.lower() != 'mp.weixin.qq.com':
+            raise ValueError('文章域名无效')
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        if any(len(params[k]) != 1 or not params[k][0].strip() for k in ('__biz', 'mid', 'idx', 'sn') if k in params):
+            raise ValueError('文章身份参数重复或为空')
+        if 'sn' in params:
+            claim('sn', params['sn'][0])
+        return work_identity(url)
+
+    try:
+        target = identity(input_url)
+        for name, value in [('canonical', page_url), *fields]:
+            if name in (*keys, 'sn'):
+                claim(name, value)
+            else:
+                kind, *parts = identity(value)
+                for key, part in zip(keys if kind == 'weixin' else ('short',), parts):
+                    claim(key, part)
+        if target[0] == 'weixin':
+            return tuple(claims.get(k) for k in keys) != target[1:]
+        if 'short' in claims:
+            return claims['short'] != target[1]
+        return not (input_url.startswith('https://') and effective.startswith('https://')
+                    and identity(effective) in (target, identity(page_url)))
+    except ValueError:
         return True
-    m1 = re.fullmatch(r'/s/([A-Za-z0-9_-]+)', u1.path.rstrip('/'))
-    m2 = re.fullmatch(r'/s/([A-Za-z0-9_-]+)', u2.path.rstrip('/'))
-    if m1 and m2:
-        return m1.group(1) != m2.group(1)
-    q1, q2 = parse_qs(u1.query), parse_qs(u2.query)
-    shared = [k for k in ('__biz', 'mid', 'sn', 'idx') if k in q1 and k in q2]
-    return any(q1[k] != q2[k] for k in shared)
 
 
-def prepare_one(index, url, work, vault, args):
+def prepare_one(index, url, work, vault, args, refresh=False):
     item = {'index': f'{index:02d}', 'input_url': url}
     existing = find_existing_note(vault, [url])
     if existing:
@@ -102,42 +127,28 @@ def prepare_one(index, url, work, vault, args):
             raise FileNotFoundError(f'explicit HTML missing or empty: {explicit_src}')
         if explicit_src != html.resolve():
             shutil.copy2(explicit_src, html)
-    rejected = folder / 'rejected.html'
-    if html.exists():
-        data = extract(html.read_text(encoding='utf-8', errors='replace'))
-        mismatch = _weixin_url_mismatch(url, data.get('canonical_url', ''))
-        if mismatch or not data['is_article']:
-            html.replace(rejected)
-            if explicit_src is not None:
-                if mismatch:
-                    return dict(item, status='needs_chrome', canonical_url=data.get('canonical_url', ''),
-                                error='传入 HTML 的页面文章链接与目标链接不匹配，请确认保存的是同一篇文章',
-                                risk_flags=['html_url_mismatch'])
-                return dict(item, status='needs_chrome', blocked_markers=data.get('blocked_markers', []),
-                            error='页面受阻或正文不完整，请重新取得同篇完整 HTML',
-                            risk_flags=data['reasons'])
-    if not html.exists():
-        kind, error = fetch_html(url, html, args.timeout)
+    effective = ''
+    if not html.exists() or (refresh and not explicit_src):
+        kind, error, effective = fetch_html(url, html, args.timeout)
         if kind:
             return dict(item, status='needs_chrome', fetch_error_kind=kind,
                         fetch_error=error, risk_flags=['fetch_failed', kind])
-        data = extract(html.read_text(encoding='utf-8', errors='replace'))
-        if _weixin_url_mismatch(url, data.get('canonical_url', '')):
-            html.replace(rejected)
-            return dict(item, status='needs_chrome', canonical_url=data.get('canonical_url', ''),
-                        error='抓取结果链接与目标文章不匹配', risk_flags=['html_url_mismatch'])
-    valid = data.pop('is_article')
-    flags = data.pop('reasons')
+    data = extract(html.read_text(encoding='utf-8', errors='replace'))
+    canonical = data['canonical_url']
+    fields = data.pop('article_fields')
+    mismatch = _weixin_url_mismatch(url, canonical, fields, effective)
+    if mismatch or not data.pop('is_article'):
+        html.replace(folder / 'rejected.html')
+        return dict(item, status='needs_chrome', canonical_url=canonical, blocked_markers=data['blocked_markers'],
+                    error='无法确认同篇，请重新取得对应原文 HTML' if mismatch else '页面受阻或正文不完整，请重新取得同篇完整 HTML',
+                    risk_flags=['html_url_mismatch'] if mismatch else data['reasons'])
+    if effective and _weixin_url_mismatch(url, canonical, fields):
+        item['server_verified'] = True
     (folder / 'body.md').write_text(data.pop('body') + '\n', encoding='utf-8')
-    if not valid:
-        html.replace(rejected)
-    else:
-        flags += [f'missing_{key}' for key in ('account', 'author', 'published_at') if not data[key]]
-    canonical = data['canonical_url'] or url
-    existing = find_existing_note(vault, [canonical]) if valid and canonical != url else ''
-    data.update(source_title=data.pop('title'), canonical_url=canonical)
-    return dict(item, **data, status='existing' if existing else 'ready' if valid else 'needs_chrome',
-                existing_path=existing, risk_flags=flags)
+    existing = find_existing_note(vault, [canonical]) if canonical != url else ''
+    data.update(source_title=data.pop('title'), risk_flags=data.pop('reasons'), existing_path=existing)
+    data['risk_flags'] += [f'missing_{k}' for k in ('account', 'author', 'published_at') if not data[k]]
+    return dict(item, **data, status='existing' if existing else 'ready')
 
 
 def prepare_command(args):
@@ -148,8 +159,10 @@ def prepare_command(args):
     work = args.work_dir.resolve() if args.work_dir else Path(tempfile.mkdtemp(prefix='weixin-mp-collect.'))
     work.mkdir(parents=True, exist_ok=True)
     manifest_path = work / 'manifest.json'
+    refresh = set()
     if manifest_path.exists():
         old = load_json(manifest_path)
+        refresh = {int(i['index']) for i in old['items'] if i.get('server_verified')}
         vault = Path(old['vault_root'])
         if (old['input_urls'] != urls or args.vault_root and args.vault_root.resolve() != vault
                 or Path(old.get('output_dir', directory)) != directory):
@@ -168,7 +181,7 @@ def prepare_command(args):
                 manifest['items'].append(dict(index=f'{i:02d}', input_url=url, status='duplicate', duplicate_of=first[url]))
             else:
                 first[url] = f'{i:02d}'
-                futures.append(pool.submit(prepare_one, i, url, work, vault, args))
+                futures.append(pool.submit(prepare_one, i, url, work, vault, args, i in refresh))
         for future in concurrent.futures.as_completed(futures):
             manifest['items'].append(future.result())
     manifest['items'].sort(key=lambda item: int(item['index']))
@@ -259,7 +272,8 @@ def finish_command(args):
                 html = Path(item['body_path']).with_name('article.html')
                 old = extract(html.read_text(encoding='utf-8', errors='replace')) if html.is_file() else {}
                 if (not old.get('is_article') or old['body_sha256'] != item['body_sha256']
-                        or _weixin_url_mismatch(item['input_url'], old['canonical_url'])):
+                        or any(_weixin_url_mismatch(link, old['canonical_url'], old['article_fields'])
+                               for link in (item['input_url'], item.get('canonical_url')))):
                     item.update(status='needs_chrome', risk_flags=['recheck_html'])
                     continue
                 item.update(cleaning_version=CLEANING_VERSION, content_container_closed=True)

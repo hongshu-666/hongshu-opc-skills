@@ -13,6 +13,13 @@ import weixin_collect as collect
 
 
 class ArticleTests(unittest.TestCase):
+    def test_cross_link_needs_same_article(self):
+        url = 'https://mp.weixin.qq.com/s?__biz=news&mid=17&idx=2'
+        page = extract('<meta property="og:url" content="https://mp.weixin.qq.com/s/example">'
+                       '<script>var biz="news"; var mid="17"; var idx="2";</script>')
+        self.assertFalse(collect._weixin_url_mismatch(url, page['canonical_url'], page['article_fields']))
+        self.assertTrue(collect._weixin_url_mismatch(url.replace('17', '18'), page['canonical_url'], page['article_fields']))
+
     def test_personal_byline_stays_in_body(self):
         html = ('<meta property="og:title" content="阅读分享">'
                 '<meta name="author" content="张三"><span id="js_name">读书号</span>'

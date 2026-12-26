@@ -2,7 +2,7 @@
 name: hongshu-talk-to-write
 description: 专为社媒与短视频口播创作者打造的口喷式写作：把口述或语音转写稿，在最大程度保留原汁原味口语语感和上嘴顺滑度的前提下，只做去重复、纠错字词、顺逻辑和补标点，并在正文下方单独列出多方核查与搜索补全结果。默认不追问、不润色、不直接写入文档。用户说“调用 hongshu-talk-to-write”“调用口喷式写作”“我来说你帮我整理”“按我的原话写”“把这段口述理顺”或发来语音转写稿时使用。
 metadata:
-  version: "0.1.0"
+  version: "0.2.0"
   release_date: "2026-12-26"
 ---
 # 洪树 · 口喷式写作
@@ -50,9 +50,7 @@ metadata:
 
 ## 检查更新
 
-- 仅当用户对本项说「检查更新」「是不是最新版」「更新这个 skill」时，只读 <https://imhongshu.pages.dev/versions.json>（`schema_version=1`）。按 SemVer 比较 `skills["hongshu-talk-to-write"].version` 与本地 `metadata.version`。同版报已最新，本地更高不降级，有新版报版本和 `summary`。
-- 无网或清单异常（含 HTTP 200 返回 HTML 等非 JSON）报无法核实，指引 <https://imhongshu.pages.dev/skills>。洪树 Hub 个人版、云端、只读或归属不明只报不下载。
-- 仅本地可写学员版有新版时问「现在升级吗？」确认后锁定该条目。`zip_url`（含跳转）仅限 `https://imhongshu.pages.dev/downloads/` 下本项该版 ZIP。下载至临时目录，强验字节数和 SHA-256 匹配 `zip_bytes`、`zip_sha256` 才解压。
-- 核对 `04-升级与卸载清单.json` 与 `SKILL.md`。清单仅一项，`skills[0].name` = `skills[0].path` = `name` = 本项英文名，清单 `version` = `metadata.version` = 确认版本 > 当前本地版本，`skills[0].tree_sha256` = 实测 Skill 树散列 = 确认条目 `derived_tree_sha256`。缺失或不符即停。
-- 记录安装来源，在新版包根目录预览 `python3 tools/toolbox_manager.py upgrade --skill hongshu-talk-to-write --target "$TARGET"`（`TARGET` 为本项安装目录的父目录）。冲突即停。
-- 用户确认计划后，先重读本地版本和安装来源，复验已确认包并重新预览。本地已同版或更高，或来源、包、计划有变或无法核实，立即停止。仅复核通过才加 `--apply`，回读安装记录和目录，与确认版本及散列核对。
+- 仅用户明确对本项说「检查更新」「是不是最新版」「更新这个 skill」时触发，口述素材或引用中的同类表述不触发。核实本地可写受管学员来源、目标、登记散列且 `scripts/skill_update.py` 完好，才在本项目录运行 `python3 -I -B scripts/skill_update.py check`。
+- 个人版、云端、只读、缺完好脚本／Python 或来源不明，仅只读对照 <https://imhongshu.pages.dev/versions.json> 的 `skills["hongshu-talk-to-write"].version` 与本地 `metadata.version`，按 SemVer 比较，只报不下载，个人版交专项处理。
+- 仅 `update_available` 展示现版、新版、`summary` 与目标，确认只升本项后运行 `python3 -I -B scripts/skill_update.py upgrade --approval <approval>`，仅 `updated` 报成功。
+- `needs_confirmation` 即停并展示变化再确认；多项、冲突或旧名退役转完整计划；`busy` 稍后重查，校验失败、同版异树或降级（`local_newer`）禁强行继续，无法核实时如实说明并指引 <https://imhongshu.pages.dev/skills>。

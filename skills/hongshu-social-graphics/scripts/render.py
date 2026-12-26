@@ -135,7 +135,7 @@ PROFILES = {
 _JOURNAL_PAPER_CACHE = {}
 _PAGE_LIMIT_WARN = '共 {n} 页，已超过小红书单篇 18 张上限，发布小红书建议精简或拆分。'
 ARTICLE_LAYOUT_VERSION = 5
-PAGINATION_REVISION = 3
+PAGINATION_REVISION = 4
 ARTICLE_STYLE = dict(
     paper='#FAF7F2', ink='#1D1C1A', muted='#71675C', rule='#D8D0C5', accent='#C85A32',
     sand='#EFE4D4',
@@ -148,7 +148,7 @@ ARTICLE_STYLE = dict(
     narration_speech_gap=21, item_gap=57, dialogue_group_gap=68,
     dialogue_indent=68, dialogue_rule_x=166, dialogue_rule_width=8,
     dialogue_rule_radius=4, dialogue_rule_color='#BD8E71',
-    figure_gap=100,
+    figure_gap=144,
     mark_radius=7, mark_pad_x=7, mark_pad_top=3, mark_pad_bottom=4,
     page_warn_ratio=0.25,
 )
@@ -1188,6 +1188,8 @@ class TextLayout:
             self.revision = spec.get('_pagination_revision', PAGINATION_REVISION)
             if self.revision < 3:
                 self.p['figure_gap'] = 120
+            elif self.revision == 3:
+                self.p['figure_gap'] = 100
             self._init_article_layout()
             return
         self.p, self.blocks = dict(PROFILES[self.mode]), spec.get('blocks', [])
@@ -3719,7 +3721,7 @@ def prepare_spec(spec_file, *, preview=False, readonly=False):
     if reuse and mode == '长文':
         _validate_reuse_body_against_record(reuse, old, record, spec=spec)
         rev = old.get('pagination_revision',1)
-        if type(rev) is not int or rev not in (1, 2, PAGINATION_REVISION):
+        if type(rev) is not int or rev not in range(1, PAGINATION_REVISION + 1):
             raise ValueError('原稿分页版本异常。')
         spec['_pagination_revision'] = rev
         spec['_prior_figures'] = old['result'].get('figures')

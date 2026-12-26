@@ -732,4 +732,10 @@ def extract_frames(a, ff, src, start, end):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] in (["-h"], ["--help"]):
+        print("这是内部转写程序，请通过 review_materials.py --help 查看可用命令。")
+        sys.exit(0)
+    if len(sys.argv) != 4 or sys.argv[3] not in ("normal", "recover", "clip"):
+        print("内部用法：asr_env.py 媒体文件 FFmpeg路径 normal|recover|clip，请使用 review_materials.py。", file=sys.stderr)
+        sys.exit(2)
     print(json.dumps(_asr(*sys.argv[1:]), ensure_ascii=False))

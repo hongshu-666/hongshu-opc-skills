@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import datetime as dt
 import errno
 import hashlib
@@ -1435,6 +1435,10 @@ def acquisition(path: Path | str, action: str, route: str | None = None, outcome
         if route not in ("A", "B") or sum(a.get("route") == route for a in attempts) >= 2:
             raise RuntimeError("四次完整获取预算已用尽或路线参数无效")
         if attempts:
+            last = attempts[-1]
+            douyin = last.get("plain_403") or str(data.get("url", "")).startswith("https://www.douyin.com/")
+            if route == "B" and douyin and last.get("plain_403_verified") is not True:
+                raise RuntimeError("未核实普通 403 响应，暂停 B 路线")
             expected = _next_acquisition_route(attempts)
             if route != expected:
                 raise RuntimeError(f"下一次只能使用实际可用的 {expected} 路径；没有该能力则保留缺口")
@@ -1503,18 +1507,27 @@ def probe_media(path: Path, *, require_audio: bool = False, expected_duration: f
     return {"duration": dur, "streams": types}
 
 
+def _douyin_403(raw: bytes) -> str:
+    text = html.unescape(raw.decode("utf-8-sig", errors="replace"))
+    if len(raw) > 16384 or "\0" in text or "\ufffd" in text:
+        return "unknown"
+    if re.search(r"login required|sign in|access denied|unauthorized|permission denied|captcha|rate limit|too many requests|"
+                 r"付费|试看|会员|私密|风控|验证|安全|受限|拒绝|登录|频繁|已删除|video is private|members-only|"
+                 r"only the preview|supporter-only|premium members only|does not exist", " ".join(text.split()), re.I):
+        return "denied"
+    visible = re.sub(r"<[^<>]*>|\s+", "", text).lower()
+    standard = re.fullmatch(r"(?:403|forbidden|403forbidden)(?:403forbidden)?(?:(?:nginx|tengine|openresty|cdn)(?:/\d+(?:\.\d+)*)?)?", visible)
+    return "plain" if not text.strip() or standard else "unknown"
+
+
 def fetch_verified_media(urls: str | list[str], platform: str, output: Path, state_path: Path | None = None, route: str | None = "auto", timeout: int = 180, *, require_audio: bool = False, expected_duration: float | None = None, attributed_urls: set[str] | None = None, info_json: Path | None = None) -> dict:
     if platform not in PLATFORM_REFERERS:
         raise ValueError(f"platform 必须为 {sorted(PLATFORM_REFERERS)} 之一")
-    raw_list = [urls] if isinstance(urls, str) else list(urls or [])
-    candidates: list[str] = []
-    for item in raw_list:
-        u = str(item or "").strip()
-        if not u or u.startswith("blob:") or u in candidates:
-            continue
-        parsed = urlsplit(u)
-        if parsed.scheme in ("http", "https") and parsed.hostname:
-            candidates.append(u)
+    candidates = []
+    for item in [urls] if isinstance(urls, str) else urls or []:
+        url = str(item or "").strip()
+        if url not in candidates and (parsed := urlsplit(url)).scheme in ("http", "https") and parsed.hostname:
+            candidates.append(url)
     if not candidates:
         raise ValueError("仅接受完整 http/https 媒体直链（不能传空值或 blob: 地址）")
     output = Path(output).expanduser()
@@ -1526,12 +1539,9 @@ def fetch_verified_media(urls: str | list[str], platform: str, output: Path, sta
 
     if state_path is not None:
         sp = Path(state_path)
-        if not sp.is_file():
-            sp.parent.mkdir(parents=True, exist_ok=True)
-            write_json(sp, {})
         chosen_route = route
         if chosen_route in (None, "", "auto"):
-            attempts = (read_json(sp).get("acquisition") or {}).get("attempts") or []
+            attempts = ((read_json(sp).get("acquisition") or {}).get("attempts") or []) if sp.is_file() else []
             chosen_route = _next_acquisition_route(attempts, default_first="A")
             if chosen_route is None:
                 raise RuntimeError("四次完整获取预算已用尽")
@@ -1539,10 +1549,14 @@ def fetch_verified_media(urls: str | list[str], platform: str, output: Path, sta
     try:
         errors: list[str] = []
         forbidden = 0
+        douyin = platform == "douyin"
+        flags = ["--fail-with-body", "-w", "%{http_code}"] if douyin else ["--fail"]
         for candidate in candidates:
+            if douyin:
+                part.unlink(missing_ok=True)
             res = subprocess.run(
                 [
-                    executable("curl"), "--disable", "--silent", "--show-error", "--fail", "--location", "--retry", "0",
+                    executable("curl"), "--disable", "--silent", "--show-error", *flags, "--location", "--retry", "0",
                     "--connect-timeout", "15", "--max-time", str(timeout),
                     "-H", f"Referer: {PLATFORM_REFERERS[platform]}", "-H", f"Origin: {PLATFORM_ORIGINS[platform]}",
                     "-H", f"User-Agent: {USER_AGENT}", "-o", str(part), candidate,
@@ -1553,13 +1567,21 @@ def fetch_verified_media(urls: str | list[str], platform: str, output: Path, sta
                 if res.returncode == 23 or is_environment_error(RuntimeError(res.stderr or "")):
                     raise EnvironmentBlocked(f"本地目录写入或清理受限（{output.parent}）：{safe_error(RuntimeError(res.stderr.strip() or f'curl 写入失败 ({res.returncode})'))}")
                 detail = f"curl 退出码 {res.returncode}: {res.stderr.strip()}"
-                if platform == "douyin":
-                    if res.returncode == 22 and re.fullmatch(
-                            r"(?:curl: \(22\) )?(?:The requested URL returned error: |HTTP(?:/[\d.]+)? (?:Error )?)?403(?::? Forbidden)?",
-                            res.stderr.strip(), re.I):
-                        forbidden += 1
-                    elif (acquisition_denied(detail, True) or acquisition_denied(detail) or re.search(
-                            r"(?:HTTP(?:/\S+)? (?:Error )?|error: )(?:401|403|404|429)\b|rate limit|受限|验证|私密|登录|频繁", detail, re.I)):
+                if douyin:
+                    code, raw = res.stdout.strip(), b""
+                    if res.returncode == 22 and part.is_file():
+                        with part.open("rb") as stream:
+                            raw = stream.read(16385)
+                        part.unlink(missing_ok=True)
+                    if res.returncode == 22 and code == "403":
+                        reason = _douyin_403(raw)
+                        detail = f"HTTP 403 ({reason})"
+                        forbidden += reason == "plain"
+                        denied = reason == "denied"
+                    else:
+                        denied = (code in ("401", "404", "429") or acquisition_denied(detail, True) or acquisition_denied(detail)
+                                  or re.search(r"rate limit|受限|验证|私密|登录|频繁", detail, re.I))
+                    if denied:
                         if state_path is not None:
                             acquisition(state_path, "finish", outcome="denied", detail=safe_error(RuntimeError(detail)))
                         raise RuntimeError(detail)
@@ -1572,7 +1594,7 @@ def fetch_verified_media(urls: str | list[str], platform: str, output: Path, sta
                 unattr = attributed_urls is not None and candidate not in attributed_urls
                 probed = probe_media(part, require_audio=require_audio, expected_duration=expected_duration, strict_duration=unattr)
             except Exception as probe_exc:
-                if platform == "douyin" and (is_environment_error(probe_exc) or isinstance(probe_exc, OSError)):
+                if douyin and (is_environment_error(probe_exc) or isinstance(probe_exc, OSError)):
                     raise
                 errors.append(safe_error(probe_exc))
                 continue
@@ -1583,31 +1605,24 @@ def fetch_verified_media(urls: str | list[str], platform: str, output: Path, sta
             if state_path is not None:
                 acquisition(state_path, "finish", outcome="success", media=output, fetched=True, info=read_json(info_json) if info_json else None)
             return {"status": "downloaded", "media": str(output), "url_used": candidate, "bytes": output.stat().st_size, "duration": probed["duration"], "streams": probed["streams"]}
-        if platform == "douyin" and forbidden == len(candidates):
+        if douyin and forbidden == len(candidates):
             raise DirectMediaForbidden("；".join(errors))
         raise RuntimeError("；".join(errors) if errors else "全部候选直链下载失败")
     except Exception as exc:
-        if part.exists():
-            try:
-                part.unlink(missing_ok=True)
-            except PermissionError:
-                pass
-        if is_environment_error(exc) or (platform == "douyin" and isinstance(exc, OSError)):
+        with suppress(OSError if douyin else PermissionError):
+            part.unlink(missing_ok=True)
+        if is_environment_error(exc) or (douyin and isinstance(exc, OSError)):
             if state_path is not None:
-                try:
+                with suppress(Exception):
                     cancel_pending_acquisition(Path(state_path))
-                except Exception:
-                    pass
             if isinstance(exc, EnvironmentBlocked):
                 raise
             raise EnvironmentBlocked(f"本地目录写入或清理受限（{output.parent}）：{safe_error(exc)}") from None
         if state_path is not None:
-            try:
+            with suppress(Exception):
                 attempts = (read_json(state_path).get("acquisition") or {}).get("attempts") or []
                 if attempts and attempts[-1].get("outcome") == "pending":
                     acquisition(state_path, "finish", outcome="denied" if acquisition_denied(exc, unauthenticated_cli=True) else "failed", detail=safe_error(exc))
-            except Exception:
-                pass
         raise
 
 

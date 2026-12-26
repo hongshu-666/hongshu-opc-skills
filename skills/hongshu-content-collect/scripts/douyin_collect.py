@@ -69,6 +69,8 @@ def import_media(payload_path: Path, output: Path) -> dict[str, Any]:
     budget = mdata.get("acquisition") or {}
     attempts = budget.get("attempts") or []
     pending = attempts and attempts[-1].get("outcome") == "pending"
+    if any(a.get("plain_403") and a.get("plain_403_verified") is not True for a in attempts[-2:]):
+        raise RuntimeError("旧版 403 未核实响应正文，暂停导入")
     dynamic = any(key in data for key in ("work_id", "page_url", "final_url", "player_duration"))
     if dynamic and (not pending or attempts[-1].get("route") != "B" or budget.get("blocked")
                     or not mdata.get("import_target") or Path(mdata["import_target"]).resolve() != output):
@@ -431,9 +433,9 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
                     last = attempts[-1]
                     if last["outcome"] != "failed":
                         raise
-                    last["plain_403"] = True
+                    last["plain_403_verified"] = True
             if dl is None:
-                if not last.get("plain_403") or len(attempts) + bool(budget.get("visual")) >= 4:
+                if last.get("plain_403_verified") is not True or len(attempts) + bool(budget.get("visual")) >= 4:
                     raise RuntimeError("上次获取未满足切换条件或预算已尽，保留缺口")
                 obs = work / "observation.json"
                 script = work / "media.js"
@@ -447,7 +449,7 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
                                        candidate_urls=candidates, attributed_urls=sorted(attr_urls), expected_duration=expected_dur,
                                        import_target=str(media), media_script=str(script), timings=timings)
         except Exception as exc:
-            if not last.get("plain_403"):
+            if last.get("plain_403_verified") is not True:
                 result["acquisition"] = read_json(manifest).get("acquisition", {})
             if result["acquisition"].get("blocked"):
                 return record_manifest(manifest, result, status="blocked", error="平台已明确限制访问，停止获取")

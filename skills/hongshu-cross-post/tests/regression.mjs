@@ -17,7 +17,7 @@ test("已核验回执清掉历史续查动作和原因",()=>{
   assert.equal(normalizeReceipt({state:"uncertain",next:"recover"}).next,"recover");
 });
 test("抖音预约只认唯一新稿的明确状态和目标分钟",async()=>{
-  const t={platform:"douyin",media:"photo",title:"开头",scheduleAt:"2099-01-03 18:00"};
+  const t={platform:"douyin",media:"photo",includeTitle:false,title:"开头",scheduleAt:"2099-01-03 18:00"};
   function card(id,time,status="定时发布中",v2=false,extra=""){
     const stamp=(v2?"":"定时: ")+"2099年1月3日 "+time;
     return {scrollIntoViewIfNeeded:async()=>{},evaluate:async()=>v2?["","",id,id]:[id,"","",""],
@@ -29,6 +29,11 @@ test("抖音预约只认唯一新稿的明确状态和目标分钟",async()=>{
   const match=()=>locate(page,t,{baseline:["old"]});
   const hit=await match();
   assert.equal(hit.key.id,"new");assert.equal(hit.booking.minute,t.scheduleAt);
+  assert.equal(await locate(page,{...t,includeTitle:true},{}),undefined);
+  const legacy={...t,includeTitle:undefined};
+  await assert.rejects(locate(page,legacy,{}),/缺少标题模式/);
+  assert.equal((await locate(page,legacy,{key:"new"})).booking.minute,t.scheduleAt);
+  assert.equal(await locate(page,legacy,{key:"other"}),undefined);
   cards.push(card("second","18:00"));await assert.rejects(match(),/多条/);
   cards.splice(0,cards.length,card("/a.webp","18:00","定时发布",true));
   assert.equal((await match()).booking.status,"定时发布");
@@ -71,13 +76,21 @@ test("从软链调用体检仍输出环境状态",async()=>{
     const status=JSON.parse(child.stdout);assert.equal(status.ready,false);assert.ok(status.needs.length);
   }finally{await rm(dir,{force:true,recursive:true});}
 });
-test("公众号预约意图不能降为即时发表",async()=>{
+test("清单的预约或草稿意图不能降为即时发表",async()=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),"crosspost-mp-"));
   try{
     await writeFile(path.join(dir,"发布文案.txt"),"标题\n\n正文\n");
     await writeFile(path.join(dir,"01.png"),Buffer.from("89504e470d0a1a0a","hex"));
     const snap={accounts:{mp:{display:"测试号"}},preferences:{}};
     const plan=(targets,ex)=>makePlan({...ex,items:[{type:"photo",folder:dir,targets}]},snap);
+    const item=extra=>makePlan({items:[{type:"photo",folder:dir,targets:[{platform:"mp",action:null}],...extra}]},snap);
+    snap.preferences[JSON.stringify(["mp-photo","测试号"])]={action:"draft"};
+    await assert.rejects(item({}),/动作 action 无效/);
+    delete snap.preferences[JSON.stringify(["mp-photo","测试号"])];
+    await assert.rejects(item({action:"draft"}),/动作 action 无效/);
+    await assert.rejects(plan([{platform:"mp",scheduleAt:null}]),/预约时刻无效/);
+    await assert.rejects(item({mode:"scheduled",targets:["mp"]}),/mode 仅支持/);
+    await assert.rejects(plan(["mp"],{action:"draft"}),/对应篇目/);
     await assert.rejects(plan(["mp"],{mode:"scheduled"}),/预约未接入/);
     await assert.rejects(plan(["mp"],{scheduleAt:"2099-01-03 18:00"}),/预约未接入/);
     assert.equal((await plan([{platform:"mp",action:"draft"}],{scheduleAt:"2099-01-03 18:00"})).rows[0].action,"draft");

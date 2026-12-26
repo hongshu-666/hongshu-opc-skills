@@ -1,5 +1,5 @@
 import path from "node:path";
-import {config,receiptDate,normalizedDate,titleCards} from "./platforms.js";
+import {config,receiptDate,normalizedDate,titleCards,immediateStatus} from "./platforms.js";
 import {verifyFinalCovers} from "./cover-check.js";
 import {rowKey} from "./photo-receipt.js";
 import {fillCovers} from "./covers.js";
@@ -85,7 +85,12 @@ export async function baseline(page,t){
   await page.locator(config(t.platform).listCard).first().waitFor({timeout:9000}).catch(async()=>{
     await page.getByText(/暂无作品|暂无相关视频|没有找到相关笔记|一个稿件都没有|暂无稿件|暂无笔记/).filter({visible:true}).first().waitFor({timeout:4000});
   });
-  return (await titleCards(page,t.platform,t.title).allInnerTexts()).map(s=>s.match(receiptDate)?.[0]).filter(Boolean);
+  const group=titleCards(page,t.platform,t.title);
+  if(t.platform==="douyin" || t.platform==="xhs"){
+    const states=await Promise.all((await group.all()).map(row=>immediateStatus(row,t.platform)));
+    return states.map(r=>r.time).filter(Boolean);
+  }
+  return (await group.allInnerTexts()).map(s=>s.match(receiptDate)?.[0]).filter(Boolean);
 }
 export async function receipt(page,t,record,dir,expectedSeconds){
   const until=Date.now()+45000;
@@ -108,26 +113,33 @@ export async function receipt(page,t,record,dir,expectedSeconds){
     const group=titleCards(page,t.platform,t.title);
     await group.first().waitFor({timeout:2500}).catch(()=>{});
     for(const row of await group.all()){
-      const s=await row.innerText(),time=s.match(receiptDate)?.[0];
-      let status=s.match(/原创审核中|审核中|已发布|已发表|已声明原创|转码中/)?.[0];
-      if(!status && t.platform==="douyin"){
-        const pub=row.locator('[class^="creator-work-card__publish-"]:visible');
-        if(await pub.count()===1 && !await pub.locator('[data-status-tag]:visible').count())status="已发布";
-      }
+      const social=t.platform==="douyin" || t.platform==="xhs";
+      const current=social?await immediateStatus(row,t.platform):null;
+      const s=await row.innerText(),time=social?current.time:s.match(receiptDate)?.[0];
+      let status=social?undefined:s.match(/原创审核中|审核中|已发布|已发表|已声明原创|转码中/)?.[0];
       if(t.platform==="bilibili"){
         if(!s.split("\n").some(line=>line.trim()===t.title))continue;
         if(publishedTab && await publishedTab.isVisible() && await row.locator('a[href*="BV"]').count() && await row.getByText("数据",{exact:true}).isVisible())status="已发布";
         else if(!s.split("\n").some(line=>line.trim()===status))continue;
       }
-      if(!time||record.baseline.includes(time)||!status)continue;
+      if(!time||record.baseline.includes(time)||(!social && !status))continue;
       const localDate=normalizedDate(time).replace(/\s+(\d{1,2}):/,(_,h)=>"T"+h.padStart(2,"0")+":");
       const created=Date.parse(localDate),clicked=Date.parse(record.utc);
       if(!Number.isFinite(created)||created<clicked-60000||created>Date.now()+60000)continue;
       const duration=s.split("\n").map(v=>v.trim()).find(v=>/^(?:\d\d:)?\d\d:\d\d$/.test(v));
       const seconds=duration?.split(":").reduce((total,v)=>total*60+Number(v),0);
       if(t.platform!=="channels" && (!seconds || (expectedSeconds && Math.abs(seconds-expectedSeconds)>1)))continue;
+      if(social){
+        if(current.failed)throw Error(current.reason);
+        if(!current.ok)continue;
+        status=current.status;
+      }
       const proofRegion=publishedTab && status==="已发布"?publishedTab.or(row):undefined;
       const image=await capture(page,row,path.join(dir,t.platform+"-receipt.png"),proofRegion);
+      if(social){
+        const after=await immediateStatus(row,t.platform);
+        if(!after.ok || after.status!==status || after.time!==time)throw Error(after.reason||"截图后发布状态变化，仅可续查");
+      }
       const player=t.platform==="channels"?await playerReceipt(page,row,dir):undefined;
       if(expectedSeconds && player && Math.abs(player.seconds-expectedSeconds)>1)continue;
       return {key:await rowKey(row,t.platform),time,match:time,status,duration:player?.seconds??duration,image,player};

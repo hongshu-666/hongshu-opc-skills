@@ -1,5 +1,5 @@
 import path from "node:path";
-import {config,receiptDate,normalizedDate,titleCards} from "./platforms.js";
+import {config,receiptDate,normalizedDate,titleCards,immediateStatus} from "./platforms.js";
 import {capture} from "./evidence.js";
 import {actualTitle,verifyCopy,checkImages} from "./photo-form.js";
 import {fitPhotoPage,mpHome} from "./photo-entry.js";
@@ -155,10 +155,14 @@ export async function newRow(p,t,m,record){
  throw Error("列表仍未找到本批新稿，只续查回执");
 }
 export async function socialReceipt(p,t,row,dir,id){
- const text=await row.innerText(),time=text.match(receiptDate)?.[0];
- if(!time)throw Error("回执行缺发布时间");
- const status=text.match(/审核中|已发布|未通过|审核失败|已发表/)?.[0]||"作品管理已收录";
- return {key:await rowKey(row,t.platform),time,status,desktop:[await capture(p,row,path.join(dir,id+"-"+t.platform+"-receipt.png"))]};
+ const before=await immediateStatus(row,t.platform);
+ if(!before.ok)throw Error(before.reason);
+ const key=await rowKey(row,t.platform);
+ const proof=await capture(p,row,path.join(dir,id+"-"+t.platform+"-receipt.png"));
+ const after=await immediateStatus(row,t.platform);
+ if(!after.ok || after.status!==before.status || after.time!==before.time || await rowKey(row,t.platform)!==key)
+   throw Error(after.reason||"截图后作品或发布状态变化，仅可续查");
+ return {key,time:before.time,status:before.status,desktop:[proof]};
 }
 export async function mpReceipt(p,t,m,row,dir,id){
  const card=await draftCard(row);

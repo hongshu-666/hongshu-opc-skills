@@ -2,7 +2,7 @@
 name: hongshu-social-graphics
 description: 一键生成适合小红书、小绿书和抖音的图文。支持图片拼接、长文连续阅读与暖米纸排版，提供朋友圈、字幕、备忘录、长文、刊物五种版式。
 metadata:
-  version: "0.26.0"
+  version: "0.26.2"
   release_date: "2026-12-26"
   edition: "student"
 ---

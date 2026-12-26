@@ -2,7 +2,7 @@
 name: hongshu-account-analysis
 description: 拆解用户指定的单个公开账号或对标账号，结合主页、作品清单、完整内容及产品评价，分析内容、产品、人群与人设。需新采集时调用 hongshu-content-collect；不承担批量找号、多个账号横向比较或替用户确定自身定位。
 metadata:
-  version: "0.1.0"
+  version: "0.2.0"
   release_date: "2026-12-26"
   short-description: 研究指定账号的内容主题、目标人群、人设与信任，以及公开产品和变现路径。需采集时请先安装 hongshu-content-collect；已有材料可先分析其支持的部分。
 ---
@@ -69,8 +69,6 @@ metadata:
 
 ## 检查更新
 
-- 用户问“检查更新”“是不是最新版”“更新这个 skill”时，只读获取[版本清单](https://imhongshu.pages.dev/versions.json)，核验 `schema_version=1` 后取 `skills["hongshu-account-analysis"]`。离线、受限、HTTP 200 返回 HTML 等非 JSON、字段缺失或无效时，告知无法核实，指引[技能页](https://imhongshu.pages.dev/skills)并停止。
-- 按 SemVer 逐段用数字比较条目 `version` 与本地 `metadata.version`。相同告知已最新，本地更高不降级。按安装来源与登记判断，洪树 Hub 受管个人版、云端或只读环境及归属不清时仅查版本，禁止下载或升级。
-- 仅可写的本地学员版有新版时展示版本和 `summary`，先问是否现在升级。锁定用户确认的条目，`zip_url` 只接受 `https://imhongshu.pages.dev/downloads/hongshu-account-analysis-<version>.zip` 对应文件，拒绝重定向。下载到临时目录，字节数和 SHA-256 分别匹配 `zip_bytes`、`zip_sha256` 才安全解压。
-- 运行包内代码前核对 `04-升级与卸载清单.json`。唯一技能的 `name`、`path` 和包内 SKILL.md 的 `name` 均须为 `hongshu-account-analysis`。清单 `version` = 包内 `metadata.version` = 确认版本，且严格高于本地版本。按相对 POSIX 路径排序，将各行“路径 + Tab + 文件 SHA-256”用 LF 连接（无末尾换行），对 UTF-8 字节取 SHA-256 复算技能目录树散列，须等于清单 `skills[0].tree_sha256` 和确认条目的 `derived_tree_sha256`。任一缺失或不符即停。
-- 全部通过才在新版包根目录预览 `python3 tools/toolbox_manager.py upgrade --skill hongshu-account-analysis --target "$TARGET"`（TARGET 为当前 Agent 的用户级 skills 目录）。有冲突即停。展示计划，获准后复核包和本地版本，未变才给原命令加 `--apply`，回读版本、安装记录与目录散列。
+- 仅在用户主动询问本 Skill 版本或升级时检查。确认属可写受管学员安装且本目录存在 `scripts/skill_update.py` 时，先运行 `python3 -I -B scripts/skill_update.py check`；仅返回 `update_available` 时展示当前版本、新版本、`summary` 与目标路径，经用户确认只升本项后运行 `python3 -I -B scripts/skill_update.py upgrade --approval <check 返回的 approval>`，仅返回 `updated` 时报告成功。
+- 个人版、云端、只读、缺少 `scripts/skill_update.py` 或来源不明时，仅只读核对[版本清单](https://imhongshu.pages.dev/versions.json)的 `skills["hongshu-account-analysis"].version` 与本地版本，无法核实时如实告知并指引[技能页](https://imhongshu.pages.dev/skills)，禁止下载或覆盖（个人版交专项处理）。
+- 返回 `needs_confirmation`、计划变化、冲突、多项变更或旧名退役时立即停止，展示变化并转二次确认（复杂迁移按完整包协议）；`busy` 稍后重查，`unverified`、`blocked`、同版异树或 `local_newer` 不得强行覆盖或降级。

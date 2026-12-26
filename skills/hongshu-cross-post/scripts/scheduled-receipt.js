@@ -1,6 +1,6 @@
 import path from "node:path";
 import {capture} from "./evidence.js";
-import {config,normalizedDate,titleCards} from "./platforms.js";
+import {config,normalizedDate,titleCards,statusAreas,statusConflict} from "./platforms.js";
 import {digest} from "./material.js";
 import {accountVerifier} from "./account.js";
 
@@ -28,7 +28,7 @@ async function identity(r,t) {
   });
   const id=data[0]||data[1].match(/(?:BV[a-zA-Z0-9]+|(?:item_id|aweme_id|objectId|note_id|noteId)=[\w-]+|(?:explore|discovery\/item|video)\/[\w-]+)/)?.[0];
   if(id)return {id,kind:"platform"};
-  const cover=untitledPhoto(t)?data[3]:data[2];
+  const cover=untitledPhoto(t)?data[3]:unknownMode(t)?data[3]||data[2]:data[2];
   if(!cover)return null;
   const legacyId=data[2] && data[2]!==cover ? digest([t.platform,t.title,data[2]]) : null;
   return {id:digest([t.platform,t.title,cover]),kind:"title-and-thumbnail",legacyId};
@@ -43,15 +43,10 @@ export async function beforeSubmission(p,t) {
   }
   return items;
 }
-function untitledPhoto(t){return t.platform==="douyin" && t.media==="photo" && !t.includeTitle;}
+function untitledPhoto(t){return t.platform==="douyin" && t.media==="photo" && t.includeTitle===false;}
+function unknownMode(t){return t.platform==="douyin" && t.media==="photo" && typeof t.includeTitle!=="boolean";}
 
 // Only the status block can prove a booking. Read state and time in one DOM snapshot.
-const areas={
-  douyin:'[class^="creator-work-card__publish-"],[class^="info-op-left-"]',
-  xhs:'.note-card__row--time',
-  bilibili:'.article-status,.article-state,.article-card__status,.schedule-time',
-  channels:'.post-feed-status,.post-status,.publish-time,.post-feed-time'
-};
 const scheduled={
   douyin:/^(定时发布中|定时发布|待定时发布|预约发布)$/,
   xhs:/^定时发布$/,
@@ -60,7 +55,7 @@ const scheduled={
 };
 async function bookingEvidence(card,t){
   const k=t.platform;
-  const blocks=await card.locator(areas[k]).evaluateAll((nodes,platform)=>{
+  const blocks=await card.locator(statusAreas[k]).evaluateAll((nodes,platform)=>{
     const visible=e=>e.getClientRects().length && e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
     return nodes.filter(visible).map(el=>{
       const texts=sel=>[...el.querySelectorAll(sel)].filter(visible).map(e=>e.innerText.trim());
@@ -77,7 +72,7 @@ async function bookingEvidence(card,t){
       return {text,states:match?[match[1]]:[],times:match?[match[2]]:[]};
     });
   },k);
-  const failed=blocks.map(b=>b.text).join(" ").replace(/\s+/g,"").match(/(?:发布|发表|预约|审核|投稿|提交|定时|转码)(?:失败|未通过|不通过|不成功|被拒)|未通过审核|已退回|已驳回|已取消|已撤回|已下架/);
+  const failed=blocks.map(b=>b.text).join(" ").replace(/\s+/g,"").match(statusConflict);
   if(failed)return {reason:"后台显示"+failed[0]+"，预约未核实",failed:true};
   if(blocks.length!==1)return {reason:"未找到唯一的预约状态区"};
   const {text,states,times}=blocks[0];
@@ -97,13 +92,14 @@ async function bookingEvidence(card,t){
   return {booking:{status:states[0],minute}};
 }
 export async function locate(p,t,record,requireKey=false) {
-  const hits=[];
-  for(const r of await matches(p,t).all()){
-    const untitled=untitledPhoto(t);
+  const hits=[],byId=unknownMode(t),untitled=untitledPhoto(t);
+  if(byId && !record.key)throw Error("记录缺少标题模式且尚无作品编号，请用原批次号 query --batch 核对");
+  const rows=byId?p.locator(config(t.platform).listCard).filter({visible:true}):matches(p,t);
+  for(const r of await rows.all()){
     if(t.platform==="xhs"){
       const titles=await r.locator(".note-card__title:visible").allInnerTexts();
       if(titles.length!==1 || titles[0].trim()!==t.title)continue;
-    }else{
+    }else if(!byId){
       const dy=t.platform==="douyin";
       const captions=dy?await r.locator('[class^="info-title-text-"]:visible,[class^="creator-work-card__title-"]:visible').allInnerTexts():[];
       if(captions.length>1 || (untitled && !captions.length))throw Error("作品卡片未显示唯一的正文预览");
@@ -111,10 +107,10 @@ export async function locate(p,t,record,requireKey=false) {
         const outside=n=>n.matches(area) ? "" : n.querySelector(area)
           ? [...n.children].map(outside).join("\n") : n.innerText;
         return outside(e);
-      },areas[t.platform]);
+      },statusAreas[t.platform]);
       const lines=text.split("\n").map(s=>s.trim());
       if(untitled ? !text.trimStart().startsWith(t.title) : !lines.some(line=>line===t.title ||
-        line.startsWith(t.title+" #") || line.startsWith(t.title+"#") || dy && line.startsWith(t.title+"。"+(t.captionPrefix||""))))continue;
+        line.startsWith(t.title+" #") || line.startsWith(t.title+"#") || dy && t.captionPrefix?.trim() && line.startsWith(t.title+"。"+t.captionPrefix)))continue;
     }
     const key=await identity(r,t);
     if(!key && (requireKey||untitled))throw Error("同题作品的封面标识仍未加载，不能判作已清理");
@@ -122,7 +118,7 @@ export async function locate(p,t,record,requireKey=false) {
     if(record.key && record.key!==key.id && record.key!==key.legacyId)continue;
     const evidence=await bookingEvidence(r,t);
     if(evidence.otherMinute && !record.key)continue;
-    hits.push({r,key,...evidence});
+    hits.push({r,key,matchedLegacy:!!record.key && record.key===key.legacyId,...evidence});
   }
   if(hits.length>1)throw Error("有多条同题新稿，保留记录核对");
   return hits[0];
@@ -151,7 +147,8 @@ async function searchNew(p,t,record) {
 // Recheck after taking a screenshot or reading the card for query.
 export async function confirmBooking(hit,t){
   if(!hit.booking)return {reason:hit.reason};
-  if((await identity(hit.r,t))?.id!==hit.key.id)return {reason:"核对时作品标识变化"};
+  const current=await identity(hit.r,t);
+  if(current?.id!==hit.key.id || hit.matchedLegacy && current.legacyId!==hit.key.legacyId)return {reason:"核对时作品标识变化"};
   return bookingEvidence(hit.r,t);
 }
 export async function bookedReceipt(p,t,record,dir,name) {

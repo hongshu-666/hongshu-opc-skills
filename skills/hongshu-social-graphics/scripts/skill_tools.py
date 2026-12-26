@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import re
+import ssl
 import stat
 import subprocess
 import sys
@@ -15,7 +16,7 @@ import zipfile
 from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
-from urllib.request import HTTPRedirectHandler, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
 
 NAME = 'hongshu-social-graphics'
 ROOT = Path(__file__).resolve().parents[1]
@@ -130,7 +131,23 @@ def info(local):
     return result
 
 
-def allow_url(url, kind):
+def ssl_context():
+    ctx = ssl.create_default_context()
+    if (sys.platform == 'darwin'
+            and not (os.environ.get('SSL_CERT_FILE') or os.environ.get('SSL_CERT_DIR'))
+            and ctx.cert_store_stats().get('x509_ca', 0) == 0):
+        paths = ssl.get_default_verify_paths()
+        if paths.cafile is None and paths.capath is None and os.path.isfile('/etc/ssl/cert.pem'):
+            try:
+                alt = ssl.create_default_context(cafile='/etc/ssl/cert.pem')
+            except OSError:
+                return ctx
+            if alt.cert_store_stats().get('x509_ca', 0) > 0:
+                return alt
+    return ctx
+
+
+def allow_url(url, kind, expected=None):
     require(isinstance(url,str) and not re.search(r'[\x00-\x20\x7f\\]',url), '下载地址无效。')
     u = urlsplit(url)
     require(u.scheme=='https' and not u.username and not u.password, '仅支持 HTTPS。')
@@ -142,20 +159,21 @@ def allow_url(url, kind):
                 and not u.fragment and not u.query and path.startswith('/downloads/')
                 and not re.search(r'[%\\\x00-\x1f\x7f]',path)
                 and all(part not in ('','.','..') for part in path.split('/')[2:]), '仅支持本站 downloads 目录。')
+        require(isinstance(expected,str) and url==expected, '单包地址与当前技能版本不符。')
     else:
         require(u.netloc in ('mirrors.tuna.tsinghua.edu.cn','raw.githubusercontent.com'), '字体来源不符。')
 
 
-def fetch(url, kind, limit):
+def fetch(url, kind, limit, expected=None):
     class Redirect(HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
-            allow_url(newurl, kind)
+            allow_url(newurl, kind, expected)
             return super().redirect_request(req, fp, code, msg, headers, newurl)
-    allow_url(url, kind)
-    opener = build_opener(Redirect())
+    allow_url(url, kind, expected)
+    opener = build_opener(HTTPSHandler(context=ssl_context()), Redirect())
     opener.addheaders = [('User-Agent', NAME+'/1'), ('Accept','application/json' if kind=='index' else '*/*')]
     with opener.open(url,timeout=5 if kind=='index' else 30) as res:
-        allow_url(res.geturl(),kind)
+        allow_url(res.geturl(),kind,expected)
         require(res.status==200, '服务器未返回完整文件。')
         raw = res.read(limit+1)
         require(0 < len(raw) <= limit, '下载大小异常。')
@@ -174,6 +192,7 @@ def parse(raw):
 
 def release():
     index = parse(fetch(INDEX,'index',2_000_000))
+    require(isinstance(index,dict) and type(index.get('schema_version')) is int and index['schema_version']==1, '版本清单格式版本不符。')
     version(index['bundle_version'])
     stamp = index['generated_at']
     require(isinstance(stamp,str) and re.match(r'^\d{4}-\d\d-\d\d[T ]\d\d:\d\d', stamp),'生成时间无效。')
@@ -188,7 +207,7 @@ def release():
     for key in ('zip_sha256','derived_tree_sha256'):
         require(re.fullmatch(HEX,entry[key]),'版本散列无效。')
         entry[key] = entry[key].lower()
-    allow_url(entry['zip_url'],'zip')
+    allow_url(entry['zip_url'],'zip',f"{SITE}downloads/{NAME}-{entry['version']}.zip")
     return entry
 
 
@@ -285,7 +304,7 @@ def apply_update(local, token):
     require(checked.get('approval')==token and version(entry['version'])>version(local['version']),
             '批准条目已变化或并非更高版本，请重新检查。')
     with tempfile.TemporaryDirectory(prefix='sg-update-') as work:
-        raw = fetch(entry['zip_url'],'zip',entry['zip_bytes'])
+        raw = fetch(entry['zip_url'],'zip',entry['zip_bytes'],f"{SITE}downloads/{NAME}-{entry['version']}.zip")
         require(len(raw)==entry['zip_bytes'] and sha(raw)==entry['zip_sha256'],'单包大小或散列不符。')
         bundle = extract(raw,Path(work).resolve())
         verify_bundle(bundle,entry,local)

@@ -3,13 +3,20 @@ name: hongshu-content-collect
 description: 采集抖音、B站、小红书作品清单与视频图文，录入微信公众号文章，交付 Markdown。所有账号分析与拆解均交 hongshu-account-analysis。不遍历公众号账号，不采B站专栏动态。
 metadata:
   short-description: 把视频、图文和文章整理成文字资料，批量保存到你指定的位置。支持抖音、B站、小红书和微信公众号，方便后续阅读、学习和内容研究。
-  version: "0.15.1"
+  version: "0.16.0"
+  release_date: "2026-12-26"
+  edition: "student"
   origin: hongshu
 ---
 
 # 洪树 · 一键采集
 
 本目录为 `SKILL_DIR`。只按本次指定链接、范围和交付目录采集。「刚才的清单」沿用同批，链接用途不明先问。所有账号分析与拆解均交 `hongshu-account-analysis`。
+
+- 仅用户主动询问时检查本项更新，跳过采集环境检查。先核实受管学员来源、目标与登记散列，客户端完好才在本目录运行 `python3 -I -B scripts/skill_update.py check`。
+- 个人版、未登记、只读或缺客户端时，仅只读对照 [版本清单](https://imhongshu.pages.dev/versions.json) 的 `skills["hongshu-content-collect"].version` 与本地版本，无法核实如实说明；个人版交专项处理，禁止下载覆盖。
+- 仅 `update_available` 展示当前版本、新版本、更新摘要与目标，确认只升本项后运行 `python3 -I -B scripts/skill_update.py upgrade --approval <本次 approval>`，仅返回 `updated` 报成功。
+- `needs_confirmation` 时停止，计划变化重新确认，多项、冲突或旧名退役转完整安装计划；忙时稍后重查，校验失败、同版异树或降级不得强行继续。
 
 ## 1. 开工与授权
 

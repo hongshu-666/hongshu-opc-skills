@@ -2,14 +2,20 @@ import {bindChannelTopics} from "./channels.js";
 import {biliDeclaration,originalSwitch,validateChoices} from "./original.js";
 import {find, readText, displayText} from "./page.js";
 
+// Consume URLs as a whole. Adjacent hashtags share one boundary before the first #.
+function topicParts(text) {
+  return text.split(/(https?:\/\/\S+|(?<![\p{L}\p{N}\p{M}_/#])(?:#[^\s#，。！？、；：,.!?;:（）【】《》]+(?:\.[^\s#，。！？、；：,.!?;:（）【】《》]+)*)+)/giu)
+    .flatMap((s,i)=>i%2 && s.startsWith("#")?s.slice(1).split("#").map(name=>({name,s:"#"+name})):[{s}]);
+}
+export function bodyTopics(text){
+  return new Set(topicParts(text).map(part=>part.name).filter(Boolean));
+}
 async function typeRichText(page, ed, body, names, pick) {
-  const esc = n => n.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
-  const re = new RegExp("(#(?:" + names.slice().sort((a,b) => b.length - a.length).map(esc).join("|") + "))", "g");
-  for (const s of body.split(re)) {
+  for (const {s,name} of topicParts(body)) {
     if (!s) continue;
-    if (s[0] === "#" && names.includes(s.slice(1))) {
+    if (name && names.includes(name)) {
       await ed.pressSequentially("#");
-      await page.keyboard.insertText(s.slice(1));
+      await page.keyboard.insertText(name);
       await pick(s);
     } else {
       const lines = s.split("\n");
@@ -76,7 +82,8 @@ async function bindTopics(page, body, topics, verifyOnly=false) {
   const ed=page.locator('.tiptap[contenteditable=true]');
   if (!Array.isArray(topics) || !topics.length) throw Error("请列明正文中须绑定的话题，名称不含 #");
   const names=[...new Set(topics)];
-  for (const name of names) if (!name || !body.includes("#"+name)) throw Error("请核对正文与话题名");
+  const present=bodyTopics(body);
+  for (const name of names) if (!present.has(name)) throw Error("请核对正文与话题名");
   if (!verifyOnly) {
     await ed.fill("");
     await typeRichText(page, ed, body, names, async s => {
@@ -97,8 +104,9 @@ function topicNames(t) {
   if(!Array.isArray(t.topics) || !t.topics.every(n=>typeof n==="string" && n.trim()===n && n && !n.startsWith("#")))
     throw Error("本平台的话题/标签需要逐项列明，无话题用空数组");
   const names=[...new Set(t.topics)];
-  if(t.platform!=="bilibili") for(const m of t.body.matchAll(/(?:^|\s)#([^\s#，。！？、]+)/gu))
-    if(!names.includes(m[1]))throw Error("正文中有未核对的话题 "+m[1]);
+  const actual=t.platform==="channels" ? Array.from(t.body.matchAll(/(?:^|\s)#([^\s#，。！？、]+)/gu),m=>m[1])
+    : t.platform==="bilibili" ? [] : bodyTopics(t.body);
+  for(const name of actual)if(!names.includes(name))throw Error("正文中有未核对的话题 "+name);
   return names;
 }
 export const douyinBody='.editor-comp-publish[contenteditable=true]';

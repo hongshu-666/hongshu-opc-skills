@@ -9,7 +9,7 @@ from html.parser import HTMLParser
 from typing import Any
 from zoneinfo import ZoneInfo
 
-CLEANING_VERSION = 9
+CLEANING_VERSION = 10
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 BLOCK_TAGS = {"article", "blockquote", "div", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6", "li", "p", "section", "table", "td", "th", "tr", "ul", "ol"}
 CAPTURE_IDS = {"activity-name": "title", "js_name": "account", "js_author_name": "author", "publish_time": "published_at"}
@@ -45,6 +45,7 @@ INVALID_AUTHOR_PATTERNS = (re.compile(r"点这里关注"), re.compile(r"点击�
 class WeixinHTMLParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
+        self.scope, self.article_fields = [], []
         self.meta: dict[str, str] = {}
         self.fields: dict[str, list[str]] = {"title": [], "account": [], "author": [], "published_at": []}
         self.capture_field: str | None = None
@@ -60,10 +61,16 @@ class WeixinHTMLParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
         attr = {key.lower(): value or "" for key, value in attrs}
+        if not self.scope and not self.content_container_found and tag == "link" and "canonical" in attr.get("rel", "").lower().split() and (href := attr.get("href", "").strip()):
+            self.article_fields.append(("canonical", href))
+        if tag not in VOID_TAGS and tag not in ("html", "head"):
+            self.scope.append(tag)
         if tag == "meta":
             meta_key = attr.get("property") or attr.get("name") or attr.get("itemprop")
             key = meta_key.lower() if meta_key else ""
             content = attr.get("content", "").strip()
+            if content and not self.scope and not self.content_container_found and key in ("og:url", "twitter:url"):
+                self.article_fields.append((key, content))
             if key and content and key not in self.meta:
                 self.meta[key] = content
 
@@ -98,6 +105,8 @@ class WeixinHTMLParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
+        if self.scope and self.scope[-1] == tag:
+            self.scope.pop()
         if self.capture_field is not None:
             self.capture_depth -= 1
             if self.capture_depth <= 0:
@@ -117,6 +126,13 @@ class WeixinHTMLParser(HTMLParser):
             self.content_container_closed = not self.invalid_content
 
     def handle_data(self, data: str) -> None:
+        if self.scope in (["script"], ["body", "script"]) and not self.in_content:
+            pattern = r"""(?m)(?:^|;)[ \t]*(?:(?:var|let|const)\s+|window\.)?(msg_link|short_url|biz|mid|idx|sn)\s*=\s*(?:(["'])([^"'\n]+)\2|(\d+))(?=[ \t]*(?:[;,]|\|\||$))"""
+            for match in re.finditer(pattern, data):
+                if data.count("{", 0, match.start()) != data.count("}", 0, match.start()):
+                    continue
+                key, _, value, number = match.groups()
+                self.article_fields.append((key, (value or number).replace("\\x26", "&").replace("\\/", "/")))
         if self.capture_field is not None:
             self.fields[self.capture_field].append(data)
         if self.in_content and not self.skip_depth:
@@ -284,7 +300,8 @@ def extract(html: str) -> dict[str, Any]:
     author = first_nonempty(parser.meta.get("author"), "".join(parser.fields["author"]), regex_value(html, (r"\bauthor\s*[:=]\s*[\"']([^\"']+)[\"']", r"\bauthor_name\s*[:=]\s*[\"']([^\"']+)[\"']")))
     published_at = normalize_date(first_nonempty(parser.meta.get("article:published_time"), parser.meta.get("publishdate"), "".join(parser.fields["published_at"])), html)
     raw_body, body, sources, removed_lines = normalize_body("".join(parser.body_parts), title, author)
-    canonical_url = first_nonempty(parser.meta.get("og:url"), parser.meta.get("twitter:url"), regex_value(html, (r"\bmsg_link\s*=\s*[\"']([^\"']+)[\"']",)))
+    links = dict(parser.article_fields)
+    canonical_url = first_nonempty(*(links.get(k) for k in ("og:url", "twitter:url", "msg_link", "canonical", "short_url")))
 
     blocked_hits = [m for m in BLOCKED_MARKERS if m in html]
     raw_metrics, clean_metrics = body_metrics(raw_body), body_metrics(body)
@@ -308,7 +325,7 @@ def extract(html: str) -> dict[str, Any]:
         "is_article": not reasons, "reasons": reasons, "blocked_markers": blocked_hits,
         "title": title, "account": account, "author": clean_author(author, account),
         "published_at": published_at, "source": sources[0] if sources else "", "source_candidates": sources,
-        "canonical_url": canonical_url, "body": body,
+        "canonical_url": canonical_url, "article_fields": parser.article_fields, "body": body,
         "raw_body_character_count": raw_metrics["character_count"], "raw_body_paragraph_count": raw_metrics["paragraph_count"],
         "raw_body_sha256": raw_metrics["sha256"], "body_character_count": clean_metrics["character_count"],
         "body_paragraph_count": clean_metrics["paragraph_count"], "body_sha256": clean_metrics["sha256"],

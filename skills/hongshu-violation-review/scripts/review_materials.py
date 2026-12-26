@@ -5,38 +5,55 @@ import os
 import re
 import sys
 import tempfile
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-CLOCK = r"(?:\d+:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?"
+CLOCK = r"(?a:(?:\d+:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)"
+TIME_ERROR = "时间无效或超出范围，请用半角秒数或时间码，例如 18.5、09:30、00:09:30"
+ENCODING_ERROR = "文件不是有效的 UTF-8 编码，请先转为 UTF-8 后重试"
 RANGE = re.compile(rf"({CLOCK})\s*-->\s*({CLOCK})(?:\s+.*)?")
 TOKEN = rf"(?:\[{CLOCK}\]|\({CLOCK}\)|【{CLOCK}】|{CLOCK})"
 LINE = re.compile(
     rf"^\s*(?:[-*]\s+)?(?:(说话人\s*\d+)\s+)?({TOKEN})"
-    rf"(?:\s*(?:-->|[-–—~])\s*({TOKEN}))?"
+    rf"(?:\s*(-->|[-–—~])\s*({TOKEN}))?"
     r"(?:\s*(?:[：|，]|[:,](?!\d))\s*|\s+|(?<=[\])】])|$)(.*)$"
 )
 
 
 def ms(value):
-    parts = str(value).replace(",",".").split(":")
-    if len(parts)>1 and not re.fullmatch(CLOCK,str(value)):
-        raise ValueError("无效时间码")
-    value = Decimal(parts[-1])
-    if not value.is_finite() or value<0 or (len(parts)>1 and value>=60):
-        raise ValueError("无效秒数")
-    if len(parts)==3 and int(parts[1])>=60:
-        raise ValueError("无效分钟")
-    for i,n in enumerate(reversed(parts[:-1]),1):
-        value += int(n)*60**i
-    return int(value*1000)
+    raw = str(value)
+    if not re.fullmatch(rf"{CLOCK}|\d+(?:[.,]\d+)?", raw, re.ASCII):
+        raise ValueError(TIME_ERROR)
+    parts = raw.replace(",",".").split(":")
+    try:
+        value = Decimal(parts[-1])
+        if (len(parts)>1 and value>=60) or (len(parts)==3 and int(parts[1])>=60):
+            raise ValueError(TIME_ERROR)
+        for i,n in enumerate(reversed(parts[:-1]),1):
+            value += int(n)*60**i
+        if value >= Decimal(2**63)/1000:  # 有符号 64 位毫秒
+            raise ValueError(TIME_ERROR)
+        return int(value*1000)
+    except (InvalidOperation, OverflowError, ValueError):
+        raise ValueError(TIME_ERROR) from None
 
 
 def seconds(value):
     try:
         return ms(value.strip())/1000
-    except (InvalidOperation, OverflowError, ValueError):
-        raise argparse.ArgumentTypeError("请用秒数、分秒或时分秒") from None
+    except ValueError:
+        raise argparse.ArgumentTypeError(TIME_ERROR) from None
+
+
+def visible_text(text, markup=False):
+    """只判断是否有正文，不改写引文。"""
+    if markup:
+        text = re.sub(r"</?(?:i|b|u|s|font|ruby|rt|c|v|lang|br)(?:\.[^.\s<>/]+)*(?:\s+[^<>]*)?/?>",
+                      "", text, flags=re.I)
+    else:
+        text = re.sub(r"^说话人\s*\d+\s*[:：]?", "", text)
+    return any(not c.isspace() and unicodedata.category(c) not in ("Cf","Cc") for c in text)
 
 
 def read_cues(path):
@@ -74,34 +91,39 @@ def read_cues(path):
             if ext==".vtt" and (re.match(r"NOTE(?:[ \t]|$)",lines[0]) or
                                 (lines[0] in ("STYLE","REGION") and "-->" not in block)):
                 continue
-            if not RANGE.fullmatch(lines[0]) and (lines[0].isdigit() or ext==".vtt"):
+            if not RANGE.fullmatch(lines[0].strip()) and (lines[0].isdigit() or ext==".vtt"):
                 lines.pop(0)
             match = RANGE.fullmatch(lines[0].strip()) if lines else None
-            if not match or any("-->" in s for s in lines[1:]):
+            if not match or any("-->" in s if ext==".vtt" else RANGE.fullmatch(s.strip()) for s in lines[1:]):
                 raise ValueError("字幕块格式错误")
-            if len(lines)==1:
+            text = "\n".join(lines[1:])
+            if not visible_text(text, markup=True):
                 raise ValueError(f"字幕块缺少正文，请核对原件：{lines[0]}")
-            add(*match.groups(),"\n".join(lines[1:]),lines[0])
+            add(*match.groups(),text,lines[0])
     elif ext in (".txt",".md"):
-        hours = False
+        hours = has_bare_range = False
         for number,line in enumerate(raw.splitlines(),1):
             match = LINE.match(line)
             if match:
-                speaker, token, right, text = match.groups()
+                speaker, token, sep, right, text = match.groups()
                 left = token.strip("[]()【】")
-                if hours and token==left and left.count(":")==1 and not (speaker or right):
-                    # 裸分秒也可能是正文时钟。保留原行，核实前不改变窗口边界。
+                raw_timing = line[match.start(2):match.end(4 if right else 2)]
+                bare = not speaker and token==left and left.count(":")==1
+                bare_range = (bare and sep in ("-","–","—","~") and
+                              all(re.fullmatch(r"\d{1,2}:\d{2}", t, re.ASCII) for t in (token,right)))
+                if cues and ((hours and bare and not right) or (bare_range and (hours or not has_bare_range))):
+                    # 与已建立的时间格式不一致，核实前不推进时间轴。
                     prev = cues[-1]
-                    prev.setdefault("ambiguous_lines",[]).append(dict(line=number,timecode=left))
+                    prev.setdefault("ambiguous_lines",[]).append(dict(line=number,timecode=raw_timing))
                     prev["text"] += "\n"+line
                     kind = "可能时间倒退或归零" if ms(left)<prev["start_ms"] else "可能另起一条字幕"
-                    print(f"第{number}行 {left} 暂附第{prev['cue']}句，{kind}，请核实是时间戳还是正文时钟",file=sys.stderr)
+                    print(f"第{number}行 {raw_timing} 暂附第{prev['cue']}句，{kind}，请核实是时间戳还是正文时钟",file=sys.stderr)
                     continue
-                hours |= left.count(":")==2
                 if speaker:
                     text = speaker+" "+text
-                add(left,right and right.strip("[]()【】"),text,
-                    line[match.start(2):match.end(3 if right else 2)])
+                add(left,right and right.strip("[]()【】"),text,raw_timing)
+                hours |= left.count(":")==2
+                has_bare_range |= bare_range
                 continue
             if line.strip() and cues:
                 cues[-1]["text"] += "\n"+line.strip()
@@ -109,7 +131,7 @@ def read_cues(path):
             raise ValueError("未识别带时间戳文本")
     else:
         raise ValueError("支持 SRT/VTT/TXT/MD")
-    if not cues or any(not c["text"].strip() for c in cues):
+    if not cues or (ext in (".txt",".md") and any(not visible_text(c["text"]) for c in cues)):
         raise ValueError("缺少有效字幕正文")
     return cues
 
@@ -197,6 +219,8 @@ def config(a):
                 json.dump(values,f,ensure_ascii=False)
             Path(f.name).replace(path)
         return dict(status="ok",invalid=invalid,**values)
+    except UnicodeDecodeError:
+        return dict(status="degraded",saved=False,reason=ENCODING_ERROR,invalid=invalid)
     except (OSError,ValueError,RuntimeError) as e:
         return dict(status="degraded",saved=False,reason=str(e),invalid=invalid)
 
@@ -243,7 +267,7 @@ def main():
         elif a.command=="count":
             if a.limit is not None and a.limit<=0:
                 raise ValueError("上限须为正整数")
-            n = len(a.file.read_bytes().decode("utf-8"))
+            n = len(a.file.read_bytes().decode("utf-8-sig"))
             result = dict(characters=n,limit=a.limit,within_limit=None if a.limit is None else n<=a.limit)
         elif a.command=="config":
             result = config(a)
@@ -251,6 +275,8 @@ def main():
             sys.dont_write_bytecode = True
             import asr_env
             result = asr_env.environment(a) if a.command=="env" else asr_env.media(a)
+    except UnicodeDecodeError:
+        parser.exit(2,f"材料或环境错误：{ENCODING_ERROR}\n")
     except (ValueError,RuntimeError,OSError,InvalidOperation,OverflowError) as e:
         parser.exit(2,f"材料或环境错误：{e}\n")
     print(json.dumps(result,ensure_ascii=False))

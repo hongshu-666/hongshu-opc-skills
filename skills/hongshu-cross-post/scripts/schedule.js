@@ -186,6 +186,10 @@ export async function runScheduled(session,s,cmd){
     const click=await submitControl(s.edit,t);
     await photoStep("回读预约时间",()=>verifySchedule(s.edit,t),stepPrefix);
     r={state:"uncertain",platform:k,media:t.media,account:t.account.value,title:t.title,scheduleAt:t.scheduleAt,approval,baseline:s.old,session:id,started:new Date().toISOString(),...(s.proof?.skipped?{note:s.proof.skipped}:{})};
+    if(k==="douyin" && photo){
+      r.includeTitle=Boolean(t.includeTitle);
+      if(t.captionPrefix?.trim())r.captionPrefix=t.captionPrefix;
+    }
     await reserveSubmission(marker,id,s.previous,r);
     await click();await s.edit.waitForTimeout(2800);
   }

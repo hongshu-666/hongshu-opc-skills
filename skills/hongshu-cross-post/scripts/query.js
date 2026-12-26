@@ -4,7 +4,7 @@ import {home,launch,backgroundTab} from "./runtime.js";
 import {read} from "./control.js";
 import {ledger} from "./batch.js";
 import {boundAccount,accountVerifier} from "./account.js";
-import {config,receiptDate,normalizedDate} from "./platforms.js";
+import {config,receiptDate,normalizedDate,immediateStatus} from "./platforms.js";
 import {listing,locate,confirmBooking} from "./scheduled-receipt.js";
 import {openList,rowKey,openXhsDrafts} from "./photo-receipt.js";
 import {photoIdentity} from "./photo-entry.js";
@@ -69,13 +69,13 @@ async function checkPage(ctx,page,k,rows,opts){
       else await listing(page,{platform:k});
       cards=page.locator(v.sel).filter({visible:true});
     }
-    const allCards=await cards.all();
+    const allCards=await cards.all(),social=!v.action && (k==="douyin" || k==="xhs");
     for(const [r,i] of bucket){
       const row={file:r.file,title:r.title,at:r.scheduleAt,...(v.action?{action:v.action}:{}),ledgerState:r.state};
       try{
         if(r.account!==saved.display)throw Error("记录账号与当前绑定不一致");
         if(r.scheduleAt){
-          const t={platform:k,media:r.media||"video",title:r.title,scheduleAt:r.scheduleAt,includeTitle:r.includeTitle};
+          const t={platform:k,media:r.media||"video",title:r.title,scheduleAt:r.scheduleAt,includeTitle:r.includeTitle,captionPrefix:r.captionPrefix};
           const hit=await locate(page,t,r);
           if(!hit)throw Error("当前列表未唯一核实该稿，保留原状态");
           const text=await hit.r.innerText();
@@ -91,9 +91,19 @@ async function checkPage(ctx,page,k,rows,opts){
             if(id===r.key)hits.push(card);
           }
           if(hits.length!==1)throw Error("当前列表未唯一核实该稿");
-          Object.assign(row,{verified:true,key:r.key,display:(await hits[0].innerText()).slice(0,180)});
+          row.key=r.key;
+          row.display=(await hits[0].innerText()).slice(0,180);
+          if(social){
+            const result=await immediateStatus(hits[0],k);
+            Object.assign(row,result.ok?{verified:true,status:result.status}
+              :{verified:false,status:"发布待核实",reason:result.reason,next:"recover"});
+          }else row.verified=true;
         }
-      }catch(e){row.verified=false;row.reason=e.message.split("Call log")[0];if(r.scheduleAt)row.next="recover";}
+      }catch(e){
+        row.verified=false;row.reason=e.message.split("Call log")[0];
+        if(r.scheduleAt)row.next="recover";
+        else if(social)Object.assign(row,{status:"发布待核实",next:"recover"});
+      }
       results[i]=row;
     }
     if(!opts.batch)for(const s of (await cards.allInnerTexts()).map(t=>t.trim()).filter(Boolean))
@@ -115,7 +125,10 @@ export async function query(args) {
     const sessions=new Map(plan.rows.filter(t=>!opts.item||opts.item===t.key).map(t=>[state.items[t.key].session,t]));
     rows=rows.filter(r=>sessions.has(r.session)).map(r=>{
       const t=sessions.get(r.session),src=t.job.items?.[0]||t.job;
-      return {...r,platform:t.platform,media:t.type,account:t.account,action:r.action||t.action,includeTitle:src.targets[0].includeTitle};
+      const compiled=t.execution?.tasks?.[0]?.t;
+      return {...r,platform:t.platform,media:t.type,account:t.account,action:r.action||t.action,
+        includeTitle:Boolean(compiled?.includeTitle??src.targets[0].includeTitle),
+        captionPrefix:compiled?.captionPrefix??r.captionPrefix};
     });
   }else if(!opts.platform)throw Error("请指定批次或平台");
   if(opts.platform && opts.platform!=="mp")config(opts.platform);

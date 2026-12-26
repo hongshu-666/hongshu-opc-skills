@@ -26,12 +26,17 @@ class MediaCases(unittest.TestCase):
                                       "videos": [{"src": "https://test.douyinvod.com/video/tos/example"}]})
 
             def curl(argv, **kwargs):
-                self.assertIn("--fail", argv)
-                progress = "" if "--silent" in argv else "  % Total    % Received % Xferd  Average Speed   Time\n"
-                error = "curl: (22) The requested URL returned error: 403\n" if "--show-error" in argv else ""
-                return subprocess.CompletedProcess(argv, 22, "", progress + error)
+                self.assertIn("--fail-with-body", argv)
+                self.assertEqual(argv[argv.index("-w") + 1], "%{http_code}")
+                Path(argv[argv.index("-o") + 1]).write_bytes(body)
+                return subprocess.CompletedProcess(argv, 22, "403", "curl: (22) The requested URL returned error: 403")
 
             with patch("media_common.subprocess.run", curl), patch("media_common.executable", return_value="curl"):
+                body = b"login required"
+                denied = prepare_one(source, work_dir=root / "denied")
+                self.assertEqual(denied["status"], "blocked")
+                self.assertTrue(denied["acquisition"]["blocked"])
+                body = b"403 Forbidden"
                 result = prepare_one(source, work_dir=root / "work")
             self.assertEqual((result["status"], result["route"]), ("needs_media", "B"))
             self.assertTrue(Path(result["media_script"]).is_file())

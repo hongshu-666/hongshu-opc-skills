@@ -6,7 +6,7 @@
 {"items":[{"type":"photo","folder":"第一篇成品的绝对路径","targets":[{"platform":"douyin","scheduleAt":"YYYY-MM-DD HH:mm"},{"platform":"xhs","action":"draft"},{"platform":"mp","action":"draft"}]},{"type":"photo","folder":"第二篇成品的绝对路径","targets":[{"platform":"xhs"}]}]}
 ~~~
 
-填北京时间的日期及分钟。可在整批、当篇或目标给 scheduleAt，目标优先。任何层级都不能填空串或空白。公众号不支持预约，预约清单中须明确填 `action:"draft"`，公众号目标本身不填时间。立即发布省略时间，此时公众号默认直接发表（action 可省或填 publish/broadcast；已设 mp-photo 存草稿偏好或要存草稿则存草稿，额度用完转草稿，需扫码转可见窗续跑）。相同平台账号同一分钟不能安排两篇，相邻不足两小时会提醒。提交前会再读平台实际时间。
+填北京时间的日期及分钟。可在整批、当篇或目标给 scheduleAt，目标优先。`action` 和 `scheduleAt` 不得填 `null`、空串或纯空白，不指定就省略。`mode` 仅写在清单顶层，批量 `action` 写在篇目或平台目标上。公众号不支持预约，预约清单中须明确填 `action:"draft"`，公众号目标本身不填时间。立即发布省略时间，此时公众号默认直接发表（action 可省或填 publish/broadcast；已设 mp-photo 存草稿偏好或要存草稿则存草稿，额度用完转草稿，需扫码转可见窗续跑）。相同平台账号同一分钟不能安排两篇，相邻不足两小时会提醒。提交前会再读平台实际时间。
 
 **小红书图文草稿**在目标写 `{"platform":"xhs","action":"draft"}`。目标同时写预约时间会报冲突，整批或当篇的预约时间对该草稿目标不生效。明确要求立即发用 `action:"publish"`，要求预约用 `scheduleAt`，两者分别优先于草稿偏好。草稿保存在当前电脑的专用 Chrome 资料，手机 App 和日常 Chrome 看不到。可说「打开小红书草稿箱」查看、编辑或发表。存前达到 95 篇会提醒，满 100 篇先腾出空间。当前支持图文草稿。
 
