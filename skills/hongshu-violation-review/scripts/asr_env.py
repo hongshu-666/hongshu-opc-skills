@@ -1,5 +1,7 @@
 """Offline media support. Only the worker imports inference libraries."""
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import math
@@ -7,6 +9,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,8 +17,6 @@ import time
 import unicodedata
 from pathlib import Path
 
-EnvironmentBlocked = RuntimeError
-NoSpeechDetected = ValueError
 SR = 16000
 HOME_CACHE = Path.home() / ".cache"
 _BASE = Path(os.getenv("VR_CACHE_DIR")).expanduser() if os.getenv("VR_CACHE_DIR") else HOME_CACHE
@@ -38,7 +39,43 @@ def _inside(path, root):
     return p == r or r in p.parents
 
 
-def _write_atomic(path, text):
+@contextmanager
+def asr_lock(timeout=1800):
+    """与采集端共用系统文件锁。关闭即释放，不删除锁文件。"""
+    path = SHARED_ASR.with_name("asr.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as f:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                f.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("等待共享 ASR 锁超时，请稍后重试") from None
+                time.sleep(0.25)
+        yield
+
+
+def shared_snapshot():
+    try:
+        st = SHARED_ASR.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("共享凭证不是普通文件，请核实原件")
+    return st.st_dev, st.st_ino, SHARED_ASR.read_bytes()
+
+
+def _write_atomic(path, text, *, exclusive=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = None
     try:
@@ -47,29 +84,49 @@ def _write_atomic(path, text):
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        tmp.replace(path)
-    except BaseException:
-        if tmp and tmp.exists():
+        if exclusive:
+            os.link(tmp, path)  # 只发布已写完整的新文件，不能覆盖并发写入的凭证
+        else:
+            tmp.replace(path)
+            tmp = None
+    finally:
+        if tmp:
             tmp.unlink(missing_ok=True)
-        raise
 
 
 def read(path):
     try:
+        if not path.is_file():
+            return {}
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def save(path, data):
+def check_destination(path):
     for d in (LEGACY_TOOLS, LEGACY_MODELS, HOME_CACHE / "violation-review", LEGACY_LOCAL.parent,
               HOME_CACHE / "hongshu-work", WORK_ROOT.parent):
         if _inside(path, d):
             raise ValueError("旧共享、历史或过程缓存目录禁止写入凭证")
+
+
+def save(path, data, *, exclusive=False):
+    check_destination(path)
     if _inside(path, SHARED_ROOT) and not (SHARED_ROOT / "PROTECTED.txt").is_file():
         _write_atomic(SHARED_ROOT / "PROTECTED.txt", PROTECTED_TEXT)
-    _write_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if path != SHARED_ASR:
+        return _write_atomic(path, text, exclusive=exclusive)
+    # 共享记录只补缺。独占发布还能挡住不遵守文件锁的并发创建者。
+    before = shared_snapshot()
+    with asr_lock(timeout=2):
+        if shared_snapshot() != before:
+            return "changed"
+        if before is not None:
+            return "preserved"
+        _write_atomic(path, text, exclusive=True)
+        return "created"
 
 
 def make_work_dir(prefix):
@@ -83,9 +140,16 @@ def make_work_dir(prefix):
 
 
 def rec_path(rec, key):
-    tools = rec.get("tools") if isinstance(rec.get("tools"), dict) else {}
-    val = rec.get(key) or tools.get("asr_runtime" if key == "asr_python" else key)
-    return str(Path(val).expanduser()) if isinstance(val, str) and val.strip() else ""
+    alias = "asr_runtime" if key == "asr_python" else key
+    for group in (rec, rec.get("tools"), rec.get("resolved_tools")):
+        if isinstance(group, dict):
+            val = group.get(key) or group.get(alias)
+            if isinstance(val, str) and val.strip():
+                try:
+                    return str(Path(val).expanduser())
+                except RuntimeError:
+                    continue
+    return ""
 
 
 def run(args):
@@ -127,7 +191,7 @@ def readable_model_file(path: Path) -> None:
     with path.open("rb") as handle:
         prefix = handle.read(256)
     if not prefix or prefix.startswith(b"version https://git-lfs.github.com/spec/v1"):
-        raise EnvironmentBlocked(f"模型文件为空或仅为下载指针：{path}")
+        raise RuntimeError(f"模型文件为空或仅为下载指针：{path}")
 
 
 def required_files(rt):
@@ -144,7 +208,7 @@ def paths_ready(rt):
         return False
 
 
-def verify_model_files(rt, *, full=False):
+def verify_model_files(rt):
     model, aux, backend = rt["model"], rt["aux"], rt["backend"]
     if backend == "mlx-audio":
         for root, size, digest in (
@@ -152,21 +216,20 @@ def verify_model_files(rt, *, full=False):
             (aux, 1271924386, "be19ef8ac4326d032e7673342930b14c2df30bd68c1632493b0f563e30829f91"),
         ):
             weight = root / "model.safetensors"
-            if not weight.is_file() or weight.stat().st_size != size or (full and _sha256(weight) != digest):
-                raise EnvironmentBlocked(f"权重大小或散列不符：{root.name}")
-    elif full and (not aux.is_file() or _sha256(aux) != VAD_SHA256):
-        raise EnvironmentBlocked("Silero VAD 模型 SHA-256 不符")
+            if not weight.is_file() or weight.stat().st_size != size or _sha256(weight) != digest:
+                raise RuntimeError(f"权重大小或散列不符：{root.name}")
+    elif not aux.is_file() or _sha256(aux) != VAD_SHA256:
+        raise RuntimeError("Silero VAD 模型 SHA-256 不符")
     for file in [Path(rt["asr_python"]), *required_files(rt)]:
         if not file.is_file() or not file.stat().st_size:
-            raise EnvironmentBlocked(f"缺少完整运行文件：{file.name}")
-        if full:
-            readable_model_file(file)
+            raise RuntimeError(f"缺少完整运行文件：{file.name}")
+        readable_model_file(file)
 
 
 def probe_asr_runtime(rt):
     python, backend = rt["asr_python"], rt["backend"]
     probe = """
-import json, sys, platform, importlib.metadata as meta
+import sys, platform, importlib.metadata as meta
 backend = sys.argv[1]
 if backend == 'mlx-audio':
     import mlx, mlx_audio
@@ -177,9 +240,8 @@ else:
 if not (ok and meta.version(backend) == sys.argv[2] and platform.system() == sys.argv[3]
         and platform.machine().lower() == sys.argv[4] and sys.maxsize > 2**32):
     raise RuntimeError('请核对转写环境的系统架构、Python 和依赖版本')
-print(json.dumps(dict(version=meta.version(backend))))
 """
-    return json.loads(run([python, "-B", "-c", probe, backend, ASR_VERSIONS[backend], rt["os"], rt["arch"]]).stdout)
+    run([python, "-B", "-c", probe, backend, ASR_VERSIONS[backend], rt["os"], rt["arch"]])
 
 
 def _mlx_segments(samples, rt, recovery, bypass_vad):
@@ -319,7 +381,7 @@ def validate_asr(data):
     if not isinstance(segments, list) or not isinstance(text, str) or not isinstance(duration, (float, int)) or not 0 < duration < float("inf"):
         raise RuntimeError("本次转写结果结构损坏")
     if not segments and not text.strip() and data.get("no_speech") is True:
-        raise NoSpeechDetected("未检测到有效口播，请核实原音及画面文字")
+        raise ValueError("未检测到有效口播，请核实原音及画面文字")
     last = 0
     for s in segments:
         if not (isinstance(s, dict) and isinstance(s.get("text"), str) and s["text"].strip()
@@ -346,62 +408,84 @@ def runtime():
     main_rel = "qwen3-asr-1.7b-8bit" if mac else "qwen3-asr-0.6b-int8"
     aux_rel = "qwen3-forced-aligner-0.6b-8bit" if mac else "silero-vad/silero_vad.onnx"
     env_get = lambda *ns: next((v.strip() for n in ns if (v := os.getenv(n)) and v.strip()), "")
-    proof = {}
-    for _, path in proof_sources():
+    py_env = env_get("HONGSHU_ASR_PYTHON", "REACH_ASR_PYTHON")
+    model_env = env_get("HONGSHU_ASR_MODEL", "REACH_ASR_MODEL")
+    aux_env = env_get("HONGSHU_ALIGNER_MODEL", "REACH_ALIGNER_MODEL") if mac else env_get("HONGSHU_VAD_MODEL", "REACH_VAD_MODEL")
+    fallback = {}
+    for source, path in proof_sources():
         rec = read(path)
-        if not (rec and rec.get("asr_smoke_verified") is True and all(rec.get(k) == v for k, v in base.items())):
+        candidate = proof_runtime(rec, base)
+        if not candidate:
             continue
-        py_c, m_c, a_c = rec_path(rec, "asr_python"), rec_path(rec, "model_path"), rec_path(rec, "aligner_or_vad_path")
-        if py_c and m_c and a_c and paths_ready(dict(base, asr_python=py_c, model=Path(m_c).resolve(), aux=Path(a_c).resolve())):
-            proof = rec
-            break
+        fallback = fallback or candidate
+        if ((not py_env or os.path.abspath(Path(py_env).expanduser()) == os.path.abspath(candidate["asr_python"]))
+                and (not model_env or Path(model_env).expanduser().resolve() == candidate["model"])
+                and (not aux_env or Path(aux_env).expanduser().resolve() == candidate["aux"])):
+            return dict(candidate, source=source, proof=rec)
 
-    def pick(env_p, proof_p, shared_p, legacy_p, is_file=False):
-        exists = (lambda p: p.is_file()) if is_file else (lambda p: p.exists())
-        if env_p:
-            return Path(env_p).expanduser()
-        for cand in ([Path(proof_p)] if proof_p else []) + [shared_p, legacy_p]:
-            if exists(cand):
-                return cand
-        return shared_p
+    def pick(override, key, shared, legacy):
+        if override:
+            return Path(override).expanduser()
+        if fallback:
+            return Path(fallback[key])
+        exists = Path.is_file if key == "asr_python" or (key == "aux" and not mac) else Path.is_dir
+        return legacy if not exists(shared) and exists(legacy) else shared
 
-    py = pick(env_get("HONGSHU_ASR_PYTHON", "REACH_ASR_PYTHON"), rec_path(proof, "asr_python"),
-              SHARED_ROOT / "runtimes" / py_rel, LEGACY_TOOLS / py_rel, True)
-    model = pick(env_get("HONGSHU_ASR_MODEL", "REACH_ASR_MODEL"), rec_path(proof, "model_path"),
-                 SHARED_ROOT / "models" / main_rel, LEGACY_MODELS / main_rel).resolve()
-    aux = pick(env_get("HONGSHU_ALIGNER_MODEL", "REACH_ALIGNER_MODEL") if mac else env_get("HONGSHU_VAD_MODEL", "REACH_VAD_MODEL"),
-               rec_path(proof, "aligner_or_vad_path"), SHARED_ROOT / "models" / aux_rel, LEGACY_MODELS / aux_rel, not mac).resolve()
-    return dict(base, asr_python=str(py), model=model, aux=aux)
+    py = pick(py_env, "asr_python", SHARED_ROOT / "runtimes" / py_rel, LEGACY_TOOLS / py_rel)
+    model = pick(model_env, "model", SHARED_ROOT / "models" / main_rel, LEGACY_MODELS / main_rel)
+    aux = pick(aux_env, "aux", SHARED_ROOT / "models" / aux_rel, LEGACY_MODELS / aux_rel)
+    return dict(base, asr_python=str(py), model=model.resolve(), aux=aux.resolve())
 
 
-def binaries():
+def binaries(rt=None):
+    if rt is None:
+        try:
+            rt = runtime()
+        except (OSError, ValueError, RuntimeError):
+            rt = {}
+    keys = ("ffmpeg", "ffprobe")
+    if rt.get("proof"):
+        return {k: rec_path(rt["proof"], k) for k in keys}
+    # 抽帧和首次验收也能在没有完整 ASR 凭证时使用媒体工具。
     records = [read(path) for _, path in proof_sources()]
     return {k: next((p for r in records if (p := rec_path(r, k)) and Path(p).is_file()), shutil.which(k))
-            for k in ("ffmpeg", "ffprobe")}
+            for k in keys}
 
 
-def valid_proof(rec, rt, *, require_smoke_words=False):
+def proof_runtime(rec, host):
+    """按记录自己的路径独立验收，不把另一套可用路径当成凭证失效。"""
     if not isinstance(rec, dict) or rec.get("asr_smoke_verified") is not True:
-        return False
+        return None
     smoke = rec.get("asr_smoke")
     if not isinstance(smoke, dict) or smoke.get("passed") is False:
-        return False
-    if require_smoke_words:
-        text = smoke.get("text")
-        clean = "".join(c for c in text if not c.isspace() and not unicodedata.category(c).startswith("P")) if isinstance(text, str) else ""
-        if smoke.get("passed") is not True or not all(k in clean for k in ("环境", "测试", "通过")):
-            return False
-    if any(rec.get(k) != rt[k] for k in ("os", "arch", "backend")):
-        return False
-    py, model, aux, ff, fp = (rec_path(rec, k) for k in ("asr_python", "model_path", "aligner_or_vad_path", "ffmpeg", "ffprobe"))
-    if not all((py, model, aux, ff, fp)):
-        return False
+        return None
+    text = smoke.get("text")
+    if smoke.get("passed") is not True and not (isinstance(text, str) and text.strip()):
+        return None
+    if any(rec.get(k) != host[k] for k in ("os", "arch", "backend")):
+        return None
     try:
-        return (os.path.abspath(py) == os.path.abspath(rt["asr_python"])
-                and Path(model).resolve() == rt["model"] and Path(aux).resolve() == rt["aux"]
-                and Path(ff).is_file() and Path(fp).is_file() and paths_ready(rt))
-    except OSError:
+        py, model, aux, ff, fp = (rec_path(rec, k) for k in ("asr_python", "model_path", "aligner_or_vad_path", "ffmpeg", "ffprobe"))
+        if not all((py, model, aux, ff, fp)) or not all(p.is_file() and p.stat().st_size for p in (Path(ff), Path(fp))):
+            return None
+        rt = dict(os=rec["os"], arch=rec["arch"], backend=rec["backend"],
+                  asr_python=py, model=Path(model).resolve(), aux=Path(aux).resolve())
+        return rt if paths_ready(rt) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def valid_proof(rec, rt):
+    candidate = proof_runtime(rec, rt)
+    if not candidate or os.path.abspath(candidate["asr_python"]) != os.path.abspath(rt["asr_python"]):
         return False
+    if candidate["model"] != rt["model"] or candidate["aux"] != rt["aux"]:
+        return False
+    smoke = rec["asr_smoke"]
+    if smoke.get("passed") is not True or not isinstance(smoke.get("text"), str):
+        return False
+    clean = "".join(c for c in smoke["text"] if not c.isspace() and not unicodedata.category(c).startswith("P"))
+    return all(k in clean for k in ("环境", "测试", "通过"))
 
 
 def asr_payload(rt, tools, smoke, *, diarization=None):
@@ -417,29 +501,37 @@ def asr_payload(rt, tools, smoke, *, diarization=None):
 
 
 def status():
-    tools = dict(python=sys.executable, **binaries())
+    try:
+        rt, error = runtime(), ""
+    except (OSError, ValueError, RuntimeError) as e:
+        rt, error = {}, str(e)
+    tools = dict(python=sys.executable, **binaries(rt))
     missing = [k for k, v in tools.items() if not v]
     state = "text_ready" if sys.version_info >= (3, 9) else "not_ready"
     if state == "not_ready":
         missing.append("Python 3.9+")
     info = dict(tools=tools, missing=missing, shared_root=str(SHARED_ROOT), work_root=str(WORK_ROOT))
-    try:
-        rt = runtime()
+    info.update(local_ready=rt.get("source") == "local",
+                shared_ready=bool(rt and proof_runtime(read(SHARED_ASR), rt)))
+    if not info["shared_ready"] and os.path.lexists(SHARED_ASR):
+        info["shared_warning"] = "已有共享凭证暂不可用，保留原件，请核对路径、权限或补验，不要重下模型"
+    if rt:
         tools["asr_runtime"] = rt["asr_python"]
         info.update(os=rt["os"], arch=rt["arch"], backend=rt["backend"], asr_python=rt["asr_python"],
                     model_path=str(rt["model"]), aligner_or_vad_path=str(rt["aux"]))
-        if not missing and state != "not_ready":
-            if valid_proof(read(LOCAL), rt) and valid_proof(read(SHARED_ASR), rt):
+        if not missing and rt.get("source"):
+            if info["local_ready"] and info["shared_ready"]:
                 return dict(info, status="full_ready")
-            for source, path in proof_sources():
-                if valid_proof(read(path), rt):
-                    return dict(info, status="reuse_ready", reuse_source=source)
-        missing.append("需要验收转写" if paths_ready(rt) else "缺少本地转写环境或模型")
-    except (OSError, ValueError, RuntimeError) as e:
-        missing.append(str(e))
+            return dict(info, status="reuse_ready", reuse_source=rt["source"])
+        if any(os.path.lexists(p) for _, p in proof_sources()):
+            error = "已有凭证无法复用，请核对路径和权限，保留原件并补验，不要重下模型"
+        else:
+            error = "需要验收转写" if paths_ready(rt) else "缺少本地转写环境或模型"
+    missing.append(error)
     return dict(info, status=state)
 
 
+@asr_lock()
 def infer(media_file, ffmpeg, recovery=False):
     p = run([runtime()["asr_python"], "-B", "-X", "utf8", __file__, str(media_file), ffmpeg,
              "recover" if recovery else "normal"])
@@ -453,32 +545,42 @@ def infer(media_file, ffmpeg, recovery=False):
 def environment(a):
     if a.action == "status":
         return status()
-    rt, tools = runtime(), binaries()
+    if a.action == "check" and a.asr_proof:
+        if not a.smoke:
+            raise ValueError("生成验收凭证需要 --smoke")
+        check_destination(a.asr_proof)
+        if (_inside(a.asr_proof, SHARED_ROOT) or os.path.lexists(a.asr_proof)
+                or any(os.path.lexists(p) and not p.is_dir() for p in a.asr_proof.parents)):
+            raise ValueError("请另选系统临时目录下的空白凭证路径")
+    rt = runtime()
+    tools = binaries(rt)
+    if a.action == "mark-ready":
+        if a.reuse_asr:
+            record = rt.get("proof")
+            if not record:
+                raise ValueError("未找到可复用的已验收 ASR 凭证")
+        else:
+            record = read(a.asr_proof)
+            if not valid_proof(record, rt):
+                raise ValueError("验收凭证不匹配或未通过中文冒烟")
     for k, v in tools.items():
         if not v:
             raise ValueError("缺少 " + k)
         run([v, "-version"])
     if a.action == "mark-ready":
-        if a.reuse_asr:
-            record = next((r for _, p in proof_sources() if valid_proof(r := read(p), rt)), None)
-            if not record:
-                raise ValueError("未找到可复用的已验收 ASR 凭证")
-            if not valid_proof(read(SHARED_ASR), rt):
-                save(SHARED_ASR, asr_payload(rt, tools, record["asr_smoke"], diarization=record.get("diarization")))
-        else:
-            record = read(a.asr_proof)
-            if not valid_proof(record, rt, require_smoke_words=True):
-                raise ValueError("验收凭证不匹配或未通过中文冒烟")
-            diar = record.get("diarization") or read(SHARED_ASR).get("diarization")
-            save(SHARED_ASR, asr_payload(rt, tools, record["asr_smoke"], diarization=diar))
         local_data = asr_payload(rt, tools, record["asr_smoke"])
-        local_data.update(skill="hongshu-violation-review", python=sys.executable, shared_asr_state=str(SHARED_ASR))
-        save(LOCAL, local_data)
-        return status()
-    verify_model_files(rt, full=True)
+        if not a.reuse_asr or rt.get("source") != "local":
+            save(LOCAL, dict(local_data, skill="hongshu-violation-review", python=sys.executable,
+                             shared_asr_state=str(SHARED_ASR)))
+        if isinstance(record.get("diarization"), dict):
+            local_data["diarization"] = record["diarization"]
+        try:
+            write = save(SHARED_ASR, local_data)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return dict(status(), shared_write="blocked", shared_warning=f"共享凭证未发布，请核实：{exc}")
+        return dict(status(), shared_write=write)
+    verify_model_files(rt)
     probe_asr_runtime(rt)
-    if a.asr_proof and not a.smoke:
-        raise ValueError("生成验收凭证需要 --smoke")
     info = dict(schema_version=1, os=rt["os"], arch=rt["arch"], backend=rt["backend"], asr_python=rt["asr_python"],
                 model_path=str(rt["model"]), aligner_or_vad_path=str(rt["aux"]),
                 ffmpeg=tools["ffmpeg"], ffprobe=tools["ffprobe"], python=sys.executable)
@@ -486,12 +588,10 @@ def environment(a):
         sample = Path(__file__).parent.parent / "assets/asr-smoke.wav"
         value = infer(sample, tools["ffmpeg"])["text"]
         info = asr_payload(rt, tools, dict(passed=True, text=value, audio="assets/asr-smoke.wav"))
-        if not valid_proof(info, rt, require_smoke_words=True):
+        if not valid_proof(info, rt):
             raise ValueError("中文测试音频识别失败")
         if a.asr_proof:
-            if _inside(a.asr_proof, SHARED_ROOT) or a.asr_proof.exists():
-                raise ValueError("请另选系统临时目录下的空白凭证路径")
-            save(a.asr_proof, info)
+            save(a.asr_proof, info, exclusive=True)
     return info
 
 

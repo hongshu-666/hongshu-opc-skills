@@ -6,7 +6,7 @@ from PIL import Image, ImageDraw
 from .core import (
     H_DEFAULT, W_DEFAULT, Region, blob_pts, blur, closed_spline, ellipse_region,
     fbm1d, hexc, make_journal_paper, mask_bbox, mask_crop, noise2d, polygon_region,
-    rrect_region, smoothstep, spline, tube_pts, to_rgb_image,
+    rrect_region, spline, tube_pts, to_rgb_image,
 )
 from .lighting import (
     apply_cast_shadow, apply_contact_shadow, apply_light_cone,
@@ -19,7 +19,7 @@ class Editorial:
     def __init__(self, W=W_DEFAULT, H=H_DEFAULT, seed=0, stock="paper", misreg=4.0):
         self.W, self.H = int(W), int(H)
         self.rng = np.random.default_rng(seed)
-        self.img = make_journal_paper(self.H, self.W, stock=stock, seed=seed + 202605)
+        self.img = make_journal_paper(self.H, self.W, stock=stock, seed=202605)
         self.misreg = float(misreg)
         self.offsets = {}
         self._subjects = []
@@ -153,13 +153,15 @@ class Editorial:
             return
         if smooth and len(P) > 2:
             P = closed_spline(P, 8) if closed else spline(P, 10)
-        elif closed:
+        if closed:
             P = np.vstack([P, P[:1]])
         n = len(P)
         wob = np.stack([
             fbm1d(n, max(3, n / 6), 3, self._seed()),
             fbm1d(n, max(3, n / 6), 3, self._seed()),
         ], 1) * wobble
+        if closed:
+            wob[-1] = wob[0]
         P = P + wob
         pad = int(width * 2 + wobble * 2 + 8)
         x0 = max(0, int(np.floor(P[:, 0].min())) - pad)

@@ -30,6 +30,8 @@ Mac 约 3.75 GB，Windows 压缩包约 840 MB。Windows 正常按 24 秒上限�
 
 ## 验收与互认
 
-- 复用校验只核对实路径存在与 `asr_smoke_verified == true`，不耦合私有指纹。已有有效凭证（`state/asr-ready.json`、旧 `violation-review/env-ready.json` 或旧 `reach-tools/env-ready.json`）时只跑 `env mark-ready --reuse-asr`，自动写 `PROTECTED.txt`、`state/hongshu-violation-review.json` 并在缺少 `state/asr-ready.json` 时原子补写。
-- 首次或无有效凭证时，在系统临时目录（禁放 `hongshu-work/`）选空白路径，依次运行 `env check --smoke --asr-proof "<临时凭证.json>"`、`env mark-ready --asr-proof "<临时凭证.json>"`。固定短音频须含“环境”“测试”“通过”，通过后同时原子写入 `state/asr-ready.json`（含 `schema_version, os, arch, backend, asr_python, model_path, aligner_or_vad_path, ffmpeg, ffprobe, asr_smoke_verified, asr_smoke, updated_at` 及可选 `diarization`）与 `state/hongshu-violation-review.json`，供其他 Skill 复用。
-- 复查 `env status` 为 `full_ready` 后续办。`VR_CACHE_DIR` 和 `VR_CONFIG_DIR` 可指向独立测试目录，勿指向共享或旧目录。
+- 历史复用按本项、共享、旧本项、旧采集依次核实系统、解释器、模型和媒体工具，兼容顶层、`tools` 与 `resolved_tools`。须有 `asr_smoke_verified=true`，旧 `asr_smoke` 仅含通过标记或非空文本也可，明确失败不复用。缺证据先查实路径与权限，保留原件，按需补验，不重下。
+- 首次在系统临时目录选空白路径，依次执行 `env check --smoke --asr-proof "<临时凭证.json>"`、`env mark-ready --asr-proof "<临时凭证.json>"`。固定音频须实际识别出“环境”“测试”“通过”且 `passed=true`。共享记录含 `schema_version, os, arch, backend, asr_python, model_path, aligner_or_vad_path, ffmpeg, ffprobe, asr_smoke_verified, asr_smoke, updated_at`，可含 `diarization`。
+- 共享凭证只补缺。写入前在 `state/asr.lock` 下重读文件身份和内容（等锁最多 2 秒），已有、变化、异常或不可读均保留原件及声纹信息。新共享凭证及临时凭证用硬链接独占发布。文件系统不支持硬链接则发布失败，不报 `full_ready`。本项与共享凭证分别有效才报 `full_ready`，路径可不同。
+- 与采集共用 `state/asr.lock`。本项冒烟和转写从启动推理子进程到结果校验均持锁（等锁最多 30 分钟），采集的转写和说话人推理与之互斥。锁由系统释放，不删锁文件。查询、抽帧和字幕处理不持推理锁。
+- `env status` 分报 `local_ready` 和 `shared_ready`。`reuse_ready` 时执行一次 `env mark-ready --reuse-asr`，仍有共享问题则提示并继续本项可用流程。测试隔离 HOME 与系统临时目录，单设 `VR_CACHE_DIR` 或 `VR_CONFIG_DIR` 不够。

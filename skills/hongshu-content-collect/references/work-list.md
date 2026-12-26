@@ -10,7 +10,7 @@
 
 - 仅最近 N 条传 N，限量批次勿跨轮复用。增量实见非置顶≥30 且连续已知≥15 即停，`incremental_caught_up` 仅报增量。
 - 完成或 `bottom_stable` 核题导出。后者报实收 N（有总数报 N/M），已到底、未证实全量。禁加限、重跑或自写脚本探查。
-- `stalled_before_bottom`、`step_limit` 先交付说明。后者获准才带原批与返回的 `--tab` 续滑，失效或无新增停报。
+- `stalled_before_bottom`、`step_limit` 先交付说明。后者获准才带原批与返回的 `--tab` 续滑，续页限同任务、同批路径，失效或无新增停报。
 - `not_found` 单列继续，`site_restricted` 存进度暂停同平台。登录验证按入口处理，小红书设备超限先查同号互挤。
 
 播放量不算赞。按赞选片或排序遇抖音缺赞，保存前用 `likes <批次.json> [--tab tabId]`。日期按需补一次留原样，仅按核实发布日筛选。
@@ -31,7 +31,7 @@
 2. `save --dir <缓存> --input <批次.json>`
 3. `export --dir <缓存> --clean-titles --output <交付目录/博主名称-平台-作品清单.md>`
 
-导出、更新默认赞降序，同赞保序，缺赞后置，全缺按主页。限量加 `--count N --sort likes`，最近 N 配 `--select order`，赞前 N 配 `--select likes`。可选 `--sort order|date`，`--with-date` 仅填核实发布日期。查 title_review_needed 和缺口，需明细才加 `--records`。
+导出、更新默认赞降序，同赞保序，缺赞后置，全缺按主页。导出限量用 `export --count N --sort likes`，不得超出 init 限额，最近 N 配 `--select order`，赞前 N 配 `--select likes`。可选 `--sort order|date`，`--with-date` 仅填核实发布日期，编辑日标未知。查 title_review_needed 和缺口，需明细才加 `--records`。
 
 文件名无日期，博主取 source.account_name 或账号标识。YAML 为作者／平台／采集日期／原文链接，保留昵称（如有）、作品清单标题和序号／选题／点赞数／链接／录入状态五列。覆盖与缺口只进简报。跨任务同名异文确认才用 `--replace`，按指定另存。
 

@@ -9,13 +9,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 from zoneinfo import ZoneInfo
 
-from extract_weixin import body_metrics, canonical_body, extract
-from media_common import executable as _find_executable, read_json as load_json, write_json
+from extract_weixin import CLEANING_VERSION, body_metrics, canonical_body, extract
+from media_common import _write_atomic, executable as _find_executable, note_url, read_json as load_json, same_work, work_identity
 
 USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/138.0.0.0 Safari/537.36'
 
@@ -24,10 +25,14 @@ def emit(stage, **fields):
     print(json.dumps({'stage': stage, **fields}, ensure_ascii=False), flush=True)
 
 
+def write_json(path, data):
+    _write_atomic(Path(path), json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
 def gather_urls(values, url_file):
     if url_file:
-        values = values + url_file.read_text(encoding='utf-8').splitlines()
-    urls = list(dict.fromkeys(s.strip() for s in values if s.strip() and not s.strip().startswith('#')))
+        values = values + url_file.read_text(encoding='utf-8-sig').splitlines()
+    urls = [s.strip() for s in values if s.strip() and not s.strip().startswith('#')]
     if not urls or any(not re.match(r'^https?://mp\.weixin\.qq\.com/', u) for u in urls):
         raise ValueError('supply mp.weixin.qq.com article URLs')
     return urls
@@ -35,15 +40,9 @@ def gather_urls(values, url_file):
 
 def find_existing_note(vault, urls):
     for path in sorted(vault.rglob('*.md')):
-        with path.open(encoding='utf-8') as note:
-            if note.readline().strip() != '---':
-                continue
-            for line in note:
-                if line.strip() == '---':
-                    break
-                key, separator, value = line.partition(':')
-                if separator and key.strip() == '原文链接' and value.strip().strip('\"\'') in urls:
-                    return str(path.resolve())
+        link = note_url(path, lookup=True)
+        if link and any(same_work(link, u) for u in urls):
+            return str(path.resolve())
     return ''
 
 
@@ -115,7 +114,7 @@ def prepare_one(index, url, work, vault, args):
                                 error='传入 HTML 的页面文章链接与目标链接不匹配，请确认保存的是同一篇文章',
                                 risk_flags=['html_url_mismatch'])
                 return dict(item, status='needs_chrome', blocked_markers=data.get('blocked_markers', []),
-                            error='显式传入的 HTML 为验证页或缺少正文容器，请在已登录桌面浏览器加载正文后重新保存',
+                            error='页面受阻或正文不完整，请重新取得同篇完整 HTML',
                             risk_flags=data['reasons'])
     if not html.exists():
         kind, error = fetch_html(url, html, args.timeout)
@@ -135,7 +134,7 @@ def prepare_one(index, url, work, vault, args):
     else:
         flags += [f'missing_{key}' for key in ('account', 'author', 'published_at') if not data[key]]
     canonical = data['canonical_url'] or url
-    existing = find_existing_note(vault, [canonical]) if canonical != url else ''
+    existing = find_existing_note(vault, [canonical]) if valid and canonical != url else ''
     data.update(source_title=data.pop('title'), canonical_url=canonical)
     return dict(item, **data, status='existing' if existing else 'ready' if valid else 'needs_chrome',
                 existing_path=existing, risk_flags=flags)
@@ -161,21 +160,43 @@ def prepare_command(args):
                 'input_urls': urls, 'items': []}
     write_json(manifest_path, manifest)
     emit('prepare', status='started', workdir=str(work), total=len(urls))
+    first = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(urls)))) as pool:
-        futures = [pool.submit(prepare_one, i, url, work, vault, args)
-                   for i, url in enumerate(urls, 1)]
+        futures = []
+        for i, url in enumerate(urls, 1):
+            if url in first:
+                manifest['items'].append(dict(index=f'{i:02d}', input_url=url, status='duplicate', duplicate_of=first[url]))
+            else:
+                first[url] = f'{i:02d}'
+                futures.append(pool.submit(prepare_one, i, url, work, vault, args))
         for future in concurrent.futures.as_completed(futures):
             manifest['items'].append(future.result())
-    manifest['items'].sort(key=lambda item: item['index'])
+    manifest['items'].sort(key=lambda item: int(item['index']))
+    canonical = {}
+    for item in manifest['items']:
+        if item['status'] in ('ready', 'existing'):
+            link = item.get('canonical_url') or item['input_url']
+            try:
+                key = work_identity(link)
+            except ValueError:
+                key = link
+            original = canonical.setdefault(key, item['index'])
+            first[item['input_url']] = original
+            if original != item['index']:
+                item.update(status='duplicate', duplicate_of=original)
+        elif item['status'] == 'duplicate':
+            item['duplicate_of'] = first[item['input_url']]
     manifest['status'] = 'prepared'
     write_json(manifest_path, manifest)
     blocked = sum(item['status'] == 'needs_chrome' for item in manifest['items'])
     emit('prepare', status='partial' if blocked else 'complete', blocked=blocked,
-         manifest=str(manifest_path))
+         duplicates=sum(i['status'] == 'duplicate' for i in manifest['items']), manifest=str(manifest_path))
     return 2 if blocked else 0
 
 
 def note_text(item, decision):
+    if item.get('content_container_closed') is False or (item.get('status') == 'ready' and not item.get('content_container_closed')):
+        raise ValueError('正文容器未闭合，请重新取得同篇完整 HTML 并 prepare')
     body = canonical_body(Path(item['body_path']).read_text(encoding='utf-8'))
     if body_metrics(body)['sha256'] != item['body_sha256']:
         raise ValueError(f"item-{item['index']}: prepared body changed")
@@ -210,40 +231,86 @@ def finish_command(args):
     directory = Path(manifest['output_dir'])
     intake_date = datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d')
     decisions = {str(d['index']).zfill(2): d for d in load_json(args.decisions)['items']}
-    plans = []
+    plans, reserved = [], set()
+    duplicates = {i['index']: i['duplicate_of'] for i in manifest['items'] if i['status'] == 'duplicate'}
+
+    def reserve(path):
+        name = unicodedata.normalize('NFC', path.name).casefold()
+        if name in reserved:
+            return False
+        reserved.add(name)
+        return True
+
+    # Reserve confirmed names, then unfinished writes, then fresh plans (regardless of input order).
+    pending = []
     for item in manifest['items']:
         status = item['status']
         if status == 'existing':
-            if not Path(item['existing_path']).is_file():
-                raise FileNotFoundError(item['existing_path'])
-            continue
-        if status not in {'ready', 'written'}:
-            continue  # Preserve blocked items; save the ready part of this fixed selection.
-        decision = item if status == 'written' else decisions[item['index']]
-        filename_date = item.get('published_at') or intake_date
+            existing = Path(item['existing_path'])
+            if not existing.is_file():
+                raise FileNotFoundError(existing)
+            if existing.parent == directory:
+                reserve(existing)
+        elif status == 'written' and item.get('validation', {}).get('status') != 'pending':
+            validate_saved(item, note_text(item, item))
+            reserve(Path(item['output_path']))
+        elif status in ('ready', 'written'):
+            if item.get('cleaning_version') != CLEANING_VERSION:
+                html = Path(item['body_path']).with_name('article.html')
+                old = extract(html.read_text(encoding='utf-8', errors='replace')) if html.is_file() else {}
+                if (not old.get('is_article') or old['body_sha256'] != item['body_sha256']
+                        or _weixin_url_mismatch(item['input_url'], old['canonical_url'])):
+                    item.update(status='needs_chrome', risk_flags=['recheck_html'])
+                    continue
+                item.update(cleaning_version=CLEANING_VERSION, content_container_closed=True)
+            pending.append(item)
+    for item in sorted(pending, key=lambda i: (not i.get('output_path'), i['status'] != 'written')):
+        written = item['status'] == 'written'
+        decision = item if written or item.get('output_path') and item.get('tags') else decisions[item['index']]
+        item['intake_date'] = item.get('intake_date') or intake_date
+        expected = note_text(item, decision)
+        if item.get('output_path'):
+            path = Path(item['output_path'])
+            if path.parent != directory or path.suffix != '.md' or path.is_symlink():
+                raise ValueError('登记的输出路径不属于本次交付目录')
+            if reserve(path):
+                create = not written and not path.exists()
+                if not create:
+                    validate_saved(item, expected)
+                plans.append((item, path, decision, expected, create))
+                continue
+            # Older manifests may claim a name already owned by a confirmed article.
+            if not written:
+                raise ValueError('已登记的输出路径冲突，请核对原件')
+        filename_date = item.get('published_at') or item['intake_date']
         name = f"{filename_date[2:].replace('-', '.')}-{item['source_title']}"
         name = name.translate(str.maketrans(':*?"<>|\\/', '：＊？＂＜＞｜＼／'))
         name = re.sub(r'[\x00-\x1f]', '_', name).rstrip(' .') + '.md'
-        path = directory / name
-        expected = note_text(item, decision)
-        if status == 'written':
-            validate_saved(item, expected)
-            continue
-        if path.exists():
-            existing = find_existing_note(path.parent, [item['canonical_url']])
-            if not existing:
-                raise FileExistsError(f'target exists; choose another filename: {path}')
-            item.update(status='existing', existing_path=existing)
-            continue
-        plans.append((item, path, decision, expected))
-    for item, path, decision, expected in plans:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        base = path = directory / name
+        suffix = 2
+        while not reserve(path):
+            path = base.with_name(f'{base.stem}-{suffix}.md')
+            suffix += 1
+        create = not path.exists()
+        if not create:
+            # A prior exclusive write may have finished just before interruption.
+            if path.is_symlink() or not path.is_file():
+                raise FileExistsError(path)
+            validate_saved(dict(item, output_path=str(path)), expected)
+        item.update(status='ready', output_path=str(path), tags=decision['tags'])
+        plans.append((item, path, decision, expected, create))
+    if plans:
+        write_json(manifest_path, manifest)  # Persist every name before the first exclusive create.
+    written = 0
+    for item, path, decision, expected, create in plans:
+        if create:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('x', encoding='utf-8') as output:
+                output.write(expected)
+            written += 1
         item.update(status='written', output_path=str(path), output_stem=path.stem,
-                    tags=decision['tags'], intake_date=intake_date,
-                    validation={'status': 'pending'})
+                    tags=decision['tags'], validation={'status': 'pending'})
         write_json(manifest_path, manifest)
-        with path.open('x', encoding='utf-8') as output:
-            output.write(expected)
         validate_saved(item, expected)
         write_json(manifest_path, manifest)
     paths = [Path(i['existing_path'] if i['status'] == 'existing' else i['output_path'])
@@ -251,15 +318,16 @@ def finish_command(args):
     destinations = sorted({str(path.parent) for path in paths})
     feedback = args.feedback_out or manifest_path.parent / 'feedback.md'
     links = [f'[{path.stem}]({quote(str(path), safe="/" )})' for path in paths]
+    links.extend(f'第 {i} 项与第 {first} 项重复' for i, first in duplicates.items())
     warnings = [f"《{i['source_title']}》未取得原始发布日期，文件名使用录入日期 "
                 f"{i['intake_date']}（Asia/Shanghai）；发布日期属性留空。"
                 for i in manifest['items'] if i['status'] == 'written' and not i.get('published_at')]
     feedback.write_text('文件位置：\n' + '\n'.join(f'- `{p}`' for p in destinations)
                         + '\n\n' + '\n\n'.join(links + warnings) + '\n', encoding='utf-8')
-    blocked = sum(i['status'] not in {'existing', 'written'} for i in manifest['items'])
+    blocked = len(manifest['items']) - len(paths) - len(duplicates)
     manifest.update(status='partial' if blocked else 'complete', feedback=str(feedback), destinations=destinations)
     write_json(manifest_path, manifest)
-    emit('finish', status=manifest['status'], blocked=blocked, written=len(plans), existing=len(paths)-len(plans),
+    emit('finish', status=manifest['status'], blocked=blocked, written=written, existing=len(paths)-written, duplicates=duplicates,
          manifest=str(manifest_path), feedback=str(feedback))
     return 2 if blocked else 0
 

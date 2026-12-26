@@ -7,6 +7,7 @@ import {material,platformAssets,digest} from "./material.js";
 import {photoMaterial} from "./photo-material.js";
 import {boundAccount} from "./account.js";
 import {validateFields,platformBody} from "./editor.js";
+import {validateChoices} from "./original.js";
 
 const prefsFile=path.join(home,"preferences.json");
 const supported={photo:["douyin","xhs","mp"], video:["douyin","xhs","channels","bilibili"]};
@@ -26,7 +27,28 @@ function checkedPrefs(scope, values) {
 function applyItemChoices(target,item,scope){
   const t={...target};
   for(const field of prefKeys[scope]||[])if(!Object.hasOwn(t,field) && Object.hasOwn(item,field))t[field]=item[field];
+  if(scope==="xhs-photo" && !Object.hasOwn(t,"acceptOriginalTerms") && Object.hasOwn(item,"acceptOriginalTerms"))t.acceptOriginalTerms=item.acceptOriginalTerms;
   return t;
+}
+// Inspect the original request, before defaults or a previously compiled plan can hide intent.
+export function checkTiming(input){
+  const items=input.items??[input];
+  if(!Array.isArray(items))throw Error("请提供作品清单 items");
+  for(const entry of input.items?[input,...items]:items){
+    if(!entry || entry.targets!=null && !Array.isArray(entry.targets))throw Error("请提供有效的平台清单 targets");
+    for(const v of [entry.scheduleAt,...(entry.targets??[]).map(t=>t.scheduleAt)])
+      if(v!=null && (typeof v!=="string" || !v.trim()))throw Error("预约时刻无效，立即发布请省略 scheduleAt");
+  }
+  const targets=i=>i.targets??input.targets??[];
+  const scheduled=input.mode==="scheduled" || input.scheduleAt!=null ||
+    items.some(i=>i.scheduleAt!=null || targets(i).some(t=>t.scheduleAt!=null || t.action==="schedule"));
+  if(!scheduled)return;
+  for(const item of items)for(const t of targets(item)){
+    if((t.platform??t)!=="mp")continue;
+    const action=Object.hasOwn(t,"action")?t.action:item.action;
+    if(t.scheduleAt!=null || action!=="draft")
+      throw Error("公众号预约未接入，预约清单请明确指定存草稿 draft，立即发表请单独指定");
+  }
 }
 function usablePrefs(choices,saved,scope,scheduled){
   return Object.fromEntries(Object.entries(saved).filter(([field])=>
@@ -91,6 +113,7 @@ export async function makePlan(input,snapshot=undefined) {
   if(input.mode && !["single-now","photo","scheduled"].includes(input.mode))throw Error("任务模式无法识别");
   const items=input.items ?? [{...input,type:input.type||({photo:"photo","single-now":"video"})[input.mode]}];
   if(!Array.isArray(items)||!items.length)throw Error("请提供作品清单 items");
+  checkTiming(input);
   const preferences=snapshot?.preferences||await read(prefsFile)||{}, rows=[];
   for(const [idx,item] of items.entries()){
     const type=item.type,photo=type==="photo",targets=item.targets??input.targets;
@@ -103,12 +126,10 @@ export async function makePlan(input,snapshot=undefined) {
       const t=applyItemChoices(supplied,item,supplied.platform+"-"+type);
       const k=t.platform, scope=k+"-"+type, key=(idx+1)+"-"+scope;
       if(!supported[type].includes(k)||used.has(k))throw Error(key+" 平台重复或不支持此体裁");used.add(k);
-      if([item.scheduleAt,input.scheduleAt,t.scheduleAt].some(v=>v!=null&&typeof v!=="string"))throw Error(key+" 预约时刻无效");
       const inherited=t.scheduleAt??item.scheduleAt??input.scheduleAt;
       const xhsDraft=scope==="xhs-photo" && t.action==="draft";
       const at=k==="mp" || xhsDraft ? null : inherited;
       if(xhsDraft && t.scheduleAt!=null)throw Error(key+" 同一目标不能同时存草稿和预约");
-      if(k==="mp" && (t.scheduleAt!=null || (inherited!=null && t.action!=="draft")))throw Error(key+" 公众号预约未接入，仅可明确挂存草稿");
       if((input.mode==="scheduled" && k!=="mp" && !xhsDraft || t.action==="schedule") && !at)throw Error(key+" 缺少预约时间");
       const binding=snapshot ? snapshot.accounts[k] : await read(path.join(home,"accounts",k+".json"));
       const account=t.account?.value||binding?.display;
@@ -129,7 +150,8 @@ export async function makePlan(input,snapshot=undefined) {
       if(k==="mp"?!["draft","broadcast"].includes(action):action!==(at?"schedule":"publish") && !(scope==="xhs-photo" && action==="draft" && !at))throw Error(key+" 动作与预约意图冲突");
       if(action==="broadcast"&&input.testBatch)throw Error("测试批次公众号仅存草稿");
       t.action=action;
-      if(!photo){
+      if(photo)validateChoices(t,true);
+      else{
         for(const f of ["title","body","topics","durationSeconds","shortTitle","declaration","options"])t[f]??=item[f];
         t.topics??=[];t.body??="";
         if(!t.title?.trim()||typeof t.body!=="string")throw Error(key+" 缺少视频标题或正文");

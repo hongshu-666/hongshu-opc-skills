@@ -40,6 +40,11 @@ export function config(key) {
 
 export const receiptDate=/20\d\d(?:年|-)\d{1,2}(?:月|-)\d{1,2}日?\s+\d{1,2}:\d{2}(?::\d{2})?/;
 
+export function normalizedDate(text){
+  return text.replace(/(?<!\d)(20\d\d)[年./-](\d{1,2})[月./-](\d{1,2})日?(?!\d)/g,
+    (_,y,m,d)=>y+"-"+m.padStart(2,"0")+"-"+d.padStart(2,"0"));
+}
+
 export function titleCards(page,platform,title) {
   return page.locator(config(platform).listCard).filter({hasText:title});
 }

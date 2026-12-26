@@ -40,8 +40,8 @@ async function dateText(k,v) {
   if(k==="bilibili")return (await v.date.innerText()).trim()+" "+(await v.time.innerText()).trim();
   return (await v.date.innerText()).trim().replace(/\s+/g," ");
 }
-export async function verifySchedule(p,t,{existing=false}={}) {
-  if(!existing)bookingTime(t.scheduleAt,t.platform);
+async function verifySchedule(p,t) {
+  bookingTime(t.scheduleAt,t.platform);
   const v=view(p,t.platform);
   const shown=await active(v) ? await dateText(t.platform,v) : "";
   if(shown!==t.scheduleAt)throw Error("未核实定时开关和预约时间。目标 "+t.scheduleAt+"，官网显示 "+(shown||"未启用"));
@@ -191,6 +191,9 @@ export async function runScheduled(session,s,cmd){
   }
   if(!["submit","recover"].includes(cmd.op)||!r)throw Error("未找到可续查的本批投稿");
   if(r.state==="removed"||r.state==="receipt"&&r.verified)return r;
-  const receipt=await bookedReceipt(s.list,t,r,job.receiptDir||scope,id+"-"+key,{history:cmd.op==="recover"});
-  r=normalizeReceipt({...r,...receipt,state:receipt.verified===true?"receipt":"uncertain"});await save(marker,r);return r;
+  const receipt=await bookedReceipt(s.list,t,r,job.receiptDir||scope,id+"-"+key);
+  const verified=receipt.verified===true && receipt.scheduledAt===r.scheduleAt;
+  r=normalizeReceipt({...r,...receipt,verified,state:verified?"receipt":"uncertain"});
+  if(!verified){delete r.scheduledAt;r.next="recover";}
+  await save(marker,r);return r;
 }

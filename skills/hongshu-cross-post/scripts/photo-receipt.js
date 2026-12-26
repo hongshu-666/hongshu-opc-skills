@@ -1,5 +1,5 @@
 import path from "node:path";
-import {config,receiptDate,titleCards} from "./platforms.js";
+import {config,receiptDate,normalizedDate,titleCards} from "./platforms.js";
 import {capture} from "./evidence.js";
 import {actualTitle,verifyCopy,checkImages} from "./photo-form.js";
 import {fitPhotoPage,mpHome} from "./photo-entry.js";
@@ -49,7 +49,8 @@ export async function rowKey(row,k,action){
    }
    return digest([text.replace(/\s+/g," ").trim()]);
  }
- const time=text.match(receiptDate)?.[0];
+ // Keep the raw timestamp for existing keys. Normalize only previously unreadable dates.
+ const time=(text.match(receiptDate)??normalizedDate(text).match(receiptDate))?.[0];
  if(!time)throw Error("作品行未读到提交时间");
  return digest([time,await row.evaluate(e=>{const img=e.querySelector('img[class^="creator-work-card__image-"],img.content,img');return img?.currentSrc?new URL(img.currentSrc).pathname:"";})]);
 }

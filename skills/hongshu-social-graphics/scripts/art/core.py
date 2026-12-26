@@ -188,7 +188,7 @@ def _box_axis(out, sigma, axis, mode="edge"):
     r = w // 2
     pad = [(0, 0), (0, 0)]
     pad[axis] = (r + 1, r)
-    buf = np.pad(out, pad, mode=mode).astype(np.float32, copy=True)
+    buf = np.pad(out, pad, mode=mode)
     np.add.accumulate(buf, axis=axis, out=buf)
     hi = [slice(None), slice(None)]
     lo = [slice(None), slice(None)]
@@ -470,30 +470,9 @@ def to_rgb_image(arr):
 
 
 def make_journal_paper(H, W, stock="paper", seed=202605):
-    """Warm rice-paper stock matching formal 0.19.0 journal_paper() tone and fine fibers (chunked low peak memory)."""
-    rng = np.random.default_rng(seed)
-    base = hexc(stock)
-    mottle = noise2d(H, W, 220, 3, seed + 1) - 0.5
-    fine = noise2d(H, W, 24, 2, seed + 2) - 0.5
-    fib = Image.new("L", (W, H), 0)
-    d = ImageDraw.Draw(fib)
-    for _ in range(int(W * H / 1700)):
-        x, y = rng.uniform(0, W), rng.uniform(0, H)
-        ang = rng.uniform(0, np.pi)
-        L = rng.uniform(8, 28)
-        d.line([(x, y), (x + np.cos(ang) * L, y + np.sin(ang) * L)], fill=int(rng.uniform(35, 95)), width=1)
-    fib_arr = np.asarray(fib, np.float32) / 255.0
-    paper = np.empty((H, W, 3), np.float32)
-    for y0 in range(0, H, 128):
-        y1 = min(H, y0 + 128)
-        chunk = paper[y0:y1]
-        chunk[...] = base
-        factor = mottle[y0:y1] * 0.024
-        factor += fine[y0:y1] * 0.012
-        factor += 1.0
-        chunk *= factor[..., None]
-        factor = fib_arr[y0:y1] * (-0.030)
-        factor += 1.0
-        chunk *= factor[..., None]
-        np.clip(chunk, 0.0, 1.0, out=chunk)
-    return paper
+    """Use the same sheet coordinates as the journal. Rendering imports no fonts."""
+    from render import journal_paper
+    base = "#" + bytes(round(float(c) * 255) for c in hexc(stock)).hex()
+    height = 2880 if (W, H) == (2160, 1280) else H
+    sheet = journal_paper((W, height), base, seed)
+    return np.asarray(sheet.crop((0, height-H, W, height)), dtype=np.float32) / 255.0

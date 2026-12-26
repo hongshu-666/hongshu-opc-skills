@@ -1,6 +1,7 @@
-"""Four independent media cases; offline fixtures do not certify external model accuracy."""
+"""Offline media cases do not certify external model accuracy."""
 from pathlib import Path
 import json
+import subprocess
 import sys
 import tempfile
 import time
@@ -9,58 +10,67 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from media_common import acquisition, acquisition_denied, fetch_verified_media, merge_transcript
+import media_common as media
+from media_common import merge_transcript
 
 
 class MediaCases(unittest.TestCase):
     def test_unauthenticated_403_allows_route_b(self):
-        from douyin_collect import _candidate_urls, media_script, prepare_one
+        from douyin_collect import prepare_one
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            path = root / "source.json"
-            path.write_text("{}", encoding="utf-8")
-            with patch("media_common.subprocess.run") as mocked_curl, patch("media_common.executable", return_value="curl"):
-                mocked_curl.return_value.returncode = 22
-                mocked_curl.return_value.stderr = "curl: (22) The requested URL returned error: 403"
-                with self.assertRaisesRegex(RuntimeError, "403"):
-                    fetch_verified_media(["blob:https://www.douyin.com/abc", "https://v26-web.douyinvod.com/test"], "douyin", root / "media.m4a", state_path=path)
-            saved_acq = json.loads(path.read_text(encoding="utf-8"))["acquisition"]
-            self.assertFalse(saved_acq.get("blocked"))
-            self.assertEqual(saved_acq["attempts"], [{"route": "A", "outcome": "failed", "detail": "curl 退出码 22: curl: (22) The requested URL returned error: 403"}])
-            state = acquisition(path, "begin", route="B")
-            self.assertEqual([a["route"] for a in state["acquisition"]["attempts"]], ["A", "B"])
+            source = root / "source.json"
+            media.write_json(source, {"url": "https://www.douyin.com/video/1000000000000000001",
+                                      "output_dir": str(root / "out"), "title": "示例",
+                                      "videos": [{"src": "https://test.douyinvod.com/video/tos/example"}]})
 
-            dy_info = {
-                "url": "https://www.douyin.com/video/7310051440246967590",
-                "title": "学会好好说话",
-                "author": "胡说老王",
-                "published": "2023-12-08",
-                "output_dir": str(root / "out"),
-                "videos": [
-                    {"src": "blob:https://www.douyin.com/4d955d61", "duration": 370.134, "sources": ["https://v26-web.douyinvod.com/video/tos/x", "https://www.douyin.com/aweme/v1/play/?video_id=v02"]},
-                    {"src": "", "duration": None},
-                ],
-                "audioUrls": ["https://v26-web.douyinvod.com/x/media-audio-und-mp4a/?a=6383"],
-            }
-            cands = _candidate_urls(dy_info)
-            self.assertIn("/video/tos/", cands[0])
-            self.assertIn("/aweme/v1/play/", cands[1])
-            self.assertIn("media-audio-und-mp4a", cands[-1])
-            obs_file = root / "obs.json"
-            obs_file.write_text(json.dumps(dy_info, ensure_ascii=False), encoding="utf-8")
-            ms = media_script(obs_file, root / "media.js")
-            self.assertEqual(ms["candidate_count"], 3)
+            def curl(argv, **kwargs):
+                self.assertIn("--fail", argv)
+                progress = "" if "--silent" in argv else "  % Total    % Received % Xferd  Average Speed   Time\n"
+                error = "curl: (22) The requested URL returned error: 403\n" if "--show-error" in argv else ""
+                return subprocess.CompletedProcess(argv, 22, "", progress + error)
 
-            dy_src = root / "dy-source.json"
-            dy_src.write_text(json.dumps(dy_info, ensure_ascii=False), encoding="utf-8")
-            with patch("media_common.subprocess.run") as mocked_curl, patch("media_common.executable", return_value="curl"):
-                mocked_curl.return_value.returncode = 22
-                mocked_curl.return_value.stderr = "HTTP Error 403: Forbidden"
-                needs = prepare_one(dy_src)
-            self.assertEqual(needs["status"], "needs_media")
-            self.assertEqual(needs["route"], "B")
-            self.assertTrue(Path(needs["media_script"]).is_file())
+            with patch("media_common.subprocess.run", curl), patch("media_common.executable", return_value="curl"):
+                result = prepare_one(source, work_dir=root / "work")
+            self.assertEqual((result["status"], result["route"]), ("needs_media", "B"))
+            self.assertTrue(Path(result["media_script"]).is_file())
+            state = media.acquisition(result["manifest"], "begin", route="B")["acquisition"]
+            self.assertEqual([(a["route"], a["outcome"]) for a in state["attempts"]],
+                             [("A", "failed"), ("B", "pending")])
+
+    def test_cleanup_stops_at_changed_note(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve()
+            note, video = work / "note.md", work / "media.mp4"
+            video.write_bytes(b"video")
+            note.write_text("old", encoding="utf-8")
+            page = work / "visual/abcdef123456-1.jpg"
+            page.parent.mkdir()
+            page.write_bytes(b"example")
+            path = work / "manifest.json"
+            rel = page.relative_to(work).as_posix()
+            data = dict(url="https://www.douyin.com/video/1000000000000000001", output=str(note),
+                        output_sha256=media._sha256(note), media=str(video),
+                        acquisition=dict(attempts=[dict(outcome="success", download_sig=media.media_signature(video))]),
+                        visual=dict(files={rel: media._sha256(page)}, pages={rel: {}}))
+            media.write_json(path, data)
+            digest = media._sha256
+
+            def audited(*args, audited):
+                audited[path] = data
+                return dict(media_hold=[], issues={})
+
+            def changed(file):
+                if file == page:
+                    note.write_text("changed", encoding="utf-8")
+                return digest(file)
+
+            with patch.object(media, "audit_batch", audited), patch.object(media, "_sha256", changed), patch.object(media, "_trash") as trash:
+                report = media.cleanup_batch(work, True)
+            self.assertEqual(report["files"], [])
+            self.assertTrue(report["media_hold"])
+            trash.assert_not_called()
 
     def test_finalize_blocks_unpunctuated_wall_of_text(self):
         from douyin_collect import finalize
@@ -146,8 +156,7 @@ class MediaCases(unittest.TestCase):
         rows = [{"start": i, "end": i + 1, "speaker": str(i)} for i in range(3)]
         body, count = merge_transcript(asr, rows, 3)
         self.assertEqual(count, 3)
-        for number, word in enumerate("甲乙丙", 1):
-            self.assertIn(f"说话人{number}：{word}", body)
+        self.assertEqual(body, "说话人1：甲\n\n说话人2：乙\n\n说话人3：丙")
 
 
 if __name__ == "__main__":

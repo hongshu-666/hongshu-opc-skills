@@ -4,8 +4,8 @@ import {home,launch,backgroundTab} from "./runtime.js";
 import {read} from "./control.js";
 import {ledger} from "./batch.js";
 import {boundAccount,accountVerifier} from "./account.js";
-import {config,receiptDate} from "./platforms.js";
-import {listing,locate} from "./scheduled-receipt.js";
+import {config,receiptDate,normalizedDate} from "./platforms.js";
+import {listing,locate,confirmBooking} from "./scheduled-receipt.js";
 import {openList,rowKey,openXhsDrafts} from "./photo-receipt.js";
 import {photoIdentity} from "./photo-entry.js";
 import {withLease} from "./lease.js";
@@ -23,8 +23,20 @@ function argsMap(args){
   if(opts.date&&!/^\d{4}-\d\d-\d\d$/.test(opts.date))throw Error("日期使用 YYYY-MM-DD");
   return opts;
 }
-export function mpQueryAction(r){
+function mpQueryAction(r){
   return r?.action==="broadcast"||r?.action==="publish"?"broadcast":"draft";
+}
+function recordDay(r){
+  if(r.scheduleAt)return normalizedDate(r.scheduleAt).slice(0,10);
+  const absolute=typeof r.time==="number" || /T.*(?:Z|[+-]\d\d:?\d\d)$/.test(r.time);
+  if(!absolute && typeof r.time==="string"){
+    const day=normalizedDate(r.time).match(/^20\d\d-\d\d-\d\d/)?.[0];
+    if(day)return day;
+  }
+  const stamp=absolute?r.time:r.utc??r.started;
+  if(stamp==null)return;
+  const ms=new Date(stamp).getTime();
+  if(Number.isFinite(ms))return new Date(ms+8*3600000).toISOString().slice(0,10);
 }
 async function checkPage(ctx,page,k,rows,opts){
   const saved=await read(path.join(home,"accounts",k+".json"));
@@ -38,7 +50,12 @@ async function checkPage(ctx,page,k,rows,opts){
     ?[{action:"broadcast",sel:".publish_record_history .weui-desktop-mass__content",tag:"[发表记录] "},{action:"draft",sel:".weui-desktop-card[data-appid]",tag:"[草稿箱] "}]
     :opts.drafts?[{action:"draft",tag:""}]:[{action:null,sel:config(k).listCard,tag:""}];
   if(k==="xhs" && opts.batch && rows.some(xhsDraft))views.push({action:"draft",tag:""});
-  const matchesDate=s=>!opts.date||s.replace(/年|月|[/.]/g,"-").replace(/日/g,"").includes(opts.date);
+  const matchesDate=s=>{
+    if(!opts.date)return true;
+    const text=normalizedDate(s);
+    const booking=text.match(/^\s*(?:预约|定时|将于).*?(20\d\d-\d\d-\d\d)/m);
+    return booking?booking[1]===opts.date:text.includes(opts.date);
+  };
   for(const v of views){
     const bucket=rows.map((r,i)=>[r,i]).filter(([r])=>k==="xhs"
       ? xhsDraft(r)===(v.action==="draft") : !v.action||mpQueryAction(r)===v.action);
@@ -59,13 +76,13 @@ async function checkPage(ctx,page,k,rows,opts){
         if(r.account!==saved.display)throw Error("记录账号与当前绑定不一致");
         if(r.scheduleAt){
           const t={platform:k,media:r.media||"video",title:r.title,scheduleAt:r.scheduleAt,includeTitle:r.includeTitle};
-          const hit=await locate(page,t,r,false,true);
+          const hit=await locate(page,t,r);
           if(!hit)throw Error("当前列表未唯一核实该稿，保留原状态");
           const text=await hit.r.innerText();
-          const scheduleText=text.split("\n").filter(line=>/预约|定时|将于/.test(line)).join(" ");
-          const date=scheduleText.match(receiptDate)?.[0].replace(/[年月]/g,"-").replace(/日/g,"").replace(/-(\d)(?=[- ])/g,"-0$1").slice(0,16);
-          const minute=hit.booking?.minute||(k!=="xhs" && date===r.scheduleAt?date:undefined);
-          Object.assign(row,{verified:!!minute,status:hit.booking?.status||(minute?"已回读预约时刻":"已定位同稿，预约分钟待核"),observedMinute:minute,key:hit.key.id,display:text.slice(0,180)});
+          const {booking,reason}=await confirmBooking(hit,t);
+          Object.assign(row,{key:hit.key.id,display:text.slice(0,180)},booking
+            ? {verified:true,status:booking.status,observedMinute:booking.minute}
+            : {verified:false,status:"预约待核实",reason,next:"recover"});
         }else{
           if(!r.key)throw Error(xhsDraftView?"尚无已核实草稿 ID，请续跑原批次只查草稿回执":"旧记录缺作品编号，保留原状态");
           const hits=[];
@@ -76,7 +93,7 @@ async function checkPage(ctx,page,k,rows,opts){
           if(hits.length!==1)throw Error("当前列表未唯一核实该稿");
           Object.assign(row,{verified:true,key:r.key,display:(await hits[0].innerText()).slice(0,180)});
         }
-      }catch(e){row.verified=false;row.reason=e.message.split("Call log")[0];}
+      }catch(e){row.verified=false;row.reason=e.message.split("Call log")[0];if(r.scheduleAt)row.next="recover";}
       results[i]=row;
     }
     if(!opts.batch)for(const s of (await cards.allInnerTexts()).map(t=>t.trim()).filter(Boolean))
@@ -104,8 +121,9 @@ export async function query(args) {
   if(opts.platform && opts.platform!=="mp")config(opts.platform);
   if(opts.platform)rows=rows.filter(r=>r.platform===opts.platform);
   if(opts.platform==="xhs" && !opts.batch)rows=rows.filter(r=>(r.action==="draft")===!!opts.drafts);
-  if(opts.type)rows=rows.filter(r=>r.media===opts.type);
-  if(opts.date)rows=rows.filter(r=>r.scheduleAt?.startsWith(opts.date));
+  // Legacy immediate video markers used utc without media. Never rewrite them during queries.
+  if(opts.type)rows=rows.filter(r=>(r.media??(r.utc && !r.scheduleAt && r.platform!=="mp"?"video":undefined))===opts.type);
+  if(opts.date)rows=rows.filter(r=>recordDay(r)===opts.date);
   const local=rows.map(r=>({file:r.file,platform:r.platform,account:r.account,title:r.title,at:r.scheduleAt,...(r.platform==="xhs"&&r.action==="draft"?{action:"draft"}:{}),state:r.state}));
   const items=state&&Object.entries(state.items).filter(([key])=>!opts.item||key===opts.item)
     .map(([key,r])=>({key,state:r.state,clicked:rows.some(v=>v.session===r.session && v.state==="receipt")?true:r.clicked??(["submitting","uncertain"].includes(r.state)||rows.some(v=>v.session===r.session)?null:false),reason:r.reason,next:r.next}));

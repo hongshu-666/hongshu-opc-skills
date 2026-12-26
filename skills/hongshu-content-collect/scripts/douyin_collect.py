@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
     media_commands, prepare_result, run_media_cli, source_prepare_args,
     NoSpeechDetected, acquisition, cancel_pending_acquisition, checked_draft, clean_douyin_author, clean_topic_title, diarize_existing,
-    executable, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
+    DirectMediaForbidden, EnvironmentBlocked, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, normalize_published_date,
     image_count, image_text_count, reassess_repetition, image_draft_body, probe_media, read_json, record_manifest, retarget_prepared, run_asr, safe_error,
     transcribe_and_merge, work_dir_with_fallback, work_identity, write_draft, write_json,
@@ -360,7 +360,8 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         **({"tags": info["tags"]} if info.get("tags") else {}),
     }
 
-    result.pop("error", None)
+    for key in ("error", "route", "media_script", "import_target"):
+        result.pop(key, None)
     if content_type in ("图文", "纯文字"):
         if image_text_count(image_texts) < 0:
             raise ValueError('image_texts 必须按图序提供字符串列表，无字图用 "" 占位')
@@ -402,37 +403,59 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         media = (work / ("media.m4a" if any("media-audio" in u for u in candidates) else "media.mp4")).resolve()
     else:
         raise RuntimeError("视频 source 需提供已下载的本地 media，或从 <video><source>／performance 提取的 audioUrls／source_urls")
-    if info.get("media_incomplete") or result.get("acquisition", {}).get("blocked"):
-        raise RuntimeError("已知媒体不完整或获取已受限；不作为完整录入")
+    if info.get("media_incomplete"):
+        raise RuntimeError("已知媒体不完整；不作为完整录入")
+    budget = result.get("acquisition", {})
+    if budget.get("blocked"):
+        return record_manifest(manifest, result, status="blocked", error="平台已明确限制访问，停止获取")
 
     media_kind = info.get("media_kind")
     if not media.is_file() or not media.stat().st_size:
         if not candidates:
             raise RuntimeError("没有已下载的非空媒体")
-        write_json(manifest, result)
+        attempts = budget.get("attempts", [])
+        last = attempts[-1] if attempts else {}
+        if last.get("outcome") == "pending" or budget.get("visual", {}).get("outcome") == "pending":
+            raise RuntimeError("上次获取结果未知，先核实该次，不重复获取")
         dl_stage = time.perf_counter()
+        dl = None
         try:
-            dl = fetch_verified_media(candidates, "douyin", media, state_path=manifest, route="auto", require_audio=True, expected_duration=expected_dur, attributed_urls=attr_urls)
-        except Exception as exc:
-            result["acquisition"] = read_json(manifest).get("acquisition", {})
-            script_out: str | None = None
-            script_urls = [u for u in candidates if u in attr_urls] if attr_urls else candidates
-            if active_video is not None and script_urls:
+            if not (last.get("route") == "A" and last.get("outcome") == "failed"):
+                write_json(manifest, result)
                 try:
-                    obs = work / "observation.json"
-                    write_json(obs, {"url": result["url"], "videos": [active_video], "audioUrls": script_urls})
-                    media_script(obs, work / "media.js")
-                    script_out = str(work / "media.js")
-                except Exception:
-                    pass
-            timings["prepare_total"] = round(time.perf_counter() - started, 3)
-            result.update(
-                status="needs_media", route="B", error=safe_error(exc), candidate_urls=candidates,
-                attributed_urls=sorted(attr_urls), expected_duration=expected_dur, import_target=str(media),
-                **({"media_script": script_out} if script_out else {}), timings=timings,
-            )
-            write_json(manifest, result)
-            return result
+                    dl = fetch_verified_media(candidates, "douyin", media, state_path=manifest, route="A",
+                                              require_audio=True, expected_duration=expected_dur, attributed_urls=attr_urls)
+                except DirectMediaForbidden:
+                    budget = result["acquisition"] = read_json(manifest)["acquisition"]
+                    attempts = budget["attempts"]
+                    last = attempts[-1]
+                    if last["outcome"] != "failed":
+                        raise
+                    last["plain_403"] = True
+            if dl is None:
+                if not last.get("plain_403") or len(attempts) + bool(budget.get("visual")) >= 4:
+                    raise RuntimeError("上次获取未满足切换条件或预算已尽，保留缺口")
+                obs = work / "observation.json"
+                script = work / "media.js"
+                if not active_video:
+                    raise RuntimeError("缺少同篇播放器凭证，保留缺口")
+                script_urls = [u for u in candidates if u in attr_urls] if attr_urls else candidates
+                write_json(obs, {"url": result["url"], "videos": [active_video], "audioUrls": script_urls})
+                media_script(obs, script)
+                timings["prepare_total"] = round(time.perf_counter() - started, 3)
+                return record_manifest(manifest, result, status="needs_media", route="B", error=last["detail"],
+                                       candidate_urls=candidates, attributed_urls=sorted(attr_urls), expected_duration=expected_dur,
+                                       import_target=str(media), media_script=str(script), timings=timings)
+        except Exception as exc:
+            if not last.get("plain_403"):
+                result["acquisition"] = read_json(manifest).get("acquisition", {})
+            if result["acquisition"].get("blocked"):
+                return record_manifest(manifest, result, status="blocked", error="平台已明确限制访问，停止获取")
+            local = isinstance(exc, OSError) or is_environment_error(exc)
+            record_manifest(manifest, result, status="environment_blocked" if local else "failed", error=safe_error(exc))
+            if local:
+                raise EnvironmentBlocked(safe_error(exc)) from None
+            raise
         result["acquisition"] = read_json(manifest).get("acquisition", {})
         timings["download"] = round(time.perf_counter() - dl_stage, 3)
         result["duration"] = dl.get("duration") or expected_dur

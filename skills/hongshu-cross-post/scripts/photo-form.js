@@ -1,12 +1,12 @@
 import {readFile} from "node:fs/promises";
-import {topics} from "./editor.js";
+import {topics,douyinBody} from "./editor.js";
 import {compareImages} from "./evidence.js";
 import {originalSwitch} from "./original.js";
 import {config} from "./platforms.js";
 import {readText,displayText} from "./page.js";
 
 const fields={
-  douyin:{title:'input[placeholder="添加作品标题"]',body:'.editor-comp-publish[contenteditable=true]',thumb:'[class^="img-"] > img',file:'input[multiple][type=file][accept*="image/png"]'},
+  douyin:{title:'input[placeholder="添加作品标题"]',body:douyinBody,thumb:'[class^="img-"] > img',file:'input[multiple][type=file][accept*="image/png"]'},
   xhs:{title:'input[placeholder*="填写标题"]',body:'.tiptap[contenteditable=true]',thumb:'.format-img .img.preview',file:'input.upload-input[multiple][type=file]'},
   mp:{title:'.title-editor__input .ProseMirror',body:'.share-text__input .ProseMirror',thumb:'.image-selector__bottom-list-item',file:'.js_upload_btn_container input[type=file][multiple][accept*="image/bmp"]'}
 };
@@ -67,10 +67,6 @@ export async function checkImages(p,k,m,stage="上传后核对"){
   const scores=await p.evaluate(compareImages,{mode:"batch",originals,thumbs,crops});
   if(scores.some((r,i)=>r[i]>.12||r.some((s,j)=>i!==j&&m.photos[i].sha256!==m.photos[j].sha256&&s<=r[i])))throw Error("官网预览与原图逐页比对失败："+JSON.stringify(scores.map(r=>r.map(s=>+s.toFixed(3)))));
   return {count:scores.length,distances:scores.map((r,i)=>+r[i].toFixed(4))};
-}
-function topicSpec(m){
-  const ed=fields.douyin.body,q=JSON.stringify;
-  return {input:{css:ed},tokens:m.topics.map(n=>({css:ed+' [contenteditable=false]:has-text('+q("#"+n)+')'})),choices:m.topics.map(n=>({css:':is(:text-is('+q("#"+n)+'),:text-is('+q(n)+')):not(.editor-comp-publish *):not(.editor-comp-publish)'}))};
 }
 function musicRequest(value) {
   if (value == null || value === "") return null;
@@ -163,9 +159,9 @@ export async function verifyCopy(p,t,m,prepared){
   const f=fields[t.platform],title=await readText(p.locator(f.title)),value=await readText(p.locator(f.body));
   if(displayText(title)!==actualTitle(t,m))throw Error("官网标题与本次清单不同");
   if(JSON.stringify(coreLines(value))!==JSON.stringify(coreLines(m.caption)))throw Error("官网正文或分段与清单不同："+JSON.stringify(coreLines(value).map(s=>s.length))+" / "+JSON.stringify(coreLines(m.caption).map(s=>s.length)));
-  if(t.platform!=="mp"&&m.topics.length)await topics(p,config(t.platform),{...t,topics:m.topics,body:m.caption},topicSpec(m),true);
+  if(t.platform!=="mp"&&m.topics.length)await topics(p,config(t.platform),{...t,topics:m.topics,body:m.caption},null,true);
   if(t.platform==="douyin")return photoStep("回读配乐与自主声明",()=>verifyDouyinOptions(p,t,prepared));
-  if(t.platform==="xhs"&&t.original)return prepared?.skipped?{skipped:prepared.skipped}:photoStep("回读原创声明",()=>originalSwitch(p,{...t,declaration:{acceptOriginalTerms:true}},false),"小红书图文");
+  if(t.platform==="xhs"&&t.original===true)return prepared?.skipped?{skipped:prepared.skipped}:photoStep("回读原创声明",()=>originalSwitch(p,t,false,true),"小红书图文");
 }
 export async function preparePhoto(p,t,m){
   const k=t.platform,f=fields[k];
@@ -180,8 +176,8 @@ export async function preparePhoto(p,t,m){
   const title=p.locator(f.title),ed=p.locator(f.body);
   if(k!=="douyin"||t.includeTitle)await title.fill(actualTitle(t,m));
   if(k==="mp"||!m.topics.length)await typeParagraphs(p,ed,m.caption);
-  else await topics(p,config(k),{...t,topics:m.topics,body:m.caption},topicSpec(m));
-  const orig=k==="xhs"&&t.original?await photoStep("原创声明",()=>originalSwitch(p,{...t,declaration:{acceptOriginalTerms:true}},true),"小红书图文"):null;
+  else await topics(p,config(k),{...t,topics:m.topics,body:m.caption});
+  const orig=k==="xhs"&&t.original===true?await photoStep("原创声明",()=>originalSwitch(p,t,true,true),"小红书图文"):null;
   if(k==="douyin"){
     const request=musicRequest(t.music);
     if(request)await photoStep("选择音乐",()=>selectMusic(p,request));

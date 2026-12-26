@@ -11,7 +11,6 @@ import ast
 import importlib.util
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -257,7 +256,9 @@ def _run_child(scene_path, out_art, subj_npz):
     out_path = Path(out_art)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     im = canvas.save(out_path)
-    if Path(out_path).read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+    with out_path.open("rb") as stream:
+        magic = stream.read(8)
+    if magic != b"\x89PNG\r\n\x1a\n":
         raise ValueError("输出不是真实 PNG 文件。")
     _validate_output(out_path)
     subjs = getattr(canvas, "_subjects", [])
@@ -329,9 +330,7 @@ def main():
             raise ValueError("场景子进程未生成底图 PNG。")
         im = _validate_output(tmp_art)
         metrics = analyze_artwork(im, subj_npz if subj_npz.is_file() else None)
-        tmp_dst = out_art.with_name(f".{out_art.name}.tmp")
-        shutil.copyfile(tmp_art, tmp_dst)
-        os.replace(tmp_dst, out_art)
+        os.replace(tmp_art, out_art)
         res = {
             "ok": True,
             "art": str(out_art),

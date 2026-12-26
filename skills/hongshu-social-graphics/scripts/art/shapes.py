@@ -479,7 +479,7 @@ def resolve_arm_geometry(person_or_shoulder, target=None, elbow=None, hand=None,
         w_shoulder = float(w_shoulder if w_shoulder is not None else 44.0)
         max_reach = float(max_reach or max(190.0, w_shoulder * 5.2))
         if target is None and hand is not None and _is_point(hand):
-            target, hand = hand, None
+            target = hand
         if not _is_point(target):
             raise ValueError('target 须为 (x, y) 两个数字。')
         # Legacy 3-point positional call: arm(shoulder, elbow, hand) -> target holds elbow, elbow holds hand.
@@ -547,23 +547,11 @@ def make_arm_masks(H, W, geom):
 def build_arm_mask(H, W, shoulder, elbow=None, hand=None, w_shoulder=44.0, w_wrist=None,
                    max_reach=None, bend="down", gesture="relaxed", side="near", target=None):
     """Unified 2-bone IK arm & gesture masks (legacy `build_arm_mask(H,W,shoulder,elbow,hand)` retained)."""
-    if isinstance(shoulder, dict):
-        geom = resolve_arm_geometry(shoulder, target=target, elbow=elbow, hand=hand, side=side,
-                                    bend=bend, gesture=gesture, w_shoulder=w_shoulder,
-                                    w_wrist=w_wrist, max_reach=max_reach)
-    elif target is not None:
-        geom = resolve_arm_geometry(shoulder, target=target, elbow=elbow, hand=hand, side=side,
-                                    bend=bend, gesture=gesture, w_shoulder=w_shoulder,
-                                    w_wrist=w_wrist, max_reach=max_reach)
-    else:
-        if elbow is not None and hand is not None:
-            geom = resolve_arm_geometry(shoulder, target=hand, elbow=elbow, side=side, bend=bend,
-                                        gesture=gesture, w_shoulder=w_shoulder, w_wrist=w_wrist,
-                                        max_reach=max_reach)
-        else:
-            geom = resolve_arm_geometry(shoulder, target=elbow, elbow=None, hand=hand, side=side,
-                                        bend=bend, gesture=gesture, w_shoulder=w_shoulder,
-                                        w_wrist=w_wrist, max_reach=max_reach)
+    if not isinstance(shoulder, dict) and target is None and hand is None:
+        target, elbow = elbow, None
+    geom = resolve_arm_geometry(shoulder, target=target, elbow=elbow, hand=hand, side=side,
+                                bend=bend, gesture=gesture, w_shoulder=w_shoulder,
+                                w_wrist=w_wrist, max_reach=max_reach)
     return make_arm_masks(H, W, geom)
 
 

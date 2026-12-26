@@ -1,5 +1,5 @@
 import {bindChannelTopics} from "./channels.js";
-import {biliDeclaration,originalSwitch} from "./original.js";
+import {biliDeclaration,originalSwitch,validateChoices} from "./original.js";
 import {find, readText, displayText} from "./page.js";
 
 async function typeRichText(page, ed, body, names, pick) {
@@ -21,6 +21,57 @@ async function typeRichText(page, ed, body, names, pick) {
   }
 }
 
+// Resolve the active editor, its popup and the exact option together. No document-wide text locator.
+async function pickTopic(ed,part){
+  await ed.evaluate(async (editor,label)=>{
+    const visible=e=>e.getClientRects().length && e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+    const owner=editor.closest('[data-topic-editor],.editor-comp,.editor-comp-wrapper,.editor-container,.tiptap-wrapper,[class^="editor-container-"]');
+    const xhs=editor.matches(".tiptap");
+    const lists=xhs?".items,[role=listbox]":"[data-topic-list],.topic-list,.mention-list,.hashtag-list,[role=listbox]";
+    const rows=xhs?".item .name":'[role=option],[data-topic-id],.topic-item,.mention-item,.hashtag-item';
+    const stop=Date.now()+2500;
+    do{
+      if(!editor.isConnected || document.activeElement!==editor || !editor.matches(".editor-comp-publish,.tiptap"))
+        throw Error("当前话题编辑器已变化");
+      const references=e=>[e.getAttribute("aria-controls"),e.getAttribute("aria-owns")].join(" ").trim();
+      const ids=references(editor);
+      let menus=[];
+      if(ids){
+        for(const id of new Set(ids.split(/\s+/))){
+          const nodes=document.querySelectorAll("#"+CSS.escape(id));
+          if(nodes.length>1)throw Error("话题联想区归属不唯一");
+          if(nodes[0]?.matches(lists))menus.push(nodes[0]);
+        }
+      }else if(owner && owner.querySelectorAll('[contenteditable=true]').length===1){
+        menus=[...owner.querySelectorAll(lists)].filter(m=>!m.matches('[role=listbox]:not([data-topic-list]):not([aria-label*="话题"])'));
+      }
+      menus=menus.filter(m=>visible(m)&&!editor.contains(m)&&!m.contains(editor));
+      if(menus.length>1)throw Error("当前编辑器的话题联想区不唯一");
+      if(menus.length){
+        const menu=menus[0];
+        if(menu.id && [...document.querySelectorAll('[aria-controls],[aria-owns]')].some(e=>e!==editor && references(e).split(/\s+/).includes(menu.id)))
+          throw Error("话题联想区归属不唯一");
+        const matches=[...menu.querySelectorAll(rows)].filter(e=>{
+          if(!visible(e)||e.closest(lists)!==menu)return false;
+          const text=e.innerText.trim();
+          return text===label || !xhs && text===label.slice(1) && (e.hasAttribute("data-topic-id") || menu.matches('[data-topic-list],.topic-list,.hashtag-list,[aria-label*="话题"]'));
+        });
+        if(matches.length>1)throw Error("话题联想项不唯一");
+        if(matches.length){
+          const option=matches[0];
+          const forbidden='button,input,a[href],[role=button],[aria-disabled=true],[disabled],xhs-publish-btn,[class*=submit i],[class*=publish-btn i],[class*=publish-button i]';
+          if(option.closest(forbidden)||option.querySelector(forbidden)||getComputedStyle(option).pointerEvents==="none")
+            throw Error("话题候选不是可用的联想项");
+          option.click();
+          return;
+        }
+      }
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }while(Date.now()<stop);
+    throw Error("无法确认当前编辑器的话题联想区与对应候选，已停止");
+  },part);
+}
+
 async function bindTopics(page, body, topics, verifyOnly=false) {
   const ed=page.locator('.tiptap[contenteditable=true]');
   if (!Array.isArray(topics) || !topics.length) throw Error("请列明正文中须绑定的话题，名称不含 #");
@@ -29,8 +80,7 @@ async function bindTopics(page, body, topics, verifyOnly=false) {
   if (!verifyOnly) {
     await ed.fill("");
     await typeRichText(page, ed, body, names, async s => {
-      const exact=page.locator(".items:visible .item .name").filter({hasText:new RegExp("^"+s.replace(/[.*+?^$(){}|[\]\\]/g,"\\$&")+"$")});
-      await exact.click();
+      await pickTopic(ed,s);
       // The editor appends one space; the user's next segment supplies its own separator.
       if ((await ed.innerText()).endsWith("\u00a0")) await ed.press("Backspace");
     });
@@ -51,6 +101,7 @@ function topicNames(t) {
     if(!names.includes(m[1]))throw Error("正文中有未核对的话题 "+m[1]);
   return names;
 }
+export const douyinBody='.editor-comp-publish[contenteditable=true]';
 export const bilibiliDescription = {css: '.ql-editor[contenteditable="true"][data-placeholder*="相关信息"]'};
 
 export function platformBody(t) {
@@ -77,15 +128,14 @@ export function platformBody(t) {
 }
 
 export function validateFields(t) {
+  validateChoices(t,false);
   topicNames(t);
   if (t.platform === "bilibili") {
-    if(!t.declaration?.category?.trim()) throw Error("请补齐B站必填创作声明类别");
     for (const match of platformBody(t).matchAll(/(?:^|\s)#([\p{L}\p{N}_]+)(?=$|[\s#，。！？、；：,.!?;:])/gu))
       throw Error("请将清单里的话题「" + match[1] + "」加入 B站独立标签后重试");
   }
   if (t.platform === "douyin" && t.declaration == null) return;
   if (t.platform === "channels" && (typeof t.shortTitle!=="string" || !t.shortTitle.trim())) throw Error("请提供视频号短标题，完整标题将进入视频描述");
-  if (["xhs","channels"].includes(t.platform) && !["原创","原创声明","声明原创"].includes(t.declaration?.value)) throw Error("请核对本次原创声明意愿");
   if (!t.declaration || typeof t.declaration.value!=="string" || !t.declaration.value.trim())
     throw Error("请根据作者意愿和当前平台控件列出原创、自制或对应声明。缺少对应入口须报告");
 }
@@ -100,6 +150,25 @@ export async function topics(page,cfg,t,spec,verifyOnly=false) {
   if(t.platform==="channels") return bindChannelTopics(page,t,!verifyOnly);
   if(!names.length) return {bound:[]};
   if(t.platform==="xhs") return bindTopics(page,t.body,names,verifyOnly);
+  if(t.platform==="douyin"){
+    const ed=await find(page,cfg,{css:douyinBody});
+    if(!verifyOnly){
+      await ed.focus();
+      await ed.press("ControlOrMeta+a");
+      await ed.press("Backspace");
+      if(displayText(await ed.innerText()) || await ed.locator("[contenteditable=false]").count()) throw Error("抖音正文未清空");
+      await typeRichText(page,ed,t.body,names,part=>pickTopic(ed,part));
+      await ed.locator("[contenteditable=false]:visible").nth(names.length-1).waitFor();
+    }
+    const labels=await ed.evaluate(editor=>[...editor.querySelectorAll("[contenteditable=false]")].filter(e=>
+      e.closest("[contenteditable=true]")===editor && e.getClientRects().length &&
+      e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) &&
+      !e.closest('[role=listbox],[role=option],[class*=suggest i],[class*=recommend i]')).map(e=>e.innerText));
+    const bound=labels.map(displayText).filter(s=>s.startsWith("#"));
+    if(bound.length!==names.length || names.some(n=>!bound.includes("#"+n)))
+      throw Error("未核实抖音正文中唯一且完整的已绑定话题");
+    return {bound:names};
+  }
   if(!spec?.tokens || !Array.isArray(spec.tokens) || spec.tokens.length!==names.length)
     throw Error("按清单为各个成品话题链接或标签芯片指定定位");
   if(!verifyOnly && t.platform==="bilibili") {
@@ -108,22 +177,6 @@ export async function topics(page,cfg,t,spec,verifyOnly=false) {
       const input=await find(page,cfg,spec.input);
       await input.fill(name);await input.press("Enter");
     }
-  }
-  if(!verifyOnly && t.platform==="douyin") {
-    const ed=await find(page,cfg,spec.input);
-    await ed.focus();
-    await ed.press("ControlOrMeta+a");
-    await ed.press("Backspace");
-    if(displayText(await ed.innerText()) || await ed.locator("[contenteditable=false]").count()) throw Error("抖音正文未清空");
-    await typeRichText(page, ed, t.body, names, async part => {
-      const q=spec.choices?.[names.indexOf(part.slice(1))];
-      const options=page.locator(q.css).filter({visible:true});
-      await options.first().waitFor();
-      if(await options.count()!==1) throw Error("联想项不唯一");
-      const opt=options.first();
-      if(![part,part.slice(1)].includes((await opt.innerText()).trim()))throw Error("联想项与目标话题不同");
-      await opt.click();
-    });
   }
   for(const [i,name] of names.entries()){
     const token=spec.tokens[i];

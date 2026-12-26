@@ -1,4 +1,4 @@
-"""Two article questions: body byline preservation and partial-batch saving."""
+"""Offline WeChat article cases."""
 import argparse
 import contextlib
 import io
@@ -24,16 +24,16 @@ class ArticleTests(unittest.TestCase):
             body.write_text(item['body'], encoding='utf-8')
             item.update(index='01', body_path=str(body), input_url='https://mp.weixin.qq.com/s/fixture')
             saved = collect.note_text(item, {'tags': ['阅读']})
-        self.assertIn('作者：张三', saved.split('---', 2)[2])
+        self.assertEqual(saved.split('---', 2)[2].strip(), '作者：张三\n\n今天分享一本好书。')
 
     def test_blocked_item_does_not_block_ready_save(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             output = root / 'notes'
             body = root / 'body.md'
-            body.write_text('今天分享一本好书。', encoding='utf-8')
-            ready = {'index': '01', 'status': 'ready', 'body_path': str(body),
-                     'body_sha256': collect.body_metrics(body.read_text(encoding='utf-8'))['sha256'],
+            article = extract('<h1 id="activity-name">阅读分享</h1><div id="js_content">今天分享一本好书。</div>')
+            body.write_text(article.pop('body'), encoding='utf-8')
+            ready = {**article, 'index': '01', 'status': 'ready', 'body_path': str(body),
                      'source_title': '阅读分享', 'account': '读书号', 'published_at': '2026-11-12',
                      'canonical_url': 'https://mp.weixin.qq.com/s/fixture',
                      'input_url': 'https://mp.weixin.qq.com/s/fixture'}
@@ -45,8 +45,37 @@ class ArticleTests(unittest.TestCase):
             args = argparse.Namespace(manifest=manifest, vault_root=None,
                                       decisions=decisions, feedback_out=None)
             with contextlib.redirect_stdout(io.StringIO()):
-                collect.finish_command(args)
-            self.assertEqual(len(list(output.glob('*.md'))), 1)
+                self.assertEqual(collect.finish_command(args), 2)
+            result = collect.load_json(manifest)
+            self.assertEqual(result['status'], 'partial')
+            self.assertEqual(result['items'][1], {'index': '02', 'status': 'needs_chrome'})
+            self.assertEqual(list(output.glob('*.md')), [output / '26.11.12-阅读分享.md'])
+            self.assertEqual(Path(result['items'][0]['output_path']).read_text(encoding='utf-8'),
+                             collect.note_text(ready, {'tags': ['阅读']}))
+
+    def test_same_filename_batch_resumes(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            out = root / 'out'
+            urls = ['https://mp.weixin.qq.com/s/' + key for key in ('articleA', 'articleB')]
+            for i, url in enumerate(urls, 1):
+                folder = root / f'item-{i:02d}'
+                folder.mkdir()
+                (folder / 'article.html').write_text(
+                    f'<meta property="og:url" content="{url}"><h1 id="activity-name">读书</h1>'
+                    f'<span id="publish_time">2026-01-10</span><div id="js_content">第{i}篇内容</div>', encoding='utf-8')
+            parser = collect.build_parser()
+            collect.prepare_command(parser.parse_args(['prepare', *urls, '--output-dir', str(out), '--work-dir', directory]))
+            decisions = root / 'decisions.json'
+            collect.write_json(decisions, {'items': [dict(index=i, tags=['读书']) for i in (1, 2)]})
+            args = parser.parse_args(['finish', '--manifest', str(root / 'manifest.json'), '--decisions', str(decisions)])
+            self.assertEqual(collect.finish_command(args), 0)
+            self.assertEqual(collect.finish_command(args), 0)
+            items = collect.load_json(args.manifest)['items']
+            self.assertEqual(len({i['output_path'] for i in items}), 2)
+            for item, url in zip(items, urls):
+                self.assertEqual(item['validation']['status'], 'passed')
+                self.assertIn(url, Path(item['output_path']).read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':

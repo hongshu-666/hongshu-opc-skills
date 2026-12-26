@@ -44,7 +44,7 @@ class Linocut:
                  key_color="ink", spot_color="terracotta", spot2_color="ochre"):
         self.W, self.H, self.seed = int(W), int(H), int(seed)
         self.rng = np.random.default_rng(seed)
-        self.paper_rgb = make_journal_paper(self.H, self.W, stock=stock, seed=seed + 202605)
+        self.paper_rgb = make_journal_paper(self.H, self.W, stock=stock, seed=202605)
         self.key_color = hexc(key_color)
         self.spot_color = hexc(spot_color)
         self.spot2_color = hexc(spot2_color)
@@ -262,6 +262,11 @@ class Linocut:
         """Bold parallel woodcut gouge hatching inside `region` (phone-readable spacing & line weight!).
         `grad`: optional 'left'|'right'|'top'|'bottom' to fade stroke density smoothly across region.
         """
+        if (not np.isfinite(spacing) or spacing <= 0
+                or any(not isinstance(v, (list, tuple, np.ndarray)) or len(v) != 2
+                       or not np.isfinite(v).all() or not 0 <= v[0] <= v[1] for v in (dash, gap))
+                or dash[0] + gap[0] <= 0):
+            raise ValueError("hatch 需正 spacing、非负递增 dash/gap 区间及正的最小推进量。")
         r = self.rng
         sl = mask_bbox(region, pad=2)
         if sl is None:
@@ -299,7 +304,7 @@ class Linocut:
                     dn = float(np.clip(dn, 0.05, 1.0))
                     if r.random() < dn:
                         polys.append(self._gouge_poly(pts, width * (0.65 + 0.35 * dn), tool=tool, smooth=False))
-                u += Ld + r.uniform(*gap)
+                u += max(0.5, Ld + r.uniform(*gap))
         self._draw_polys(polys, carve=carve, block=block, clip=region)
 
     def flow(self, region, angle=15.0, n=70, length=(70, 240), width=(3.8, 6.5),

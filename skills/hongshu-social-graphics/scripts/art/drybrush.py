@@ -74,7 +74,7 @@ class Drybrush:
     def __init__(self, W=W_DEFAULT, H=H_DEFAULT, seed=0, stock="paper"):
         self.W, self.H, self.seed = int(W), int(H), int(seed)
         self.rng = np.random.default_rng(seed)
-        self.C = make_journal_paper(self.H, self.W, stock=stock, seed=seed + 202605)
+        self.C = make_journal_paper(self.H, self.W, stock=stock, seed=202605)
         self._tex = None
         self._subjects = []
 
@@ -97,16 +97,6 @@ class Drybrush:
         MO = _equalise(0.55 * _aniso(N, 220, 64, r) + 0.30 * _aniso(N, 90, 26, r) + 0.15 * _aniso(N, 34, 9, r))
         LO = _equalise(0.70 * _aniso(N, 180, 52, r) + 0.30 * _aniso(N, 60, 14, r))
         self._tex = dict(N=N, SB=SB, TD=TD, RT=RT, EN=EN, SL=SL, MO=MO, LO=LO)
-
-    def _sample_tile(self, key, h, w, r):
-        self._textures()
-        tile = self._tex[key]
-        N = self._tex["N"]
-        oy = int(r.integers(0, N))
-        ox = int(r.integers(0, N))
-        ys = (np.arange(h, dtype=np.int32) + oy) % N
-        xs = (np.arange(w, dtype=np.int32) + ox) % N
-        return tile[np.ix_(ys, xs)]
 
     # ------------------------------------------------------------ Region shapes
     def poly(self, pts, smooth=False):
@@ -229,6 +219,10 @@ class Drybrush:
 
     def _brush(self, reg, sl, angle, load, dry, lane, fringe, side, tines, scumble, streak, vary,
                direction, passes, seam, mix_amt, edge, stagger, dry_from, stroke_len, tooth, r):
+        if not np.isfinite(lane) or lane <= 0:
+            raise ValueError("lane 必须是有限正数。")
+        if stroke_len is not None and (not np.isfinite(stroke_len) or stroke_len < 0):
+            raise ValueError("stroke_len 须为非负有限数。")
         crop = mask_crop(reg, sl)
         h0, w0 = crop.shape
         R = _rot(crop, angle)
@@ -252,7 +246,6 @@ class Drybrush:
         del Mi
         U = np.arange(w, dtype=np.float32)[None, :]
         self._textures()
-        N = self._tex["N"]
         mo_off = self._tile_offsets(r)
         lo_off = self._tile_offsets(r)
 
@@ -289,7 +282,7 @@ class Drybrush:
         pass_params = []
         for _ in range(passes):
             td_off = self._tile_offsets(r)
-            lw = lane * r.uniform(0.9, 1.1)
+            lw = max(0.5, lane * r.uniform(0.9, 1.1))
             bounds = [float(r.uniform(-lw, 0))]
             while bounds[-1] < h + lw:
                 bounds.append(bounds[-1] + lw * r.uniform(0.6, 1.4))
@@ -580,6 +573,17 @@ class Drybrush:
             np.clip(Mx, 0.0, 1.0, out=Mx)
         return cov, V, Mx
 
+    @staticmethod
+    def _constrain(cov, sl, avoid, clip):
+        if avoid is not None:
+            tmp = mask_crop(avoid, sl)
+            np.subtract(1.0, tmp, out=tmp)
+            cov *= tmp
+            del tmp
+        if clip is not None:
+            cov *= mask_crop(clip, sl)
+        np.clip(cov, 0.0, 1.0, out=cov)
+
     def slab(self, shape, color, angle=0.0, load=1.01, dry=0.28, lane=105.0, fringe=22.0, side=2.8,
              tines=0.65, scumble=0.12, streak=0.52, vary=0.024, direction=0, passes=2, seam=0.02,
              edge=0.22, stagger=0.8, dry_from=(0.62, 0.90), stroke_len=None, tooth="brush",
@@ -598,14 +602,7 @@ class Drybrush:
         cov, V, Mx = res
         if alpha != 1.0:
             cov *= float(alpha)
-        if avoid is not None:
-            tmp = mask_crop(avoid, sl)
-            np.subtract(1.0, tmp, out=tmp)
-            cov *= tmp
-            del tmp
-        if clip is not None:
-            cov *= mask_crop(clip, sl)
-        np.clip(cov, 0.0, 1.0, out=cov)
+        self._constrain(cov, sl, avoid, clip)
         c1 = hexc(color)
         mix_c = hexc(mix[0]) if mix else None
         self._lay_shaded(sl, cov, c1, mix_c, Mx, V, mode)
@@ -696,6 +693,7 @@ class Drybrush:
             band *= bm
             band *= stretch
             band *= (0.80 * alpha)
+            self._constrain(band, sl, avoid, clip)
             self._lay(sl, band, hexc("paper"), "opaque")
             del band, bm
         del m, stretch

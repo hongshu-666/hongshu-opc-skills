@@ -9,6 +9,7 @@ from html.parser import HTMLParser
 from typing import Any
 from zoneinfo import ZoneInfo
 
+CLEANING_VERSION = 9
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 BLOCK_TAGS = {"article", "blockquote", "div", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6", "li", "p", "section", "table", "td", "th", "tr", "ul", "ol"}
 CAPTURE_IDS = {"activity-name": "title", "js_name": "account", "js_author_name": "author", "publish_time": "published_at"}
@@ -49,7 +50,8 @@ class WeixinHTMLParser(HTMLParser):
         self.capture_field: str | None = None
         self.capture_depth = 0
         self.in_content = False
-        self.content_depth = 0
+        self.content_tags: list[str] = []
+        self.invalid_content = False
         self.content_container_found = False
         self.content_container_closed = False
         self.skip_depth = 0
@@ -71,12 +73,14 @@ class WeixinHTMLParser(HTMLParser):
         elif self.capture_field is not None and tag not in VOID_TAGS:
             self.capture_depth += 1
 
-        if not self.in_content and element_id == "js_content":
-            self.in_content, self.content_depth, self.content_container_found = True, 1, True
-        elif self.in_content and tag not in VOID_TAGS:
-            self.content_depth += 1
+        if element_id == "js_content":
+            if self.content_container_found or tag in VOID_TAGS:
+                self.invalid_content = True
+            self.in_content = self.content_container_found = True
         if not self.in_content:
             return
+        if tag not in VOID_TAGS:
+            self.content_tags.append(tag)
         if tag in {"script", "style", "noscript"}:
             self.skip_depth += 1
             return
@@ -100,15 +104,17 @@ class WeixinHTMLParser(HTMLParser):
                 self.capture_field, self.capture_depth = None, 0
         if not self.in_content:
             return
+        if not self.content_tags or self.content_tags[-1] != tag:
+            self.invalid_content = True
+            return
+        self.content_tags.pop()
         if self.skip_depth:
             self.skip_depth -= 1
         elif tag in BLOCK_TAGS:
             self.body_parts.append("\n")
-        if tag not in VOID_TAGS:
-            self.content_depth -= 1
-            if self.content_depth <= 0:
-                self.in_content, self.content_depth = False, 0
-                self.content_container_closed, self.skip_depth = True, 0
+        if not self.content_tags:
+            self.in_content = False
+            self.content_container_closed = not self.invalid_content
 
     def handle_data(self, data: str) -> None:
         if self.capture_field is not None:
@@ -287,6 +293,8 @@ def extract(html: str) -> dict[str, Any]:
         reasons.append("missing_title")
     if not parser.content_container_found:
         reasons.append("missing_content_container")
+    elif parser.invalid_content or parser.in_content or not parser.content_container_closed:
+        reasons.append("unclosed_content_container")
     if not body.replace("\ufffd", "").strip():
         reasons.append("empty_or_garbled_body")
     if blocked_hits:
@@ -305,6 +313,6 @@ def extract(html: str) -> dict[str, Any]:
         "raw_body_sha256": raw_metrics["sha256"], "body_character_count": clean_metrics["character_count"],
         "body_paragraph_count": clean_metrics["paragraph_count"], "body_sha256": clean_metrics["sha256"],
         "body_first_excerpt": clean_metrics["first_excerpt"], "body_last_excerpt": clean_metrics["last_excerpt"],
-        "cleaning_removed_lines": removed_lines, "cleaning_version": 8,
-        "content_container_found": parser.content_container_found, "content_container_closed": parser.content_container_closed,
+        "cleaning_removed_lines": removed_lines, "cleaning_version": CLEANING_VERSION,
+        "content_container_found": parser.content_container_found, "content_container_closed": parser.content_container_closed and not parser.invalid_content,
     }

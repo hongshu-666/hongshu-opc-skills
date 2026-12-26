@@ -286,10 +286,10 @@ def render_list(result: dict, config: dict, with_date: bool = False, clean_title
         if not clean_titles and cleaned and cleaned != raw_title:
             title_warnings.append({"id": row["id"], "raw": raw_title, "suggested": cleaned})
         source = "〔生成〕" if row.get("title_generated") else ""
-        display_date = date(row, False) or "未知"
+        display_date = (date(row, False) or "未知") if row.get("date_kind") == "published" else "未知"
         cells = {
             "序号": str(i), "选题": display_title + source, "录入状态": "",
-            "日期": display_date, "发布日期": display_date if row.get("date_kind") == "published" else "未知",
+            "日期": display_date, "发布日期": display_date,
             "点赞数": str(row.get("likes_display") if row.get("likes_display") not in (None, "") else "未知"),
             "链接": f'[链接](<{row["url"]}>)',
         }
@@ -334,12 +334,12 @@ def main() -> dict:
     args = parser.parse_args()
     directory = Path(args.dir).expanduser().resolve()
 
+    if args.count is not None and (args.command not in ("init", "export") or args.count < 1):
+        raise ValueError("--count 只用于 init 或 export，须为正整数")
     if args.command == "init":
         if not args.platform:
             raise ValueError("--platform required for init")
         url_check(args.homepage, args.platform)
-        if args.count is not None and args.count < 1:
-            raise ValueError("positive count required")
         for bound in (args.since, args.until):
             if bound:
                 dt.date.fromisoformat(bound)
@@ -387,6 +387,10 @@ def main() -> dict:
     if args.command == "export":
         if invalid:
             raise ValueError("invalid saved batches: inspect status before producing results")
+        if args.count is not None:
+            if meta.get("count") and args.count > meta["count"]:
+                raise ValueError("导出条数不得超过初始化范围")
+            meta["count"] = args.count
         config = load(args.config) if args.config else {}
         result.update(summary(meta, rows, config, sort_mode=args.sort, select_mode=args.select))
         if not args.output:

@@ -4,10 +4,10 @@ import {spawn} from "node:child_process";
 import {mkdir,readFile,readdir,stat} from "node:fs/promises";
 import {setTimeout as delay} from "node:timers/promises";
 import {fileURLToPath} from "node:url";
-import {home,launch,backgroundTab} from "./runtime.js";
+import {home,root,launch,backgroundTab} from "./runtime.js";
 import {read,save} from "./control.js";
 import {digest} from "./material.js";
-import {makePlan,assetHash,readAssets,pref,preferenceSnapshot} from "./plan.js";
+import {makePlan,checkTiming,assetHash,readAssets,pref,preferenceSnapshot} from "./plan.js";
 import {executeJob,verifyIdentity} from "./item.js";
 import {alive,withLease} from "./lease.js";
 import {challengeOn,boundAccount} from "./account.js";
@@ -67,6 +67,25 @@ async function status(id){
   }
   return publicView(id,state,await read(path.join(dir,"plan.json")));
 }
+// A disposable display cursor only. Never consult it for execution, recovery or receipts.
+async function progress(view,first){
+  const file=path.join(root,"runs",view.batchId+"-progress.json");
+  const counts={},marks={},results=[];
+  try{
+    const prior=first?null:await read(file);
+    for(const r of view.results){
+      counts[r.state]=(counts[r.state]||0)+1;
+      marks[r.key]=digest(r);
+      if(r.key===view.active && view.status==="login" ||
+         marks[r.key]!==prior?.[r.key] && (prior?.[r.key] || r.state!=="pending" || r.result || r.next))results.push(r);
+    }
+    if(JSON.stringify(marks)!==JSON.stringify(prior)){
+      await mkdir(path.dirname(file),{recursive:true,mode:0o700});
+      await save(file,marks);
+    }
+    return {...view,delta:true,counts,results};
+  }catch{return view;}
+}
 async function waitStatus(id,seconds,attempt){
   const end=Date.now()+seconds*1000;
   for(;;){
@@ -74,11 +93,12 @@ async function waitStatus(id,seconds,attempt){
     const notice=attempt && await read(path.join(batchDir(id),attempt+".json"));
     if(notice?.error)return {...result,status:"failed",reason:notice.error};
     if(notice?.busy)return {...result,status:notice.same?result.status:"busy",reason:notice.message};
-    if((!attempt||notice) && (terminal.has(result.status)||result.status==="login") || Date.now()>=end)return result;
+    if((!attempt||notice) && (terminal.has(result.status)||result.status==="login") || Date.now()>=end)
+      return seconds && !terminal.has(result.status)?progress(result,!!attempt):result;
     await delay(Math.min(500,Math.max(1,end-Date.now())));
   }
 }
-async function start(id,dir,mode,seconds){
+async function start(id,mode,seconds){
   const attempt=randomUUID();
   const cli=fileURLToPath(new URL("./publish.js",import.meta.url));
   const child=spawn(process.execPath,[cli,"batch-worker",id,mode,attempt],{stdio:"ignore",detached:true,windowsHide:true});
@@ -129,7 +149,11 @@ async function work(id,mode,attempt) {
       await save(ownerFile,owner);
       timer=setInterval(()=>{pulse=pulse.then(()=>save(ownerFile,{...owner,heartbeat:Date.now()})).catch(()=>{});},2000);
       state.status="running";delete state.reason;await checkpoint();await save(notice,{started:true});
-      let plan=await read(planFile);
+      let plan=await read(planFile),unsafe;
+      if(plan){
+        // A frozen pre-upgrade plan may already have lost a blank time or defaulted to broadcast.
+        try{checkTiming(await read(path.join(dir,"input.json")));}catch(e){unsafe=e;}
+      }
       if(!plan){
         plan=await makePlan(await read(path.join(dir,"input.json")),await read(path.join(dir,"preferences.json")));
         for(const t of plan.rows)state.items[t.key]={session:randomUUID(),state:"pending"};
@@ -151,6 +175,7 @@ async function work(id,mode,attempt) {
             if(op==="skip"){
               r.state="done";r.clicked=true;r.receipt=prior||r.receipt;delete r.reason;delete r.next;break;
             }
+            if(op==="prepare" && unsafe)throw unsafe;
             if(deferred.has(scope)){r.state="needs_login";r.reason=deferred.get(scope);r.next="resume";break;}
             if(actionWindow && op!=="prepare"){await close();actionWindow=false;continue;}
             if(r.state==="needs_login"){
@@ -243,6 +268,7 @@ async function work(id,mode,attempt) {
 }
 async function preview(file){
   const input=JSON.parse(await readFile(file,"utf8"));
+  checkTiming(input);
   const snap=await preferenceSnapshot(input), plan=await makePlan(input,snap);
   return withLease("profile",async()=>{
     const ctx=await launch({visible:false}), results=[], warnings=[...plan.warnings];
@@ -283,10 +309,11 @@ export async function command(cmd,args){
     if(op==="--status"||current.status==="done")return waitStatus(arg,seconds);
     const owner=await read(path.join(batchDir(arg),"owner.json"));
     if(!owner?.released && await alive(owner))return waitStatus(arg,seconds);
-    return start(arg,batchDir(arg),"resume",seconds);
+    return start(arg,"resume",seconds);
   }
   if(options.length!==1 || !op || op.startsWith("-"))throw Error("run 任务.json | run --preview 任务.json | run --status 批次 | run --resume 批次");
   const input=JSON.parse(await readFile(op,"utf8")),id=digest(input).slice(0,24),dir=batchDir(id);
+  checkTiming(input);
   await mkdir(dir,{recursive:true,mode:0o700});
   const created=await writeOnce(path.join(dir,"input.json"),input);
   const snapshotFile=path.join(dir,"preferences.json");
@@ -297,5 +324,5 @@ export async function command(cmd,args){
     const current=await status(id);
     if(current.resumeCommand)return current;
   }
-  return start(id,dir,"new",seconds);
+  return start(id,"new",seconds);
 }

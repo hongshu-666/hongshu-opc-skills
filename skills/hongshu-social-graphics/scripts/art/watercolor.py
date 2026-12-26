@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw
 from .core import (
     H_DEFAULT, W_DEFAULT, Region, blob_pts, blur, bristle_stroke_region, closed_spline,
     ellipse_region, hexc, mask_bbox, mask_crop, noise2d, polygon_region, region_union,
-    smoothstep, spline, tube_pts, to_rgb_image,
+    smoothstep, spline, to_rgb_image,
 )
 from .lighting import (
     apply_cast_shadow, apply_contact_shadow, apply_light_cone,

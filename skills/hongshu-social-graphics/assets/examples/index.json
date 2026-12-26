@@ -29,9 +29,7 @@
       "id": "刊物",
       "label": "刊物",
       "preview": "journal/overview.webp",
-      "preview_folio": "journal/folio.webp",
-      "preview_code_art": "journal/code_art.webp",
-      "materials": "完整文章（默认纯中文，明确要求中英对照可双语）；标题可提供或拟定后确认；无需自备照片（有原生生图能力时绝对优先实际调用 AI 主题插画；无生图或调用失败/不贴题时用 Editorial / Drybrush / Watercolor / Linocut 四画风本地代码作画；仅明确指定或代码不可用时用暖纸掀页装帧；亦兼容指定照片）"
+      "materials": "纯中文正文和标题，标题可拟定后确认。暖纸单栏，封面可用主题插画、代码作画、掀页装帧或指定照片。"
     }
   ]
 }

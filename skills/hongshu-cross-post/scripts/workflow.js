@@ -1,25 +1,21 @@
 import path from "node:path";
-import {config,receiptDate,titleCards} from "./platforms.js";
+import {config,receiptDate,normalizedDate,titleCards} from "./platforms.js";
 import {verifyFinalCovers} from "./cover-check.js";
 import {rowKey} from "./photo-receipt.js";
 import {fillCovers} from "./covers.js";
-import {topics,declaration,bilibiliDescription} from "./editor.js";
+import {topics,declaration,bilibiliDescription,douyinBody} from "./editor.js";
 import {shortTitle,description,validateShortTitle,playerReceipt} from "./channels.js";
 import {capture} from "./evidence.js";
 import {displayText,readText,readySubmitButton} from "./page.js";
 
 const layouts={
-  douyin:['input[placeholder*="填写作品标题"]','.editor-comp-publish[contenteditable=true]','重新上传',null],
+  douyin:['input[placeholder*="填写作品标题"]',douyinBody,'重新上传',null],
   xhs:['input[placeholder*="填写标题"]','.tiptap[contenteditable=true]','重新上传','xhs-publish-btn'],
   bilibili:['input[placeholder="请输入稿件标题"]',bilibiliDescription.css,'上传完成',':text-is("立即投稿")'],
   channels:[shortTitle.css,description.css,'封面预览','button:text-is("发表")']
 };
-const css=q=>JSON.stringify(q);
 function spec(t){
-  const dy=t.platform==="douyin";
-  return {input:{css:dy?layouts.douyin[1]:'input[placeholder*="回车键Enter创建标签"]'},
-    tokens:t.topics.map(n=>dy?{css:layouts.douyin[1]+' [contenteditable=false]:has-text('+css('#'+n)+')'}:{text:n}),
-    choices:t.topics.map(n=>({css:':is(:text-is('+css('#'+n)+'),:text-is('+css(n)+')):not(.editor-comp-publish *):not(.editor-comp-publish)'}))};
+  if(t.platform==="bilibili")return {input:{css:'input[placeholder*="回车键Enter创建标签"]'},tokens:t.topics.map(text=>({text}))};
 }
 export async function verifyText(page,t){
   const [title,body]=layouts[t.platform];
@@ -54,7 +50,7 @@ async function uploadVideo(page,k,assets,dir){
     throw Error("等待上传完成超时："+hints.map(v=>v.slice(0,90)).slice(-5).join(" ")+" "+dialog); }
 }
 export async function prepare(page,t,assets,dir,{opened=false}={}){
-  const k=t.platform,cfg=config(k),[title,body,ready]=layouts[k];
+  const k=t.platform,cfg=config(k),[title,body]=layouts[k];
   if(!opened)await page.goto(cfg.edit,{waitUntil:"domcontentloaded"});
   await uploadVideo(page,k,assets,dir);
   const channelSlots=k==="channels"?await fillCovers(page,k,assets):null;
@@ -62,7 +58,6 @@ export async function prepare(page,t,assets,dir,{opened=false}={}){
   if(k==="channels"){await page.locator(title).press("Tab");await validateShortTitle(page,t.shortTitle);}
   if(k==="bilibili"||!t.topics.length)await page.locator(body).fill(t.body);
   await topics(page,cfg,t,spec(t));
-  for(const value of t.options||[])await page.getByText(value,{exact:true}).filter({visible:true}).click();
   await declaration(page,t,true);
   const slots=channelSlots||await fillCovers(page,k,assets);
   const checks=await verifyFinalCovers(page,k,slots,assets,dir);
@@ -85,15 +80,12 @@ export async function clickSubmit(page,t,reserve){
   const modal=page.locator('[role=dialog]:visible,.bcc-dialog:visible,.weui-desktop-dialog:visible,.d-modal:visible');
   return {path:new URL(page.url()).pathname,messages:[...new Set(messages.filter(Boolean))],dialogs:await modal.allInnerTexts().catch(()=>[])};
 }
-export async function rows(page,t){
-  return titleCards(page,t.platform,t.title);
-}
 export async function baseline(page,t){
   await page.goto(config(t.platform).list,{waitUntil:"domcontentloaded"});
   await page.locator(config(t.platform).listCard).first().waitFor({timeout:9000}).catch(async()=>{
     await page.getByText(/暂无作品|暂无相关视频|没有找到相关笔记|一个稿件都没有|暂无稿件|暂无笔记/).filter({visible:true}).first().waitFor({timeout:4000});
   });
-  return (await (await rows(page,t)).allInnerTexts()).map(s=>s.match(receiptDate)?.[0]).filter(Boolean);
+  return (await titleCards(page,t.platform,t.title).allInnerTexts()).map(s=>s.match(receiptDate)?.[0]).filter(Boolean);
 }
 export async function receipt(page,t,record,dir,expectedSeconds){
   const until=Date.now()+45000;
@@ -113,7 +105,7 @@ export async function receipt(page,t,record,dir,expectedSeconds){
       await search.press("Enter");
       checkPublished=!checkPublished;
     }
-    const group=await rows(page,t);
+    const group=titleCards(page,t.platform,t.title);
     await group.first().waitFor({timeout:2500}).catch(()=>{});
     for(const row of await group.all()){
       const s=await row.innerText(),time=s.match(receiptDate)?.[0];
@@ -128,7 +120,7 @@ export async function receipt(page,t,record,dir,expectedSeconds){
         else if(!s.split("\n").some(line=>line.trim()===status))continue;
       }
       if(!time||record.baseline.includes(time)||!status)continue;
-      const localDate=time.replace(/[年月]/g,"-").replace("日","").replace(" ","T");
+      const localDate=normalizedDate(time).replace(/\s+(\d{1,2}):/,(_,h)=>"T"+h.padStart(2,"0")+":");
       const created=Date.parse(localDate),clicked=Date.parse(record.utc);
       if(!Number.isFinite(created)||created<clicked-60000||created>Date.now()+60000)continue;
       const duration=s.split("\n").map(v=>v.trim()).find(v=>/^(?:\d\d:)?\d\d:\d\d$/.test(v));

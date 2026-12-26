@@ -3,9 +3,11 @@
 
 Usage: python validate_outputs.py --source titles.csv --classification classification.csv
 Source columns: id,title,likes. Classification columns: id,theme.
-Use reliable nonnegative integer likes; retain every original source row.
+Python 3.9+. Match unique nonblank IDs verbatim. Keep every source row and use nonnegative integer likes.
 This validates supplied rows and arithmetic, not source authenticity or themes.
 """
+
+from __future__ import annotations
 
 import argparse
 import csv
@@ -27,21 +29,20 @@ def read_rows(path: Path, fields: list[str]) -> list[list[str]]:
 
 def check_topic_statistics(source: Path, classification: Path) -> dict:
     likes = {}
-    for raw_id, title, raw_likes in read_rows(source, ["id", "title", "likes"]):
-        item_id, value = int(raw_id), int(raw_likes)
-        if item_id <= 0 or item_id in likes or not title.strip() or value < 0:
-            raise ValueError("source requires unique positive ids, titles and nonnegative integer likes")
+    for item_id, title, raw_likes in read_rows(source, ["id", "title", "likes"]):
+        value = int(raw_likes)
+        if not item_id.strip() or item_id in likes or not title.strip() or value < 0:
+            raise ValueError("source requires unique nonblank IDs, titles and nonnegative integer likes")
         likes[item_id] = value
     rows = read_rows(classification, ["id", "theme"])
-    ids = [int(row[0]) for row in rows]
-    if len(ids) != len(set(ids)) or set(ids) != set(likes):
-        raise ValueError("classification must cover each source title exactly once")
+    if len(rows) != len(likes) or {row[0] for row in rows} != likes.keys():
+        raise ValueError("classification must cover each source ID exactly once")
     groups = {}
-    for raw_id, theme in rows:
+    for item_id, theme in rows:
         theme = theme.strip()
         if not theme:
             raise ValueError("empty theme")
-        groups.setdefault(theme, []).append(likes[int(raw_id)])
+        groups.setdefault(theme, []).append(likes[item_id])
     return {name: {"count": len(values), "percent": round(len(values) / len(likes) * 100, 2), "median_likes": median(values)} for name, values in groups.items()}
 
 

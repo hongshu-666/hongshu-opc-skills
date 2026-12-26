@@ -1,8 +1,8 @@
 # 刊物
 
-全套 `2160×2880`、唯一锁定「复古赭陶」纸本杂志风格；**默认全简体中文**，仅明确要求中英对照时设 `"bilingual": true`，绝不自造英文装饰。
+全套 `2160×2880`，复古赭陶刊头，纯中文单栏。`#F6EFE7` 冷压棉纸中纹，正文 80px、行步长 138px、段距 88px，小标题 84px、行步长 142px。内页左右各 124px，与封面导语和点线同轴。
 
-封面：通栏刊头（左 `channel_label`，右 `footer`）→ `cover_kicker`（默认留空；纯中文禁自拟“深度思考 · XX”）→ 粗宋 `title_lines`（语义两行优先；单行≥9实字或字号<220提醒）→ 箭头点线与可选 `cover_lead`（双语加 `cover_lead_en`）→ `2160×1280` 底半幅。**导语轻建议（非硬校验）**：单语 18–45 字、自然铺开 1–2 行。内页 `header_title`/`header_title_en` 印正式篇名；`blocks` 单栏，双语 `pairs`（`zh` 按 `paragraph_separator` 拼接逐字等于 `source_text`）；每页≥1处 `marks`（赭陶下划线），先 `--check` 消漏标、跨页切断与单字落行。
+封面从上到下依次为通栏刊头（左 `channel_label`，右 `footer`）、原稿已有的 `cover_kicker`（默认空）、粗宋 `title_lines`（优先语义两行，单行≥9实字或字号<220提醒）、箭头点线、可选 `cover_lead`（建议 18–45 字，自然铺开 1–2 行）和 `2160×1280` 底图。内页 `header_title` 印正式篇名。`blocks` 按 `paragraph_separator` 拼接逐字等于 `source_text`。每页至少一处 `marks` 赭陶下划线，用 `--check` 查漏标、跨页切断与单字落行。
 
 封面 `title_lines` 非末行末尾省去分隔标点（，,：:；;、）及空格，行内标点、时间、比例、问号和感叹号保留。显式残留仅提示，`title`、页眉篇名与发布文案不变。
 
@@ -58,9 +58,9 @@ Minimalist vintage editorial gouache and woodblock print illustration, matte pap
 ### 确认底图与复用校验
 
 - `--check` 只读零写盘；`--preview` 在 spec 旁存 `.cover-base.png`/`.cover-lock.json`。显式 `cover` 存在即读最新并刷新，换图/换来源须重跑 `--preview`；原图已变、锁不符或跨路径换图会报错；原图已删但匹配缓存可沿用；锁匹配沿用确认底图（不重画/不二次裁切），成功清缓存。
-- 封面页记 `cover_file_sha256`/`cover_rgb_sha256`；`reuse_record` 恢复只认 `mode=="刊物"` 唯一封面页，按记录目录+文件名读 PNG（不 glob）验尺寸/散列/RGB，原像素贴入、**禁二次 `cover_crop`**、新 `cover` 缺失不回退旧图。`reuse_body` 限原记录同目录原页，验页数/顺序/`file_sha256` 及有效字段（`title`、`header_title`/`header_title_en`、`footer`、`bilingual`、`source_text`/`blocks`/`pairs`）未改。
+- 封面页记 `cover_file_sha256`/`cover_rgb_sha256`；`reuse_record` 恢复只认 `mode=="刊物"` 唯一封面页，按记录目录+文件名读 PNG（不 glob）验尺寸/散列/RGB，原像素贴入、**禁二次 `cover_crop`**、新 `cover` 缺失不回退旧图。`reuse_body` 限原记录同目录原页，验页数/顺序/`file_sha256` 及有效字段（`title`、`header_title`、`footer`、`source_text`、`blocks`）未改。
 
-新排内页保留页眉署名与页码，末页省去收尾标记。中文连续顺排，仅非末页最后一行可就近收在标点，前一行照常排。用 `--check` 的 `seam` 核对翻页前后各 8 字，结合 `legal_extra_rows` 与 `space_reason` 区分可回收留白和硬保护。末页仅一两行时尝试整行平衡，双语按完整段组分页。复用旧内页时保留原图。
+新排内页保留页眉署名与页码，末页省去收尾标记。中文连续顺排，仅非末页最后一行可就近收在标点，前一行照常排。用 `--check` 的 `seam` 核对翻页前后各 8 字，结合 `legal_extra_rows` 与 `space_reason` 区分可回收留白和硬保护。末页仅一两行时尝试整行平衡。仅复用本版式 `journal_layout_version: 2` 记录的原内页，该字段由渲染器写入。早期记录可只传 `reuse_record` 取回已确认的封面底图，内页按完整新输入重排。在同一 `spec.json` 中切换 `reuse_record` 后，直接重跑 `--preview` 刷新锁。正式导出时恢复图来源或 RGB 像素与预览锁不符会停止导出，保留原锁。
 
 ## 改版与复用：6 类场景对照表
 
@@ -73,7 +73,7 @@ Minimalist vintage editorial gouache and woodblock print illustration, matte pap
 | 改正文或高亮 | 仅 `reuse_record` | 重排内页并沿用底图；传 `reuse_body` 会被拒 |
 | 切换版式 | 回 SKILL 第②步 | 清 `cover_origin`/`cover_art_style`/`ai_generation_status`/`gallery_request`/`cover_crop`/`reuse_body`/`reuse_record` 等旧字段，重读新版式参考，不复用旧内页/底图 |
 
-**仅传 `reuse_record` 恢复已确认底图重排内页时，仍须提供完整有效的新排版输入（blocks/pairs、title 等），不可只传旧记录加新标题。**
+**仅传 `reuse_record` 恢复已确认底图重排内页时，仍须提供完整有效的新排版输入（blocks、title 等），不可只传旧记录加新标题。**
 
 ## 最小 `spec.json` 速查
 

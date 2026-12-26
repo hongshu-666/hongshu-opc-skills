@@ -193,6 +193,8 @@ def prepare_one(
 ) -> dict:
     started, stage, timings = time.time(), "input", {}
     try:
+        if subtitle_override is not None and (speakers or media_override is not None):
+            raise ValueError("--subtitle 须单独核验，不与 --speakers 或 --media 同传；验完字幕后用 diarize 补声纹")
         key, url = canonical(url)
         output_root = Path(output_root).expanduser().resolve()
         if existing := find_existing_work(output_root, url):
@@ -204,6 +206,8 @@ def prepare_one(
         if not manifest.exists():
             write_json(manifest, {"status": "acquiring", "key": key, "url": url, "output_dir": str(output_root),
                                   **({"source_info": extra_info} if extra_info else {})})
+        elif subtitle_override is not None and Path(read_json(manifest).get("media") or "").is_file():
+            raise ValueError("本篇已有媒体，请用独立过程目录核验 --subtitle，保留原件")
         elif extra_info:
             record_manifest(manifest, read_json(manifest), source_info=extra_info)
         if media_override is not None:
@@ -236,7 +240,7 @@ def prepare_one(
                 return prepare_result(old)
 
         sub_hit = None
-        if subtitle_override is not None and not speakers and not has_local_media:
+        if subtitle_override is not None:
             sub_file = subtitle_override.expanduser().resolve()
             segs = _parse_subtitle_segments(sub_file)
             full_text = "".join(s["text"] for s in segs).strip()

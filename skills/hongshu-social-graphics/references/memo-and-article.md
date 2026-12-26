@@ -9,7 +9,7 @@
 ## 二、长文
 
 ### 封面
-已有照片填 `cover`，可调 `cover_crop`。图库用 `gallery_request`，用户本次明确指定才加 `user_selected_photo: true`。不重画已确认封面。无顶部 @署名、页脚或重复署名。
+`cover_origin` 选 `gallery` 时填 `gallery_request`，选 `user_photo` 或 `ai_image` 时填 `cover` 文件，可调 `cover_crop`。原有图库请求和明确指定照片的 `user_selected_photo: true` 仍可推断来源。AI 封面直接用 `ai_image`，无需刊物专属字段。不重画已确认封面。无顶部 @署名、页脚或重复署名。
 - `title_lines` 按语义分 1–3 行，两行优先每行 6–8 字，语义优先。按上面的断行规则还原 `title`。缺省先试单行，再按天然标点分行。预检提示字号低于 185px 时优先改断行。
 - 组合含赭陶短线、统一中黑主标题（上限 256px）和仅明确要求时填写的单行 `cover_subtitle`。程序在页眉横线与照片间动态居中，距照片至少 100px。不要传字号或偏移。
 

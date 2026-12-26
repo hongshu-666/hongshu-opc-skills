@@ -2,12 +2,33 @@ import {displayText} from "./page.js";
 
 const biliOriginal = "内容为自制：未经作者允许，禁止转载";
 
+const selfMade=["自制",biliOriginal], originalNames=["原创","原创声明","声明原创"];
+
+// Only repeat existing declarations. Arbitrary option text must never drive a click.
+export function validateChoices(t,photo){
+  const k=t.platform,d=t.declaration;
+  if(k==="bilibili"){
+    if(!selfMade.includes(d?.value))throw Error("B站当前仅支持自制视频，不支持转载");
+    if(typeof d.category!=="string" || !d.category.trim() || d.category===biliOriginal)
+      throw Error("请补齐B站必填创作声明类别");
+  }
+  const original=["xhs","channels"].includes(k);
+  if(original && !photo && !originalNames.includes(d?.value))throw Error("请核对本次原创声明意愿");
+  if(!photo && t.options!=null){
+    const allowed=k==="bilibili"?selfMade:original?originalNames:[];
+    if(!Array.isArray(t.options)||t.options.some(v=>!allowed.includes(v)))
+      throw Error("视频 options 仅可重复本次已指定的原创或自制声明，不能按任意文字点击");
+  }
+  if(!original)return;
+  if(photo && t.original!==undefined && typeof t.original!=="boolean")throw Error("原创 original 必须为布尔值");
+  const terms=photo?t.acceptOriginalTerms:d?.acceptOriginalTerms;
+  if(terms!==undefined && typeof terms!=="boolean")throw Error("接受原创条款 acceptOriginalTerms 必须为布尔值");
+}
+
 export async function biliDeclaration(page,target,apply) {
-  if (!["自制",biliOriginal].includes(target.declaration.value))
-    throw Error("请核对本批B站自制声明及转载设置");
+  validateChoices(target,false);
   const menu=page.getByPlaceholder("请选择符合您视频内容的创作声明");
   const category=target.declaration.category;
-  if(typeof category!=="string" || !category.trim() || category===biliOriginal) throw Error("请提供B站必填创作声明类别");
   if(apply && await menu.inputValue()!==category){
     await menu.click();
     const list=page.locator(".bcc-select-option-list:visible").filter({has:page.locator(".auth-content")});
@@ -31,8 +52,9 @@ export async function biliDeclaration(page,target,apply) {
   }
 }
 
-export async function originalSwitch(page,target,apply) {
+export async function originalSwitch(page,target,apply,photo=false) {
   const xhs=target.platform==="xhs";
+  if(apply && photo && target.original!==true)throw Error("未授权开启原创");
   const row=xhs ? page.locator(".custom-switch-card").filter({has:page.getByText("原创声明",{exact:true})}) : page.locator(".declare-original-checkbox");
   const box=row.locator(xhs ? '.custom-switch-switch input[type=checkbox]' : 'input[type=checkbox]');
   const dialog=page.locator(xhs?".d-modal:visible":".weui-desktop-dialog:visible").filter({hasText:"原创声明须知"});
@@ -57,7 +79,7 @@ export async function originalSwitch(page,target,apply) {
     await Promise.race([dialog.waitFor({timeout:1800}),box.evaluate(e=>e.checked).then(()=>page.waitForTimeout(400))]).catch(()=>{});
   }
   if (await dialog.isVisible()) {
-    if (!apply || target.declaration.acceptOriginalTerms!==true)
+    if (!apply || (photo?target.acceptOriginalTerms:target.declaration?.acceptOriginalTerms)!==true)
       throw Error("原创确认框仍打开，请本人确认本次须知和条款，再核对原创");
     const terms=await dialog.innerText();
     if (!terms.includes("原创声明须知") || (!xhs && !terms.includes("使用条款"))) throw Error("原创须知发生变化，请本人查看");

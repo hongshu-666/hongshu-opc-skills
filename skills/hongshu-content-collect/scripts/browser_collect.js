@@ -1,6 +1,6 @@
 const {execFileSync} = require('node:child_process');
 const {mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync} = require('node:fs');
-const {randomUUID} = require('node:crypto');
+const {randomUUID, createHash} = require('node:crypto');
 const {homedir, tmpdir} = require('node:os');
 const {dirname, join, resolve} = require('node:path');
 const {setTimeout: wait} = require('node:timers/promises');
@@ -56,7 +56,8 @@ async function listHistory(path, {url, platform}) {
     const xhs = platform === 'xiaohongshu';
     const home = u => u.host.replace(/^www\./, '') + (xhs ? u.pathname.toLowerCase() : u.pathname).replace(/\/$/, '');
     for (const [, key, raw] of (yaml ? parts[1] : '').matchAll(/^[ \t]*(平台|原文链接):[ \t]*(.*?)[ \t]*$/gm)) {
-        const value = (raw.startsWith('"') ? JSON.parse(raw) : raw.replace(/^'|'$/g, '')).trim();
+        const scalar = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^'"].*?)(?:[ \t]+#.*)?$/.exec(raw)?.[1] ?? raw;
+        const value = (scalar.startsWith('"') ? JSON.parse(scalar) : scalar.replace(/^'|'$/g, '')).trim();
         const matches = key === '平台' ? value === (xhs ? '小红书' : '抖音')
             : !value || home((await webPage(value, 'list')).url) === home(url);
         if (!matches) throw new Error('增量清单与目标主页不符');
@@ -110,12 +111,15 @@ function requireMachineReady() {
     }
     const cache = join(homedir(), '.cache');
     const backend = process.platform === 'darwin' ? 'mlx-audio' : 'sherpa-onnx';
-    const asr = readJsonFile(join(cache, 'hongshu-shared', 'state', 'asr-ready.json'))
-        || (stamp.asr_smoke_verified === true ? stamp : readJsonFile(join(cache, 'reach-tools', 'env-ready.json')));
-    const asrPy = asr?.asr_python || asr?.tools?.asr_runtime;
-    const smokeOk = asr?.asr_smoke && typeof asr.asr_smoke === 'object' && asr.asr_smoke.passed !== false;
-    if (asr?.backend !== backend || asr?.asr_smoke_verified !== true || !smokeOk
-        || !asrPy || !asr?.model_path || !asr?.aligner_or_vad_path) {
+    const records = [stamp, readJsonFile(join(cache, 'hongshu-shared', 'state', 'asr-ready.json')),
+        readJsonFile(join(cache, 'reach-tools', 'env-ready.json'))];
+    if (!records.some(r => {
+        const smoke = r?.asr_smoke;
+        const has = key => [r, r?.tools, r?.resolved_tools].some(t => t?.[key] || (key === 'asr_python' && t?.asr_runtime));
+        return r?.backend === backend && r.asr_smoke_verified === true && smoke && smoke.passed !== false
+            && (smoke.passed === true || (typeof smoke.text === 'string' && smoke.text.trim()))
+            && ['asr_python', 'model_path', 'aligner_or_vad_path'].every(has);
+    })) {
         return {status: 'asr_upgrade_required', message: '保留浏览器验收，仅升级转写组件并验证中文短音频'};
     }
     return null;
@@ -246,7 +250,7 @@ async function createBackgroundTarget(browserWsUrl, background) {
     } catch { return ''; } finally { socket?.close(); }
 }
 
-async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background = true, strictBackground = false, list = false) {
+async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background = true, strictBackground = false) {
     const request = (path, method = 'GET') => fetch(endpoint + path, {
         method, redirect: 'error', signal: AbortSignal.timeout(5000),
     });
@@ -258,7 +262,7 @@ async function chromeTab(endpoint, resumeId = '', browserWsUrl = '', background 
         } catch { return null; }
     };
     let target = resumeId ? await findTab(resumeId) : null;
-    if (list && resumeId && !target) throw browserError('tab_expired', '原采集页已失效，保留批次，未重新开页');
+    if (resumeId && !target) throw browserError('tab_expired', '原采集页已失效，保留批次，未重新开页');
     const reused = Boolean(target);
     const created = !target && browserWsUrl && await createBackgroundTarget(browserWsUrl, background);
     if (created) {
@@ -721,10 +725,14 @@ function save(path, result) {
     }
 }
 
+const digest = (...values) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
+
 async function gateReply(tab, gate, input) {
+    if (tab.reused && !await tab.onTask()) throw browserError('tab_mismatch', '登录页归属不明，保留现场');
+    const url = new URL(gate.href);
+    tab.gateHash = digest(url.href);
     await tab.call('Page.bringToFront').catch(() => {});
     const restricted = gate.gate === 'site_restricted';
-    const url = new URL(gate.href);
     const code = url.searchParams.get('error_code');
     const missing = restricted && input ? !input.searchParams.get('xsec_token')?.trim() : undefined;
     const guidance = missing ? '小红书限制了本次访问；链接缺 xsec_token，请先用原清单完整带参链接重试，暂不能判断账号受限'
@@ -925,6 +933,7 @@ async function collect(tab, address, platform, mode, output, limit, expectMin = 
             if (gated.gate === 'service_error' && !progress && !retriedServiceError) {
                 retriedServiceError = true;
                 stale = 0;
+                if (tab.reused && !await tab.onTask()) throw browserError('tab_mismatch', '清单页已切换，保留现场');
                 await tab.call('Page.reload', {ignoreCache: true}).catch(() => {});
                 await wait(1500);
                 continue;
@@ -994,8 +1003,7 @@ function likeBatch(path) {
     return {batch, home};
 }
 
-async function collectLikes(tab, path, deadline) {
-    const {batch, home} = likeBatch(path);
+async function collectLikes(tab, path, deadline, {batch, home}) {
     const todo = batch.records.filter(missingLikes);
     const unread = [];
     let filled = 0, saved = 0;
@@ -1008,6 +1016,7 @@ async function collectLikes(tab, path, deadline) {
     try {
         for (const row of todo) {
             if (!hasTime()) break;
+            if (tab.reused && !await tab.onTask()) throw browserError('tab_mismatch', '补赞页已切换，保留现场');
             home.searchParams.set('modal_id', row.id);
             let read = '';
             try {
@@ -1109,6 +1118,8 @@ function parseCli(argv) {
         args: argv, allowPositionals: true,
         options: {tab: string, ids: string, 'batch-size': string, 'expect-min': string, 'since-list': string, 'strict-background': {type: 'boolean'}},
     });
+    if (values.tab && !['list', 'likes', 'media'].includes(positional[0]))
+        throw browserError('tab_mismatch', '仅清单、补赞或单篇采集可续用原任务页');
     if (values.tab === '' || values.ids === '') throw new Error('--tab 或 --ids 缺少 ID');
     const ids = (values.ids || '').split(/[\s,]+/).filter(Boolean);
     const batchSize = Number(values['batch-size'] ?? 16);
@@ -1173,31 +1184,52 @@ async function acquireBrowserLock(mode, scope = 'active-tab') {
     throw browserError('needs_permission', '无法建立浏览器采集锁，请检查临时目录权限');
 }
 
-async function visitTab(info, tabId, url, background, strictBackground, settle, visit, list = false) {
-    const tab = await chromeTab(info.origin, tabId, info.wsUrl, background, strictBackground, list);
+async function visitTab(info, tabId, url, background, strictBackground, settle, visit, mode, output, likeTask) {
+    const ticket = id => join(tmpdir(), 'hongshu-work', 'hongshu-content-collect', digest(info.wsUrl, id) + '.json');
+    const key = u => u.origin + u.pathname.replace(/\/$/, '');
+    const task = digest(mode, output, url && key(url), likeTask?.batch.records.map(row => row.id));
+    const held = tabId && readJsonFile(ticket(tabId));
+    if (tabId && (!url || held?.task !== task))
+        throw browserError('tab_mismatch', '原页与任务不符或留页凭证失效，未操作该页');
+    const tab = await chromeTab(info.origin, tabId, info.wsUrl, background, strictBackground);
+    const target = u => u && !u.username && !u.password && key(u) === key(url)
+        && (!u.searchParams.has('modal_id') || (mode === 'likes' && u.searchParams.getAll('modal_id').length === 1
+            && likeTask.batch.records.some(row => row.id === u.searchParams.get('modal_id'))));
+    const locationKind = async gate => {
+        const current = URL.parse(await tab.evaluate(() => location.href).catch(() => null));
+        if (target(current)) return 'target';
+        if (!current || current.username || current.password || current.origin !== url.origin || gate !== digest(current.href)
+            || !/^\/(login|signin|passport|verify|captcha|secsdk|website-login\/login)(\/|$)/i.test(current.pathname)) return false;
+        const back = [...current.searchParams].filter(([k]) => /^(redirect(?:_?(?:path|url|uri))?|return_?url)$/i.test(k));
+        return back.length === 1 && /^(?:\/|https:\/\/)/i.test(back[0][1])
+            && target(URL.parse(back[0][1], current.origin)) && 'gate';
+    };
     let outcome;
     try {
-        if (url && tab.reused) {
-            const key = u => u.origin + u.pathname.replace(/\/$/, '');
-            const current = URL.parse(await tab.evaluate(() => location.href).catch(() => null));
-            tab.samePage = Boolean(current && key(current) === key(url));
-            if (list && !tab.samePage && !(current?.protocol === 'https:' && platformOf(current) === platformOf(url)
-                && /^\/(login|signin|passport|verify|captcha|secsdk|website-login\/login)(\/|$)/i.test(current.pathname))) {
-                outcome = {tab_kept_open: true};
-                throw browserError('tab_mismatch', '原页与目标主页不符，未操作该页');
-            }
+        if (tab.reused) {
+            tab.onTask = () => locationKind(held.gate);
+            const kind = await tab.onTask();
+            if (!kind) throw browserError('tab_mismatch', '原页与任务不符，未操作该页');
+            tab.samePage = kind === 'target';
         }
         await tab.guard();
-        if (url && !tab.samePage) {
+        if (tab.reused && !await tab.onTask()) throw browserError('tab_mismatch', '任务页已切换，保留现场');
+        if (url && mode !== 'likes' && !tab.samePage) {
             const result = await tab.call('Page.navigate', {url: url.href});
             if (result.errorText) throw new Error('指定网页未能在桌面打开：' + result.errorText);
             await wait(settle);
         }
         outcome = await visit(tab);
+        if (outcome?.tab_kept_open) {
+            save(ticket(tab.id), {task, gate: ['needs_login', 'needs_verification'].includes(outcome.status) && tab.gateHash});
+        }
         return outcome;
     } finally {
-        if (outcome?.tab_kept_open) tab.disconnect();
-        else await tab.close();
+        if (outcome?.tab_kept_open || (tab.reused && (!outcome || !await locationKind().catch(() => false)))) tab.disconnect();
+        else {
+            await tab.close();
+            if (tab.reused) try { unlinkSync(ticket(tab.id)); } catch {}
+        }
     }
 }
 
@@ -1250,11 +1282,12 @@ async function main() {
     try {
         const deadline = Date.now() + 480000;
         const output = likes ? resolve(arg1) : covers ? null : resolve(arg2);
-        return await visitTab(info, tabId, target?.url, background, strictBackground || media, 650, tab => {
-            if (likes) return collectLikes(tab, output, deadline);
+        const likeTask = likes ? likeBatch(output) : null;
+        return await visitTab(info, tabId, likeTask?.home || target?.url, background, strictBackground || media, 650, tab => {
+            if (likes) return collectLikes(tab, output, deadline, likeTask);
             if (covers) return renderCoverSheets(tab, arg1, arg2, ids, batchSize);
             return collect(tab, target.url, target.platform, mode, output, Number(arg3) || null, expectMin, deadline, arg1, knownIds);
-        }, mode === 'list');
+        }, mode, output, likeTask);
     } finally { releaseLock(); }
 }
 

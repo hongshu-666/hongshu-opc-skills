@@ -1,7 +1,25 @@
 import path from "node:path";
-import {writeFile} from "node:fs/promises";
+import {writeFile,mkdir,access,constants} from "node:fs/promises";
 import {randomUUID,createHash} from "node:crypto";
 import {inflateSync} from "node:zlib";
+
+export async function receiptDirectory(dir){
+  if(typeof dir!=="string" || !path.isAbsolute(dir))throw Error("回执目录需要绝对路径");
+  try{
+    await mkdir(dir,{recursive:true,mode:0o700});
+    await access(dir,constants.W_OK|constants.X_OK);
+  }catch(e){throw Error("无法创建或写入回执目录："+e.code);}
+}
+export async function writeProof(file,png){
+  const flags={flag:"wx",mode:0o600};
+  try{await writeFile(file,png,flags);}
+  catch(e){
+    if(e.code!=="EEXIST")throw e;
+    file=path.join(path.dirname(file),path.basename(file,".png")+"-"+randomUUID()+".png");
+    await writeFile(file,png,flags);
+  }
+  return file;
+}
 
 // Chrome screenshots are non-interlaced 8-bit RGB/RGBA PNGs. Inspect the saved pixels, not the file size.
 export function pixels(png) {
@@ -61,13 +79,7 @@ async function captureVisible(page,loc,file,tiles) {
     }else png=await loc.screenshot(options);
     try{
       const proof=pixels(png);
-      try{await writeFile(file,png,{flag:"wx",mode:0o600});}
-      catch(e){
-        if(e.code!=="EEXIST")throw e;
-        file=path.join(path.dirname(file),path.basename(file,".png")+"-"+randomUUID()+".png");
-        await writeFile(file,png,{flag:"wx",mode:0o600});
-      }
-      return {file,...proof};
+      return {file:await writeProof(file,png),...proof};
     }catch(e){lastError=e;}
     await page.waitForTimeout(180);
   }

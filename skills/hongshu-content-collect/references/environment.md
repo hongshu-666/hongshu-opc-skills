@@ -27,13 +27,13 @@
 
 ### 转写升级
 
-`asr_upgrade_required` 仅核对第 6、7 项及其运行依赖，说明缺项、来源和下载量，获准后配齐。保留旧环境、模型、历史任务与浏览器登录。运行第 4 节的 `env check --smoke` 命令生成新转写凭证，再用 `env mark-ready --reuse-machine-browser --asr-proof "<临时转写凭证.json>"` 登记，复查 `env status --agent <当前Agent>`。新端再按换端流程验证。
+`asr_upgrade_required` 只补第 6、7 项及其依赖。验收仍检查已有下载器，检查不安装，缺项说明来源与下载量，获准才补。保留旧环境、模型、历史任务与浏览器登录。运行第 4 节的 `env check --smoke` 命令生成新转写凭证，再用 `env mark-ready --reuse-machine-browser --asr-proof "<临时转写凭证.json>"` 登记，复查 `env status --agent <当前Agent>`。新端再按换端流程验证。
 
 ## 2. 标准环境安装规格（获准后执行，同会话实路径复检）
 
 - **官方 Google Chrome**：始终提供大陆免翻墙官方页 `https://www.google.cn/chrome/`；获准后可代装——macOS 已有 Homebrew 用 `brew install --cask google-chrome`（无 Homebrew 时可直接从官网下 `.dmg` 拖入“应用程序”，或提前说明装 Homebrew 需管理员密码），Windows 用 `winget install --id Google.Chrome -e`。
 - **Node.js 22+**：已有实测通过的 WorkBuddy 内置 Node 直接复用其绝对路径；否则 macOS 用 `brew install node`，Windows 用 `winget install --id OpenJS.NodeJS.LTS -e`（装完直接定位 `%ProgramFiles%\nodejs\node.exe`，不依赖未刷新 `PATH`）。
-- **目录分层与环境变量**：全新安装或升级时，本地转写环境放 `~/.cache/hongshu-shared/runtimes/<后端>`，模型放 `~/.cache/hongshu-shared/models/`，共享转写凭证写 `~/.cache/hongshu-shared/state/asr-ready.json`，本技能私有浏览器与工具记录写 `~/.cache/hongshu-shared/state/hongshu-content-collect.json`（根目录写 `PROTECTED.txt` 保护，勿按普通缓存清理或移动虚拟环境）。老环境已有 `~/.cache/reach-tools/` 与 `~/.cache/reach-models/` 时自动原地复用、零重下。过程缓存统一放 `~/.cache/hongshu-work/hongshu-content-collect/`（空闲可整目录清理，禁放公共资产、凭证或交付成稿）。单独建虚拟环境，安装慢可用 `-i https://pypi.tuna.tsinghua.edu.cn/simple`。支持 `HONGSHU_ASR_PYTHON`、`HONGSHU_ASR_MODEL` 和本平台的 `HONGSHU_ALIGNER_MODEL`（目录）或 `HONGSHU_VAD_MODEL`（文件）指定已核实的本地路径（向后兼容旧 `REACH_*`）。
+- **目录分层与环境变量**：全新安装或升级时，本地转写环境放 `~/.cache/hongshu-shared/runtimes/<后端>`，模型放 `~/.cache/hongshu-shared/models/`，共享转写凭证写 `~/.cache/hongshu-shared/state/asr-ready.json`，本项浏览器、工具与已验收的转写路径写 `~/.cache/hongshu-shared/state/hongshu-content-collect.json`（根目录写 `PROTECTED.txt` 保护，勿按普通缓存清理或移动虚拟环境）。老环境已有 `~/.cache/reach-tools/` 与 `~/.cache/reach-models/` 时自动原地复用、零重下。过程缓存统一放 `~/.cache/hongshu-work/hongshu-content-collect/`（空闲可整目录清理，禁放公共资产、凭证或交付成稿）。单独建虚拟环境，安装慢可用 `-i https://pypi.tuna.tsinghua.edu.cn/simple`。支持 `HONGSHU_ASR_PYTHON`、`HONGSHU_ASR_MODEL` 和本平台的 `HONGSHU_ALIGNER_MODEL`（目录）或 `HONGSHU_VAD_MODEL`（文件）指定已核实的本地路径（向后兼容旧 `REACH_*`）。
 - **Apple Silicon Mac** 用 Python 3.12+ 和 FFmpeg（如 `brew install python@3.12 ffmpeg`）。在 `mlx-audio` 环境装 `mlx-audio==0.6.10 yt-dlp`。用 huggingface_hub 按下列 revision 下载两套各 9 个文件（权重及索引、合词表、词表、配置、生成配置、预处理配置、分词配置、聊天模板），慢可设 `HF_ENDPOINT=https://hf-mirror.com`。完整检查核验权重大小和 SHA-256。
   - `mlx-community/Qwen3-ASR-1.7B-8bit` 固定 `a8379a2e2f9e313c9292cdf1af4055ab56d50d55`，落到 `qwen3-asr-1.7b-8bit`（权重 2463307541 字节）。
   - `mlx-community/Qwen3-ForcedAligner-0.6B-8bit` 固定 `0e1a68e91d815300c7c9754b2a7639378b23db15`，落到 `qwen3-forced-aligner-0.6b-8bit`（权重 1271924386 字节）。
@@ -50,7 +50,9 @@
 
 ## 4. 两项最小实跑验收与写入就绪记录（两项全过才标就绪）
 
-同一会话检验浏览器读写和中文短音频，两项通过才登记。凭证放系统临时目录。若本机已由同系技能完成转写验收（存在有效 `~/.cache/hongshu-shared/state/asr-ready.json`），浏览器验收后可直接用 `--reuse-machine-asr` 复用，无需重下或重跑短音频。若使用宿主桌面浏览器，需要同等证明 `channel:"host-browser"`、`status:"verified"`、`browser_connected`、`page_read_ok`、`file_write_ok`、`url_checked`、`page_title`。
+共享凭证只补缺。与复盘端共用 `state/asr.lock`，冒烟、转写、声纹推理互斥，发布时持锁复查并独占创建。已有共享记录原样保留。若提示共享不可用，核对路径与权限，本项已验收环境可继续用，不重下。
+
+同一会话检验浏览器读写和中文短音频，两项通过才登记。首次凭证写到系统临时目录下未占用的路径。若本机已由同系技能完成转写验收（存在有效 `~/.cache/hongshu-shared/state/asr-ready.json`），浏览器验收后可直接用 `--reuse-machine-asr` 复用，无需重下或重跑短音频。历史凭证须已验收、路径有效，冒烟有通过标记或非空文本且未明确失败。若使用宿主桌面浏览器，需要同等证明 `channel:"host-browser"`、`status:"verified"`、`browser_connected`、`page_read_ok`、`file_write_ok`、`url_checked`、`page_title`。
 
 ```sh
 "$NODE" "$SKILL_DIR/scripts/browser_collect.js" verify "<临时浏览器凭证.json>"

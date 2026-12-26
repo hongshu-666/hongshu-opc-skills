@@ -40,7 +40,10 @@ def seconds(value):
 
 
 def read_cues(path):
-    raw = path.read_text(encoding="utf-8-sig").strip()
+    raw = path.read_text(encoding="utf-8-sig")
+    ext = path.suffix.lower()
+    if ext in (".vtt",".srt"):
+        raw = raw.strip()
     cues, pending = [], []
 
     def add(left,right,text,timing):
@@ -60,41 +63,46 @@ def read_cues(path):
         if end is None:
             pending.append(cues[-1])
 
-    ext = path.suffix.lower()
-    if ext==".vtt":
-        if raw.startswith("WEBVTT"):
-            first,_,rest = raw.partition("\n")
-            raw = rest.lstrip() if "-->" in rest.split("\n\n")[0] else raw
+    if ext==".vtt" and re.match(r"WEBVTT(?:[ \t\n]|$)",raw):
+        header, *rest = re.split(r"\n(?:[ \t]*\n)+",raw,maxsplit=1)
+        raw = raw.partition("\n")[2] if "-->" in header else (rest[0] if rest else "")
     if ext in (".vtt",".srt"):
         for block in re.split(r"\n(?:[ \t]*\n)+",raw):
             lines = block.strip().splitlines()
             if not lines:
                 continue
-            if ext==".vtt" and lines[0].startswith(("WEBVTT","NOTE","STYLE","REGION")):
+            if ext==".vtt" and (re.match(r"NOTE(?:[ \t]|$)",lines[0]) or
+                                (lines[0] in ("STYLE","REGION") and "-->" not in block)):
                 continue
             if not RANGE.fullmatch(lines[0]) and (lines[0].isdigit() or ext==".vtt"):
                 lines.pop(0)
-            if not lines:
-                continue
-            match = RANGE.fullmatch(lines[0].strip())
+            match = RANGE.fullmatch(lines[0].strip()) if lines else None
             if not match or any("-->" in s for s in lines[1:]):
                 raise ValueError("字幕块格式错误")
-            if len(lines)>1:
-                add(*match.groups(),"\n".join(lines[1:]),lines[0])
+            if len(lines)==1:
+                raise ValueError(f"字幕块缺少正文，请核对原件：{lines[0]}")
+            add(*match.groups(),"\n".join(lines[1:]),lines[0])
     elif ext in (".txt",".md"):
         hours = False
-        for line in raw.splitlines():
+        for number,line in enumerate(raw.splitlines(),1):
             match = LINE.match(line)
             if match:
                 speaker, token, right, text = match.groups()
                 left = token.strip("[]()【】")
-                if not (hours and left.count(":")==1 and token==left and not speaker):
-                    hours |= left.count(":")==2
-                    if speaker:
-                        text = speaker+" "+text
-                    add(left,right and right.strip("[]()【】"),text,
-                        line[match.start(2):match.end(3 if right else 2)])
+                if hours and token==left and left.count(":")==1 and not (speaker or right):
+                    # 裸分秒也可能是正文时钟。保留原行，核实前不改变窗口边界。
+                    prev = cues[-1]
+                    prev.setdefault("ambiguous_lines",[]).append(dict(line=number,timecode=left))
+                    prev["text"] += "\n"+line
+                    kind = "可能时间倒退或归零" if ms(left)<prev["start_ms"] else "可能另起一条字幕"
+                    print(f"第{number}行 {left} 暂附第{prev['cue']}句，{kind}，请核实是时间戳还是正文时钟",file=sys.stderr)
                     continue
+                hours |= left.count(":")==2
+                if speaker:
+                    text = speaker+" "+text
+                add(left,right and right.strip("[]()【】"),text,
+                    line[match.start(2):match.end(3 if right else 2)])
+                continue
             if line.strip() and cues:
                 cues[-1]["text"] += "\n"+line.strip()
         if not cues:
@@ -134,7 +142,7 @@ def windows(cues,cutoff=None,mode="cutoff"):
         for high in range(far,near,-step):
             low = high-step
             left,right = anchor-high*1000,anchor-low*1000
-            selected = [c for c in annotated if c["start_ms"]<right and
+            selected = [c["cue"] for c in annotated if c["start_ms"]<right and
                         (c["end_ms"]>left if c["end_ms"] is not None else c["start_ms"]>=left)]
             coverage = ("full" if first<=left and right<=last else
                         "partial" if selected or (first<right and left<last) else "uncovered")
@@ -145,31 +153,52 @@ def windows(cues,cutoff=None,mode="cutoff"):
 
 def config(a):
     path = Path(os.getenv("VR_CONFIG_DIR",Path.home()/".config/hongshu-violation-review"))/"config.json"
-    values = {}
+    values, submitted, invalid = {}, set(), []
     try:
         old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         if not isinstance(old,dict):
             raise ValueError("配置格式无效")
+        roots = {Path.home()/".cache", Path(os.getenv("VR_CACHE_DIR") or "~/.cache").expanduser()}
+        forbidden = {(root/d).resolve() for root in roots for d in
+                     ("hongshu-shared","hongshu-work","reach-tools","reach-models","violation-review")}
+
+        def protected(p):
+            p = p.resolve()
+            return p in forbidden or not forbidden.isdisjoint(p.parents)
+
         for k in ("archive_dir","precheck_rules_file"):
             new = getattr(a,k,None)
-            if new:
-                values[k] = str(new.expanduser().resolve())
+            if new is not None:
+                submitted.add(k)
+                if not str(new).strip():
+                    invalid.append(k)
+                    raise ValueError("配置路径不能为空")
+                values[k] = str(Path(new).expanduser().resolve())
             elif isinstance(old.get(k),str):
                 values[k] = old[k]
+        for k,v in values.items():
+            target = Path(v)
+            try:
+                ok = (target.is_dir() and os.access(target,os.W_OK|os.X_OK) and not protected(target)
+                      if k=="archive_dir" else target.is_file() and os.access(target,os.R_OK))
+            except (OSError,ValueError,RuntimeError):
+                ok = False
+            if not v.strip() or not ok:
+                invalid.append(k)
         if a.action=="set":
-            if not (a.archive_dir or a.precheck_rules_file):
+            if not submitted:
                 raise ValueError("请指定配置项")
-            cache = Path.home() / ".cache"
-            if any((cache / d).resolve() in path.resolve().parents for d in ("hongshu-shared", "hongshu-work", "reach-tools", "reach-models", "violation-review")):
+            if submitted.intersection(invalid):
+                raise ValueError("归档须为可写的非缓存目录，预审规则须为可读文件")
+            if protected(path):
                 raise ValueError("缓存与共享目录禁止写入个人配置")
             path.parent.mkdir(exist_ok=True,parents=True)
             with tempfile.NamedTemporaryFile(dir=path.parent,mode="w",encoding="utf-8",delete=False) as f:
                 json.dump(values,f,ensure_ascii=False)
             Path(f.name).replace(path)
-        invalid = [k for k,v in values.items() if not (Path(v).is_dir() if k=="archive_dir" else Path(v).is_file())]
         return dict(status="ok",invalid=invalid,**values)
-    except (OSError,ValueError) as e:
-        return dict(status="degraded",saved=False,reason=str(e),**values)
+    except (OSError,ValueError,RuntimeError) as e:
+        return dict(status="degraded",saved=False,reason=str(e),invalid=invalid)
 
 
 def main():
@@ -197,8 +226,8 @@ def main():
     cfg = sub.add_parser("config").add_subparsers(dest="action",required=True)
     cfg.add_parser("get")
     p = cfg.add_parser("set")
-    p.add_argument("--archive-dir",type=Path)
-    p.add_argument("--precheck-rules-file",type=Path)
+    p.add_argument("--archive-dir")
+    p.add_argument("--precheck-rules-file")
     env = sub.add_parser("env").add_subparsers(dest="action",required=True)
     env.add_parser("status")
     check = env.add_parser("check")

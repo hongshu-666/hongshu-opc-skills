@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import account_data as ad
-from media_common import same_work, work_identity, yaml_line, clean_topic_title
+from media_common import note_url, same_work, work_identity, yaml_line, yaml_value, clean_topic_title
 
 STANDARD = ("序号", "选题", "点赞数", "链接", "录入状态")
 URL = re.compile(r"https?://[^\s<>\[\])]+")
@@ -44,19 +44,6 @@ def table(lines):
     while end < len(lines) and "|" in lines[end]:
         end += 1
     return i, end, labels, links.pop()
-
-
-def note_url(path, text=None):
-    if text is None:
-        text = Path(path).read_text(encoding="utf-8")
-    m = re.fullmatch(r"---\r?\n(.*?)\r?\n---\r?\n(.*)", text, re.S)
-    if not m or not m[2].strip():
-        raise ValueError("成稿缺少属性或正文，不能标记")
-    urls = re.findall(r"^原文链接:[ \t]*(.+)$", m[1], re.M)
-    if len(urls) != 1:
-        raise ValueError("成稿原文链接缺失或冲突")
-    raw = urls[0].strip()
-    return json.loads(raw) if raw.startswith('"') else raw.strip("'")
 
 
 def load_table(path):
@@ -230,8 +217,7 @@ def apply_batch(args, lines, first, labels, rows, newline):
             if name in slots:
                 raise ValueError("清单属性重复")
             slots[name] = i
-            v = value.strip()
-            header[name] = json.loads(v) if v.startswith('"') else v.strip("'")
+            header[name] = yaml_value(value)
     stats, seen = merge_rows(rows, labels, args.input, header, args.allow_missing_homepage, args.min_likes, args.gt_likes)
     if "status" in stats:
         return stats, [], 0
