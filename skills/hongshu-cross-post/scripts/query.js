@@ -42,7 +42,7 @@ async function checkPage(ctx,page,k,rows,opts){
   const saved=await read(path.join(home,"accounts",k+".json"));
   if(!saved?.display)throw Error("未绑定账号");
   if(k==="mp")await photoIdentity(page,k,saved.display);
-  else await accountVerifier(ctx).verify(config(k),await boundAccount(k));
+  else await accountVerifier(ctx).verify(config(k),await boundAccount(k),{readOnly:true});
   const xhsDraft=r=>r.action==="draft";
   const results=new Array(rows.length), visible=[];
   let draftCount;

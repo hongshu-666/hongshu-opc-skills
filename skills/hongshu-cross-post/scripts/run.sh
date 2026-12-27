@@ -8,7 +8,7 @@ if [ -f "$versions/current" ]; then
 fi
 for candidate in "${node_bin:-}" "$(command -v node || true)"; do
   if [ -n "$candidate" ] && [ -x "$candidate" ] && "$candidate" -e 'process.exit(parseInt(process.versions.node)>=20 ? 0 : 1)'; then
-    if [ "${1:-}" = env ] && [ "${2:-}" = status ]; then exec "$candidate" "$base/environment.js"; fi
+    if [ "$#" -eq 2 ] && [ "${1:-}" = env ] && [ "${2:-}" = status ]; then exec "$candidate" "$base/environment.js"; fi
     exec "$candidate" "$base/publish.js" "$@"
   fi
 done

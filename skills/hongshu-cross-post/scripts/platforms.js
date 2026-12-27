@@ -63,7 +63,7 @@ export async function immediateStatus(card,platform){
   const dy=platform==="douyin";
   const snap=await card.evaluate((root,{area,dy})=>{
     const copy=dy?'[class^="info-title-text-"],[class^="creator-work-card__title-"],[class^="info-desc-"],[class^="creator-work-card__desc-"],[class^="creator-work-card__description-"]'
-      :'.note-card__title,.note-card__desc,.note-card__description,.note-card__body,.note-card__excerpt,.note-card__summary';
+      :'.note-card__title,.note-card__desc,.note-card__description,.note-card__body:not(:has(.note-card__row--time)),.note-card__excerpt,.note-card__summary';
     const excluded=copy+',button,a,[role=button],[class^="creator-work-card__actions-"],[class*="note-card__action"],[class*="op-btn"]';
     const visible=e=>!e.closest(excluded) && e.getClientRects().length && e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
     const select=(el,sel)=>[...el.querySelectorAll(sel)].filter(visible);

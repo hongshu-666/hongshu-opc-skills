@@ -3,7 +3,7 @@ import {spawn} from "node:child_process";
 import {mkdir} from "node:fs/promises";
 import path from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
-import {root,launch} from "./runtime.js";
+import {root,slot,launch} from "./runtime.js";
 import {read,save} from "./control.js";
 import {accountVerifier,boundAccount,challengeOn} from "./account.js";
 import {config} from "./platforms.js";
@@ -28,7 +28,7 @@ export async function openTargets(args){
   const targets=validTargets(args);
   await mkdir(reports,{recursive:true,mode:0o700});
   const id=randomUUID(), started=Date.now();
-  const child=spawn(process.execPath,[process.argv[1],"open-worker",id,...targets],{detached:true,stdio:"ignore",windowsHide:true});
+  const child=spawn(process.execPath,[process.argv[1],"open-worker",id,...targets,"--profile",slot],{detached:true,stdio:"ignore",windowsHide:true});
   await new Promise((resolve,reject)=>{child.once("spawn",resolve);child.once("error",reject);});
   child.unref();
   while(Date.now()-started<45000){

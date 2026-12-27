@@ -102,3 +102,81 @@ test("公众号发表标识跨日稳定且能区分同名稿",async()=>{
   assert.match(first,/^[a-f0-9]{64}$/);assert.match(second,/^[a-f0-9]{64}$/);
   assert.equal(first,await key("昨天 13:30","id1"));assert.notEqual(first,second);
 });
+
+import {batchId} from "../scripts/batch.js";
+import {digest} from "../scripts/material.js";
+import {dyPage,mpLink,native,cst} from "../scripts/collect.js";
+import {reconcile,render} from "../scripts/ledger.js";
+import {scan,authorize,compareLive,reserveDelete} from "../scripts/clean.js";
+import {read,save} from "../scripts/control.js";
+
+test("批次在原账号组续接且不会跨组执行",async()=>{
+  const dir=await mkdtemp(path.join(os.tmpdir(),"slot-"));
+  try{
+    const cli=fileURLToPath(new URL("../scripts/publish.js",import.meta.url));
+    const run=(...args)=>spawnSync(process.execPath,[cli,...args],{env:{...process.env,CROSSPOST_HOME:dir},encoding:"utf8"});
+    const id=JSON.parse(run("profile","add","第二组").stdout).id;
+    const old=batchId({},"default"),second=batchId({},id);
+    assert.equal(old,digest({}).slice(0,24));assert.notEqual(old,second);
+    assert.match(run("pref","show").stderr,/多个账号组/);
+    const {mkdir}=await import("node:fs/promises");
+    for(const [base,key] of [[dir,old],[path.join(dir,"profiles",id),second]]){
+      const folder=path.join(base,"batches",key);
+      await mkdir(folder,{recursive:true});await save(path.join(folder,"input.json"),{});
+      await save(path.join(folder,"state.json"),{status:"done",items:{}});
+      assert.equal(JSON.parse(run("run","--resume",key).stdout).batchId,key);
+    }
+    assert.match(run("run","--status",second,"--profile","default").stderr,/归属冲突/);
+  }finally{await rm(dir,{recursive:true,force:true});}
+});
+const sample=()=>({workId:"9".repeat(19),platform:"douyin",account:"示例",title:"示例稿",caption:"内容",media:"video",pinned:false,state:"published",time:"2020-01-02 10:00",metrics:{likes:3},seen:"batch"});
+test("单篇按原生编号或规范链接对账，缺失不清零",()=>{
+  const a=sample(),id=a.workId;
+  assert.equal(dyPage('{"status_code":0,"total":1,"aweme_list":[{"aweme_id":'+id+'}]}').rows[0].workId,id);
+  const link=mpLink("https://mp.weixin.qq.com/s/demo?scene=1");
+  assert.equal(link,"https://mp.weixin.qq.com/s/demo");
+  for(const n of [15,16,18,19,20,22,23])assert.equal(native("douyin","1".repeat(n)),n>=16&&n<=22);
+  const edited={...a,title:"改题",metrics:{likes:7}};
+  const updated=reconcile({rows:[a]},[{platform:a.platform,account:a.account,rows:[edited]}],"next");
+  assert.equal(updated.pending.length,0);assert.equal(updated.rows[0].title,edited.title);assert.equal(updated.rows[0].metrics.likes,7);
+  const runs=[{platform:"douyin",account:a.account,rows:[{...a,metrics:{}}]},
+    {platform:"xhs",account:a.account,rows:[{...a,workId:"a".repeat(24)}],analysis:[a,a]},
+    {platform:"mp",account:a.account,rows:[{...a,workId:null,link}],analysis:[{...a,link:link+"x"}]}];
+  const result=reconcile({rows:[a]},runs,"last");
+  assert.equal(result.pending.length,2);assert.equal(result.rows[0].metrics.likes,3);
+  assert.ok(result.rows[0].missing.includes("likes"));assert.match(render(result),/抖音 · 2020-01/);
+});
+test("删除只接受未过期清单中逐项确认的原生编号",()=>{
+  const a=sample(),data={id:"batch",rows:[a],pending:[]};
+  assert.throws(()=>scan(data,{platform:"douyin"}),/指定体裁/);
+  const today={...a,time:cst()},fresh={...data,rows:[today]},rules={media:"both",days:1,likesBelow:8,exclude:[]};
+  assert.throws(()=>scan(fresh,{platform:"douyin"},{...rules,days:0}),/至少/);
+  assert.equal(scan(fresh,{platform:"douyin"},rules).rows.length,0);
+  const named=scan(fresh,{platform:"douyin",title:today.title});
+  assert.deepEqual(authorize(named,{plan:named.id,"expect-plan":named.plan_sha256,approve:"douyin:"+today.workId},data.id),[today]);
+  const p=scan(data,{platform:"douyin",id:a.workId}),opts={plan:p.id,"expect-plan":p.plan_sha256,approve:"douyin:"+a.workId};
+  assert.deepEqual(authorize(p,opts,data.id),[a]);
+  assert.throws(()=>authorize(p,{...opts,approve:""},data.id));
+  assert.throws(()=>authorize({...p,action:"other"},opts,data.id));
+  for(const changes of [{rows:[{...a,workId:"",receiptKey:a.workId}]},{created:0},{rows:Array(21).fill(a)}]){
+    const {plan_sha256,...body}={...p,...changes},hash=digest(body);
+    assert.throws(()=>authorize({...body,plan_sha256:hash},{...opts,"expect-plan":hash},data.id));
+  }
+});
+test("清理实时复验与崩溃占位独立于发稿账本",async()=>{
+  const a=sample();
+  for(const change of [{pinned:true},{state:"scheduled"},{metrics:{likes:4}}])assert.throws(()=>compareLive(a,{...a,...change},{}));
+  const today={...a,time:cst()};
+  assert.throws(()=>compareLive(today,today,{}));
+  compareLive(today,today,{},{id:today.workId});
+  const failed={...today,platform:"xhs",workId:"a".repeat(24),state:"failed"};
+  compareLive(failed,failed,{},{failed:true});
+  const dir=await mkdtemp(path.join(os.tmpdir(),"guard-"));
+  try{
+    const submission=path.join(dir,"post"),marker=path.join(dir,"attempt");
+    await save(submission,{state:"receipt"});await reserveDelete(marker,a);
+    await assert.rejects(reserveDelete(marker,a),{code:"EEXIST"});
+    assert.equal((await read(marker)).state,"uncertain");
+    await save(marker,{confirmed_gone:true});assert.equal(nextOperation({},await read(submission)),"skip");
+  }finally{await rm(dir,{recursive:true,force:true});}
+});

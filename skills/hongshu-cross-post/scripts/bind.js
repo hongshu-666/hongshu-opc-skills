@@ -1,12 +1,12 @@
-import {mkdir} from "node:fs/promises";
-import path from "node:path";
-import {home,launch,backgroundTab,requestHuman} from "./runtime.js";
+import {withLease} from "./lease.js";
+import {register} from "./profile.js";
+import {launch,backgroundTab,requestHuman} from "./runtime.js";
 import {challengeOn} from "./account.js";
 import {config} from "./platforms.js";
 import {photoIdentity,mpHome} from "./photo-entry.js";
-import {save} from "./control.js";
 
-export async function bind(keys) {
+export const bind=keys=>withLease("profile",()=>bindLocked(keys));
+async function bindLocked(keys) {
   if(!keys.length)throw Error("请指定需要绑定的平台");
   const site=k=>k==="mp"?{home:mpHome,hosts:["mp.weixin.qq.com"]}:config(k);
   const discovered=new Map(),tabs=new Map();
@@ -76,8 +76,7 @@ export async function bind(keys) {
       }
       if(!discovered.has(k))throw Error("尚未从官网核实本人账号");
     }
-    await mkdir(path.join(home,"accounts"),{recursive:true,mode:0o700});
-    for(const [k,a] of discovered)await save(path.join(home,"accounts",k+".json"),a);
+    await register(discovered);
     return Object.fromEntries(discovered);
   }finally{await context.close();}
 }

@@ -13,9 +13,18 @@ const appData =
     : platform() === "win32"
       ? process.env.LOCALAPPDATA || path.join(homedir(), "AppData", "Local")
       : process.env.XDG_DATA_HOME || path.join(homedir(), ".local", "share");
-export const home = path.resolve(process.env.CROSSPOST_HOME || path.join(appData, "HongshuCrosspost"));
-export const root = path.resolve(process.env.CROSSPOST_DATA || home);
-const runtime = path.join(home, "runtime");
+export const base = path.resolve(process.env.CROSSPOST_HOME || path.join(appData, "HongshuCrosspost"));
+export let home=base, root=path.resolve(process.env.CROSSPOST_DATA||base), slot="default";
+export function slotDir(id) {
+  if(id==="default")return base;
+  if(!/^[a-f0-9]{16}$/.test(id))throw Error("账号组标识无效");
+  return path.join(base,"profiles",id);
+}
+export function activate(id){
+  home=slotDir(id);slot=id;
+  if(id!=="default")root=process.env.CROSSPOST_DATA?path.resolve(process.env.CROSSPOST_DATA,"profiles",id):home;
+}
+const runtime = path.join(base, "runtime");
 const requireRuntime = createRequire(path.join(runtime, "package.json"));
 const pinned = JSON.parse(await readFile(path.join(here, "package.json")))
   .dependencies["playwright-core"];

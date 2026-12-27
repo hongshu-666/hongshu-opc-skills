@@ -38,6 +38,7 @@ export function checkTiming(input){
   if(batch && Object.hasOwn(input,"action"))throw Error("批量清单请将 action 写到对应篇目或平台目标");
   for(const entry of batch?[input,...items]:items){
     if(!entry || entry.targets!=null && !Array.isArray(entry.targets))throw Error("请提供有效的平台清单 targets");
+    if(entry!==input && Object.hasOwn(entry,"profile") || entry.targets?.some(t=>t && Object.hasOwn(t,"profile")))throw Error("账号组只能在清单顶层指定");
     if(entry!==input && Object.hasOwn(entry,"mode"))throw Error("mode 仅支持写在清单顶层，单篇预约请填写 scheduleAt");
     for(const obj of [entry,...(entry.targets??[])]){
       if(obj==null)throw Error("请提供有效的平台清单 targets");

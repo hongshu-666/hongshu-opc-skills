@@ -4,7 +4,7 @@ import {spawn} from "node:child_process";
 import {mkdir,readFile,readdir,stat} from "node:fs/promises";
 import {setTimeout as delay} from "node:timers/promises";
 import {fileURLToPath} from "node:url";
-import {home,root,launch,backgroundTab} from "./runtime.js";
+import {home,root,slot,launch,backgroundTab} from "./runtime.js";
 import {read,save} from "./control.js";
 import {digest} from "./material.js";
 import {makePlan,checkTiming,assetHash,readAssets,pref,preferenceSnapshot} from "./plan.js";
@@ -101,7 +101,7 @@ async function waitStatus(id,seconds,attempt){
 async function start(id,mode,seconds){
   const attempt=randomUUID();
   const cli=fileURLToPath(new URL("./publish.js",import.meta.url));
-  const child=spawn(process.execPath,[cli,"batch-worker",id,mode,attempt],{stdio:"ignore",detached:true,windowsHide:true});
+  const child=spawn(process.execPath,[cli,"batch-worker",id,mode,attempt,"--profile",slot],{stdio:"ignore",detached:true,windowsHide:true});
   await new Promise((ok,bad)=>{child.once("spawn",ok);child.once("error",bad);});
   child.unref(); return waitStatus(id,seconds,attempt);
 }
@@ -266,8 +266,7 @@ async function work(id,mode,attempt) {
     await save(notice,{busy:true,same,message:same?e.message:hint});
   }
 }
-async function preview(file){
-  const input=JSON.parse(await readFile(file,"utf8"));
+async function preview(input){
   checkTiming(input);
   const snap=await preferenceSnapshot(input), plan=await makePlan(input,snap);
   return withLease("profile",async()=>{
@@ -286,7 +285,8 @@ async function preview(file){
     return {preview:true,warnings,preferences:plan.rows.filter(t=>Object.keys(t.applied).length).map(t=>({key:t.key,account:t.account,values:t.applied})),results};
   });
 }
-export async function command(cmd,args){
+export const batchId=(input,group=slot)=>digest(group==="default"?input:[group,input]).slice(0,24);
+export async function command(cmd,args,document){
   await mkdir(home,{recursive:true,mode:0o700});
   if(cmd==="pref")return pref(args);
   if(cmd==="query")return (await import("./query.js")).query(args);
@@ -301,7 +301,7 @@ export async function command(cmd,args){
   let [op,arg]=options;
   if(op==="--preview"){
     if(options.length!==2)throw Error("run --preview 任务.json");
-    return preview(arg);
+    return preview(document??JSON.parse(await readFile(arg,"utf8")));
   }
   if(op==="--status"||op==="--resume"){
     if(options.length!==2)throw Error("请给出批次号");
@@ -312,7 +312,7 @@ export async function command(cmd,args){
     return start(arg,"resume",seconds);
   }
   if(options.length!==1 || !op || op.startsWith("-"))throw Error("run 任务.json | run --preview 任务.json | run --status 批次 | run --resume 批次");
-  const input=JSON.parse(await readFile(op,"utf8")),id=digest(input).slice(0,24),dir=batchDir(id);
+  const input=document??JSON.parse(await readFile(op,"utf8")),id=batchId(input),dir=batchDir(id);
   checkTiming(input);
   await mkdir(dir,{recursive:true,mode:0o700});
   const created=await writeOnce(path.join(dir,"input.json"),input);

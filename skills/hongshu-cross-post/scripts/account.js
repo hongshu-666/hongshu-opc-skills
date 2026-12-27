@@ -1,6 +1,6 @@
 import path from "node:path";
-import {mkdir} from "node:fs/promises";
-import {save,read} from "./control.js";
+import {register} from "./profile.js";
+import {read} from "./control.js";
 import {platforms} from "./platforms.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { find, owned } from "./page.js";
@@ -45,7 +45,6 @@ export async function challengeOn(tab, cfg) {
 }
 
 export async function boundAccount(platform,requested) {
-  if(requested?.q && requested.value)return requested;
   if(requested!=null && (typeof requested.value!=="string" || !requested.value.trim()))
     throw Error("指定账号时请填写要核对的完整账号标识");
   const saved=await read(path.join(home,"accounts",platform+".json"));
@@ -57,7 +56,7 @@ export async function boundAccount(platform,requested) {
     account.selfPath="/"+saved.uid;account.url="https://space.bilibili.com"+account.selfPath;
   }
   if(requested?.selfPath && requested.selfPath!==account.selfPath)throw Error("指定账号 ID 与已绑定账号不同");
-  return account;
+  return requested?.q && platform!=="bilibili"?requested:account;
 }
 
 const verifiers = new WeakMap();
@@ -75,7 +74,7 @@ export function accountVerifier(context) {
     throw error;
   }
   const verifier = {
-    async verify(cfg, account) {
+    async verify(cfg, account, {readOnly=false}={}) {
       const url = new URL(account.url || cfg.home);
       if (url.protocol !== "https:" || !cfg.hosts.includes(url.hostname)) throw Error("验号页必须位于官方站点");
       let tab = pending.get(cfg);
@@ -120,7 +119,8 @@ export function accountVerifier(context) {
               const folder=path.join(home,"accounts"),file=path.join(folder,platform+".json");
               const saved=await read(file),uid=platform==="bilibili"?account.selfPath?.slice(1):undefined;
               if(saved?.display!==name || (uid && saved?.uid!==uid)){
-                await mkdir(folder,{recursive:true,mode:0o700});await save(file,{display:name,...(uid?{uid}:{})});
+                if(readOnly||saved)throw Error("当前账号与绑定记录不符，停止");
+                await register([[platform,{display:name,...(uid?{uid}:{})}]]);
               }
             }
             await tab.close();

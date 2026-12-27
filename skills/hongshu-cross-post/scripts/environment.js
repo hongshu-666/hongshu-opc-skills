@@ -2,11 +2,11 @@ import path from "node:path";
 import {mkdir, stat, readFile, writeFile, realpath} from "node:fs/promises";
 import {createRequire} from "node:module";
 import {fileURLToPath} from "node:url";
-import {chrome, home, browserEngine} from "./runtime.js";
+import {chrome, base, home, browserEngine} from "./runtime.js";
 
 import {read} from "./control.js";
 
-const load = createRequire(path.join(home, "runtime", "package.json"));
+const load = createRequire(path.join(base, "runtime", "package.json"));
 const moduleFile = await realpath(fileURLToPath(import.meta.url));
 const here = path.dirname(moduleFile);
 const loadJson = async file => JSON.parse(await readFile(file, "utf8"));
@@ -54,6 +54,7 @@ export async function environment({cache=false}={}) {
 }
 if (process.argv[1] && await realpath(process.argv[1]).catch(() => null) === moduleFile) {
   try {
+    await (await import("./profile.js")).route("env",["status"]);
     const value = await environment();
     console.log(JSON.stringify(value));
     if (!value.ready) process.exitCode = 1;

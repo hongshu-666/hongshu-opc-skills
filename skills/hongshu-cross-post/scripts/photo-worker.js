@@ -1,5 +1,5 @@
 import path from "node:path";
-import {mkdir} from "node:fs/promises";
+import {register} from "./profile.js";
 import {home,backgroundTab} from "./runtime.js";
 import {save,read,availableSubmission,reserveSubmission} from "./control.js";
 import {photoEntry,photoIdentity} from "./photo-entry.js";
@@ -9,13 +9,13 @@ import {assetHash} from "./plan.js";
 import {digest} from "./material.js";
 import {capture} from "./evidence.js";
 
-export async function verifyPhotoHome(ctx,t,s){
+export async function verifyPhotoHome(ctx,t,s,{readOnly=false}={}){
   const saved=await read(path.join(home,"accounts",t.platform+".json"));
   if(!s.home || s.home.isClosed())s.home=await backgroundTab(ctx);
   const value=await photoIdentity(s.home,t.platform,t.account?.value||saved?.display);
   if(saved?.display!==value){
-    const dir=path.join(home,"accounts");await mkdir(dir,{recursive:true,mode:0o700});
-    await save(path.join(dir,t.platform+".json"),{display:value});
+    if(readOnly||saved)throw Error("当前账号与绑定记录不符，停止");
+    await register([[t.platform,{display:value}]]);
   }
   return value;
 }
