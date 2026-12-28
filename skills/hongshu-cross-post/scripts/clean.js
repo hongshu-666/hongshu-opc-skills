@@ -3,10 +3,11 @@ import {randomUUID} from "node:crypto";
 import {privateDir,loadJson,slot,withBrowser} from "./runtime.js";
 import {withLease} from "./lease.js";
 import {groupSettings,save,read,digest,flags,check,fail} from "./control.js";
-import {config,cst,norm,native,minute} from "./platforms.js";
+import {config,platforms,cst,norm,native,minute} from "./platforms.js";
 import {analytics,writeLedger,age} from "./ledger.js";
 
 const dir=path.join(analytics,"cleanup"),ttl=2*3600000,limit=20;
+const manualOnly=new Set(["mp","bilibili","channels"]);
 const ref=a=>a.platform+":"+a.workId;
 const same=(a,b)=>a.title===b.title&&a.time===b.time;
 const words=v=>Array.isArray(v)&&v.every(s=>typeof s==="string"&&s.trim());
@@ -21,7 +22,7 @@ export function validateRules(r){
       check(object(v),"分档无效");
       for(const [p,list] of Object.entries(v)){
         let end=0;
-        check(["douyin","xhs","mp"].includes(p)&&Array.isArray(list)&&list.length,"平台或档位无效");
+        check(Object.hasOwn(platforms,p)&&Array.isArray(list)&&list.length,"平台或档位无效");
         for(const t of list){
           check(Array.isArray(t)&&t.length===3&&uint(t[0])&&t[0]>end&&
             (t[1]===null||uint(t[1])&&t[1]>=t[0])&&uint(t[2]),"档位须从第 1 天起递增且不重叠");
@@ -76,7 +77,7 @@ function select(data,keys,rules,opts,auto=false){
     if(opts.title&&![a.title,a.localTitle].includes(opts.title)||opts.id&&opts.id!==a.workId||opts.date&&a.time.slice(0,10)!==opts.date)continue;
     if(!failed&&!opts.id&&!opts.title&&!opts.date&&qualified(a,rules)!==false)continue;
     if(data.pending.some(b=>b.platform===a.platform&&same(a,b)))continue;
-    if(a.platform==="mp"){if(a.link)manual.push(a);continue;}
+    if(manualOnly.has(a.platform)){if(a.link||a.workId)manual.push(a);continue;}
     if(data.rows.filter(b=>b.platform===a.platform&&b.account===a.account&&same(a,b)&&b.caption===a.caption).length===1)rows.push(a);
   }
   return {rows,manual};
@@ -90,7 +91,7 @@ export function scan(data,opts,saved={},override={}){
   check(!override.startMonth&&!(saved.protect&&override.protect),"不能覆盖历史边界或保护配置");
   const rules={...saved,...override,exclude:[...new Set([...(saved.exclude||[]),...(override.exclude||[])])]};
   const keys=opts.platform?.split(",")||[];
-  check(keys.length&&keys.every(k=>["xhs","mp","douyin"].includes(k)),"明确指定筛查平台");
+  check(keys.length&&keys.every(k=>Object.hasOwn(platforms,k)),"明确指定筛查平台");
   if(opts.failed)check(keys.length===1&&keys[0]==="xhs","未通过仅用于小红书");
   else if(!opts.id&&!opts.title&&!opts.date)check(rules.media&&(saved.exclude||override.exclude)&&
     keys.every(k=>rules.tiers?.[k]||rules.days>=1&&rules[metric(k)+"Below"]!=null),"请明确体裁、天数、阈值和排除词");
@@ -106,7 +107,7 @@ function fresh(plan,current){
 export function authorize(plan,opts,current,checkOnly=false){
   const {plan_sha256:hash,...body}=plan;
   check(body.id===opts.plan&&body.slot===slot&&body.action==="delete"&&hash===opts["expect-plan"]&&digest(body)===hash,"清单、账号组或摘要不符");
-  check(body.rows.length&&body.rows.length+body.manual.length<=limit&&body.rows.every(a=>eligible(a,body.rules,body.criteria)&&a.account&&a.seen===body.collection),"清单超限或不具备原生身份");
+  check(body.rows.length&&body.rows.length+body.manual.length<=limit&&body.rows.every(a=>!manualOnly.has(a.platform)&&eligible(a,body.rules,body.criteria)&&a.account&&a.seen===body.collection),"清单超限或不具备原生身份");
   if(!checkOnly)fresh(body,current);
   const ids=opts.approve?.split(",")||[],set=new Set(ids);
   const chosen=body.rows.filter(a=>set.has(ref(a)));
@@ -214,10 +215,16 @@ async function rulesMatch(plan){
 const marker=a=>path.join(dir,"attempt-"+digest([slot,a.account,ref(a)])+".json");
 async function gone(page,a,socialList){
   const failed=a.state==="failed";
-  for(const tab of a.platform==="xhs"?[failed,!failed]:[failed]){
-    const list=await socialList(page,a.platform,{failed:tab,target:a.workId});
-    check(list.complete&&!list.rows.some(b=>b.workId===a.workId),"删除后未能完整核销，只可续查");
+  for(const delay of [2000,3000]){
+    await page.waitForTimeout(delay);
+    let absent=true;
+    for(const tab of a.platform==="xhs"?[failed,!failed]:[failed]){
+      const list=await socialList(page,a.platform,{failed:tab});
+      if(!list.complete||list.rows.some(b=>b.workId===a.workId)){absent=false;break;}
+    }
+    if(absent)return;
   }
+  fail("删除后未能完整核销，只可续查");
 }
 export async function reserveDelete(file,row){
   await save(file,{...row,state:"uncertain",started:Date.now()},{exclusive:true});
@@ -300,7 +307,7 @@ export async function clean([op,...args]){
       const plan=scan(data,{...opts,failed},savedRules(saved),override);
       await privateDir(dir);
       await save(path.join(dir,plan.id+".json"),plan,{exclusive:true});
-      return {...plan,expires:new Date(plan.created+ttl).toISOString(),manualHint:plan.manual.length?"公众号只读，请 open mp 手动处理，重新采集核销":undefined};
+      return {...plan,expires:new Date(plan.created+ttl).toISOString(),manualHint:plan.manual.length?"manual 仅供本人按平台 open 后手删，标记后重采核销":undefined};
     }
     check(/^[a-f0-9-]{36}$/.test(opts.plan||""),"请指定清单编号");
     const plan=await read(path.join(dir,opts.plan+".json"));

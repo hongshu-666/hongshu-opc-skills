@@ -1,7 +1,7 @@
 import {fail,check} from "./control.js";
 import {owned,visible,appears,goto,exactText,visibleText} from "./page.js";
 import {withBrowser} from "./runtime.js";
-import {config,normalizedDate,validMinute,cst,norm,minute,native,mpHome} from "./platforms.js";
+import {config,social,normalizedDate,validMinute,cst,norm,minute,native,mpHome} from "./platforms.js";
 export {cst,norm,minute,native};
 function count(v){
   const s=norm(v).replace(/,/g,""),wan=s.match(/^(\d+)(?:\.(\d{1,4}))?[万w]$/i);
@@ -10,7 +10,10 @@ function count(v){
 }
 export async function verifiedPage(ctx,k,expected,keep=true){
   const {verify}=await import("./account.js");
-  return verify(ctx,k,expected?{value:expected}:undefined,{keep,photo:true,strict:true});
+  const bili=k==="bilibili";
+  const target=await verify(ctx,k,expected&&!bili?{value:expected}:undefined,{keep,photo:true,strict:true});
+  if(bili&&expected)check(target.uid===expected,"B站空间 UID 已变化");
+  return bili?{page:target.page,account:target.uid}:target;
 }
 // 只读站内列表响应，不留原包。
 const parseDy=text=>JSON.parse(text.replace(/("(?:aweme_id|item_id|id)"\s*:\s*)(\d+)(?=\s*[,}])/g,'$1"$2"'));
@@ -228,7 +231,7 @@ async function mpRecords(p){
   }
   return {rows,complete:false};
 }
-export const collect=keys=>withBrowser(async ctx=>{
+export const collect=(keys,span)=>withBrowser(async ctx=>{
   const output=[];
   for(const k of keys){
     const result={platform:k,rows:[],analysis:[],gaps:[]};
@@ -236,14 +239,15 @@ export const collect=keys=>withBrowser(async ctx=>{
     try{
       const target=await verifiedPage(ctx,k);
       page=target.page;result.account=target.account;
-      Object.assign(result,k==="mp"?await mpRecords(page):await socialList(page,k));
+      Object.assign(result,k==="mp"?await mpRecords(page):social(k)?await socialList(page,k):
+        await (await import("./video-data.js")).videoData(page,k,target.account,result.gaps,span));
       if(k==="xhs"){
         const failed=await socialList(page,k,{failed:true}).catch(()=>null);
         if(failed)result.rows.push(...failed.rows);
         result.complete&&=!!failed?.complete;
       }
       if(!result.complete)result.gaps.push("作品列表未覆盖全部页");
-      if(k!=="douyin"){
+      if(k==="mp"||k==="xhs"){
         try{
           if(k==="mp")await goto(page,mpHome);
           result.analysis=await analysis(page,k==="mp");

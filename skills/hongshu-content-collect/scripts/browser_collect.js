@@ -128,20 +128,13 @@ function requireMachineReady() {
 async function chromeEndpoint() {
     const explicit = process.env.HONGSHU_CHROME_URL || process.env.REACH_CHROME_URL;
     const profiles = dedicatedChromeProfiles(readReadyStamp());
-    const activePorts = new Set();
-    const dapWsByPort = new Map();
-    const dedicatedPsPorts = new Set();
-    const unsafePsPorts = new Set();
-    const foreignPsPorts = new Set();
+    const profilesByPort = new Map(), dedicated = new Set(), rejected = new Map();
     for (const profileDir of profiles) {
         try {
             const [port, ws] = readFileSync(join(profileDir, 'DevToolsActivePort'), 'utf8').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
             if (!/^\d{1,5}$/.test(port)) continue;
-            activePorts.add(port);
-            if (ws?.startsWith('/devtools/browser/')) {
-                if (!dapWsByPort.has(port)) dapWsByPort.set(port, new Set());
-                dapWsByPort.get(port).add(ws);
-            }
+            if (!profilesByPort.has(port)) profilesByPort.set(port, new Set());
+            if (ws?.startsWith('/devtools/browser/')) profilesByPort.get(port).add(ws);
         } catch {}
     }
     if (process.platform !== 'win32') {
@@ -151,18 +144,13 @@ async function chromeEndpoint() {
                 if (!/^\s*(?:\/(?:Applications|Users\/[^/\n]+\/Applications)\/Google Chrome\.app\/Contents\/MacOS\/Google Chrome|\/\S+\/(?:google-chrome(?:-stable)?|chromium|chrome))(?:\s|$)/.test(line)) continue;
                 const port = /--remote-debugging-port(?:=|\s+)(\d+)/.exec(line)?.[1];
                 if (!port || !Number(port)) continue;
-                if (/\s--no-sandbox(?:\s|$)/.test(line)) {
-                    unsafePsPorts.add(port);
-                } else if (profiles.some(dir => line.includes(dir))) {
-                    dedicatedPsPorts.add(port);
-                    activePorts.add(port);
-                } else {
-                    foreignPsPorts.add(port);
-                }
+                if (/\s--no-sandbox(?:\s|$)/.test(line)) rejected.set(port, '关闭了安全保护（--no-sandbox），请正常退出旧实例再从安全入口打开');
+                else if (profiles.some(dir => line.includes(dir))) dedicated.add(port);
+                else if (!rejected.has(port)) rejected.set(port, '被其他浏览器占用，专用目录不符，未连接');
             }
         } catch {}
     }
-    const addresses = explicit ? [explicit] : [...activePorts].map(p => 'http://127.0.0.1:' + p);
+    const addresses = explicit ? [explicit] : [...new Set([...profilesByPort.keys(), ...dedicated])].map(p => 'http://127.0.0.1:' + p);
     let sandboxBlocked = false;
     let occupiedDetail = '';
     for (const address of addresses) {
@@ -173,15 +161,10 @@ async function chromeEndpoint() {
             const info = await reply.json();
             if (reply.ok && /^(?:Chrome|Chromium)\//.test(info.Browser) && info.webSocketDebuggerUrl) {
                 const wsPath = new URL(info.webSocketDebuggerUrl).pathname;
-                const dapWs = dapWsByPort.get(url.port);
-                const dapMatched = Boolean(dapWs?.has(wsPath));
-                const psMatched = dedicatedPsPorts.has(url.port) && (!dapWs || dapMatched);
-                if (unsafePsPorts.has(url.port)) {
-                    occupiedDetail = `端口 ${url.port} 关闭了安全保护（--no-sandbox），请正常退出旧实例再从安全入口打开`;
-                    continue;
-                }
-                if (foreignPsPorts.has(url.port) || (!dapMatched && !psMatched)) {
-                    occupiedDetail = `端口 ${url.port} 被其他浏览器占用，专用目录不符，未连接`;
+                const paths = profilesByPort.get(url.port);
+                const matched = paths?.size ? paths.has(wsPath) : dedicated.has(url.port);
+                if (!matched || rejected.has(url.port)) {
+                    occupiedDetail = '端口 ' + url.port + ' ' + (rejected.get(url.port) || '被其他浏览器占用，专用目录不符，未连接');
                     continue;
                 }
                 return {origin: url.origin, browser: info.Browser, wsUrl: info.webSocketDebuggerUrl};
@@ -520,6 +503,7 @@ function playerEvidence(platform, targetHost, expectedId) {
         return copy.textContent.trim();
     };
     let authorText = '';
+    const publishSelector = '[data-e2e="detail-video-publish-time"], [data-e2e="video-publish-time"]';
     const likesOf = el => metric(el?.textContent) || metric(el?.getAttribute('aria-label')?.replace(/^点赞\s*/, ''));
     const dateOf = raw => /(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/.exec(raw)
         ?.slice(1).map(n => n.padStart(2, '0')).join('-') || '';
@@ -536,8 +520,9 @@ function playerEvidence(platform, targetHost, expectedId) {
             }
             return false;
         };
-        const pick = (sel, root = scope) => [...(root?.querySelectorAll(sel) || [])].find(belongs);
-        const nameOf = sel => [...(scope?.querySelectorAll(sel) || [])].filter(belongs).map(nickname).find(Boolean);
+        const matches = (sel, root = scope) => [...(root?.querySelectorAll(sel) || [])].filter(belongs);
+        const pick = (sel, root) => matches(sel, root)[0];
+        const nameOf = sel => matches(sel).map(nickname).find(Boolean);
         authorText = nameOf('[data-e2e="detail-video-author-name"]')
             || nameOf('[data-e2e="detail-video-info"] [data-e2e="user-nickname"]');
         const player = pick('[data-e2e="player-container"]') || (belongs(main) ? main : scope);
@@ -568,13 +553,13 @@ function playerEvidence(platform, targetHost, expectedId) {
             }
             const urls = [...new Set(images.slice(images[0] ? 0 : 1))];
             const read = el => (el?.innerText || el?.textContent || '').trim();
-            const text = sel => [...scope.querySelectorAll(sel)].filter(belongs).map(read).find(Boolean) || '';
+            const text = sel => matches(sel).map(read).find(Boolean) || '';
             const count = /(?:^|\n)\s*\d+\s*\/\s*(\d+)\s*(?:\n|$)/.exec(player.innerText)?.[1]
                 || gallery?.dataset.imageCount || scope.dataset.imageCount || slides[0]?.getAttribute('aria-setsize') || text('.swiper-pagination-total')
                 || /\d+\s*\/\s*(\d+)/.exec(text('[data-e2e="image-count"], .swiper-pagination'))?.[1] || urls.length;
             if (!urls.length || urls.includes(undefined) || urls.length !== Number(count)) return pending;
             const stamp = [...scope.querySelectorAll('*')].find(n => !n.childElementCount && /^发布时间[：:]\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}/.test(n.textContent.trim()) && belongs(n));
-            const published = dateOf(read(stamp) || text('[data-e2e="detail-video-publish-time"], [data-e2e="video-publish-time"], [data-e2e="note-publish-time"]'));
+            const published = dateOf(read(stamp) || text(publishSelector + ', [data-e2e="note-publish-time"]'));
             const caption = pick('[data-e2e="note-desc"], [data-e2e="video-desc"], [data-e2e="detail-video-desc"]');
             const desc = [caption, stamp?.parentElement?.previousElementSibling]
                 .filter(n => belongs(n) && n.tagName !== 'H1').map(read).find(Boolean) || '';
@@ -592,13 +577,14 @@ function playerEvidence(platform, targetHost, expectedId) {
         || (u.hostname.endsWith('.douyinvod.com') && u.protocol === 'https:' && !u.port && !u.username && !u.password
             && /^\/[0-9a-f]{32}\/[0-9a-f]{8}\//i.test(u.pathname) && u.searchParams.has('__vid') && fullUrl(u)));
     const dyDirect = u => fullUrl(u) && (dyCdn(u) || u.pathname.includes('/aweme/v1/play/'));
+    const isVideo = u => /\/media-video[^/]*\/?$/.test(u.pathname);
     const playable = v => Number.isFinite(v.duration) && v.duration > 0 && v.getBoundingClientRect().height >= 80;
     const noteDur = [note?.video?.capa?.duration, note?.video?.media?.video?.duration]
         .map(Number).find(d => Number.isFinite(d) && d > 0) || null;
     const variants = Object.values(note?.video?.media?.stream || {}).filter(Array.isArray).flat()
         .map(v => ({...v, url: mediaUrl(v?.masterUrl, true)?.href}))
         .filter(v => v.url && (!v.format || v.format === 'mp4') && Number(v.audioBitrate) > 0);
-    let videos = [], bound = [], perfAudio = [], duration = noteDur, douyinFast = false;
+    let videos = [], bound = [], perfAudio = [], videoUrls = [], duration = noteDur, douyinFast = false;
     if (variants.length) {
         const estimate = v => Number(v.size) || Number(v.avgBitrate) * (noteDur || 1) / 8 || Infinity;
         const readable = v => Number(Math.min(v.width, v.height) >= 720);
@@ -614,7 +600,8 @@ function playerEvidence(platform, targetHost, expectedId) {
         });
         if (players.length !== 1) return {reason: players.length ? 'ambiguous_stream' : 'player_pending'};
         const player = players[0];
-        const direct = [...new Set(sources(player).filter(u => xhs || dyDirect(u)).map(u => u.href))];
+        const current = sources(player).filter(u => xhs || dyDirect(u));
+        const direct = [...new Set(current.filter(u => xhs || !isVideo(u)).map(u => u.href))];
         duration = Number.isFinite(player.duration) && player.duration > 0 ? player.duration : noteDur;
         videos = [{src: direct[0] || (player.currentSrc.startsWith('blob:') ? player.currentSrc : ''),
             duration, active: !player.paused, sources: direct}];
@@ -629,14 +616,23 @@ function playerEvidence(platform, targetHost, expectedId) {
             } else {
                 const isAudio = u => /media-audio/.test(u.pathname);
                 const audio = resources.filter(isAudio);
-                const directIds = new Set(direct.map(u => new URL(u).searchParams.get('video_id')).filter(Boolean));
+                const directIds = new Set(current.map(u => u.searchParams.get('video_id')).filter(Boolean));
                 const linked = u => direct.includes(u.href) || directIds.has(u.searchParams.get('video_id'))
                     || (u.searchParams.get('__vid') === expectedId && (!directIds.size || !u.searchParams.has('video_id')));
-                const attributed = resources.filter(u => linked(u) && (dyDirect(u) || isAudio(u)));
-                perfAudio = (attributed.length ? attributed : duration && audio.length === 1
-                    && !audio[0].searchParams.has('video_id') ? audio : []).map(u => u.href);
+                const attributed = [...current, ...resources.filter(u => linked(u) && (dyDirect(u) || isAudio(u)))];
+                let candidates = attributed.filter(u => dyDirect(u) && !isAudio(u));
+                perfAudio = attributed.filter(u => !isVideo(u) && !direct.includes(u.href)).map(u => u.href);
+                if (!attributed.length && duration && audio.length === 1 && !audio[0].searchParams.has('video_id')) {
+                    perfAudio = [audio[0].href];
+                    const key = audio[0].searchParams.get('l');
+                    const video = resources.filter(u => isVideo(u) && dyCdn(u) && !u.searchParams.has('video_id') && !u.searchParams.has('__vid'));
+                    candidates = video.filter(u => key ? u.searchParams.get('l') === key
+                        : !u.searchParams.get('l') && video.length === 1);
+                }
+                const bitrate = u => Number(u.searchParams.get('br') || Infinity);
+                videoUrls = [...new Set(candidates.sort((a,b) => bitrate(a)-bitrate(b)).map(u => u.href))];
                 if (!direct.length && !perfAudio.length) return {reason: audio.length > 1 ? 'ambiguous_stream' : 'player_pending'};
-                douyinFast = [...direct, ...perfAudio].map(u => new URL(u)).some(u => dyCdn(u) || isAudio(u));
+                douyinFast = candidates.some(dyCdn);
             }
         }
     }
@@ -655,26 +651,19 @@ function playerEvidence(platform, targetHost, expectedId) {
             || [...(detail?.querySelectorAll('[data-e2e="related-video"] > [data-e2e="user-info"] a[href*="/user/"]') || [])]
                 .map(nickname).find(Boolean);
         if (author) meta.author = author;
-        const pubRaw = textOf('[data-e2e="detail-video-publish-time"], [data-e2e="video-publish-time"]')
+        const pubRaw = textOf(publishSelector)
             || (/发布时间[：:]\s*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}(?:日)?(?:\s+\d{1,2}:\d{2})?)/.exec(bodyText)?.[1] || '');
         const published = dateOf(pubRaw);
         if (published) meta.published = published;
         const likes = likesOf(document.querySelector(likeSelector));
         if (likes) meta.like_count = likes;
     } else {
-        const firstText = (...sels) => {
-            for (const sel of sels) {
-                const el = (noteScope || document).querySelector(sel);
-                const txt = el?.getClientRects().length ? (el.innerText || el.textContent || '').trim() : '';
-                if (txt) return txt;
-            }
-            return '';
-        };
+        const firstText = (...selectors) => selectors.map(sel => (noteScope || document).querySelector(sel))
+            .map(el => el?.getClientRects().length && (el.innerText || el.textContent || '').trim()).find(Boolean) || '';
         const shanghaiDate = v => {
             const n = Number(v), ms = n >= 1e11 ? n : n * 1000;
             if (!Number.isFinite(ms) || ms < 946684800000 || ms > 4102444800000) return '';
-            const p = Object.fromEntries(new Intl.DateTimeFormat('en', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'}).formatToParts(ms).map(x => [x.type, x.value]));
-            return `${p.year}-${p.month}-${p.day}`;
+            return new Date(ms + 8 * 3600000).toISOString().slice(0, 10);
         };
         const docTitle = document.title.replace(/\s*[-_|｜]\s*小红书\s*$/, '').trim();
         const rawTitle = firstText('#detail-title', '.note-content .title', 'h1') || String(note?.title || '').trim() || (/^小红书(?:\s*[-_|｜]\s*(?:你的生活兴趣社区|标记我的生活))?$/.test(docTitle) ? '' : docTitle);
@@ -710,7 +699,7 @@ function playerEvidence(platform, targetHost, expectedId) {
         return {url: location.href, ...meta, content_type: '图文', expected_image_count: count, image_urls: urls};
     }
     return {url: location.href, ...meta, videos, duration,
-        ...(xhs ? {content_type: '视频', stream_urls: bound, note_stream_count: variants.length} : {audioUrls: perfAudio, douyinFast})};
+        ...(xhs ? {content_type: '视频', stream_urls: bound, note_stream_count: variants.length} : {audioUrls: perfAudio, videoUrls, douyinFast})};
 }
 
 function save(path, result) {
@@ -1064,8 +1053,7 @@ async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
     for (let offset = 0; offset < selected.length; offset += batchSize) {
         const chunk = selected.slice(offset, offset + batchSize);
         const tilesHtml = chunk.map((id, i) =>
-            `<div class="tile"><div class="hdr">#${offset + i + 1} · ${esc(id)}</div><div class="box"><img src="${esc(covers.get(id))}" referrerpolicy="no-referrer" /><div class="err">封面加载失败</div></div></div>`).join('');
-        const sheetKey = '__coversDone_' + (sheets.length + 1);
+            `<div class="tile"><div class="hdr">#${offset + i + 1} · ${esc(id)}</div><div class="box"><img src="${esc(covers.get(id))}" referrerpolicy="no-referrer" /></div></div>`).join('');
         const html = `<!doctype html><html><head><meta charset="utf-8"><style>
             body{margin:0;padding:12px;background:#111;font:12px/1.3 -apple-system,BlinkMacSystemFont,sans-serif;color:#fff;}
             .grid{display:grid;grid-template-columns:repeat(4,280px);gap:10px;}
@@ -1073,35 +1061,19 @@ async function renderCoverSheets(tab, batchPath, outDir, ids, batchSize = 16) {
             .hdr{padding:5px 8px;background:#d92d20;color:#fff;font-weight:700;font-size:12px;word-break:break-all;}
             .box{position:relative;width:280px;height:360px;background:#1a1a1a;display:flex;align-items:center;justify-content:center;}
             .box img{max-width:100%;max-height:100%;object-fit:contain;display:block;}
-            .box .err{display:none;color:#fca5a5;font-size:13px;padding:12px;text-align:center;}
-            .box.failed img{display:none;}
-            .box.failed .err{display:block;}
-        </style></head><body><div class="grid">${tilesHtml}</div><script>
-            (() => {
-                const key = ${JSON.stringify(sheetKey)};
-                const pending = new Set(document.querySelectorAll('img'));
-                window[key] = !pending.size;
-                const finish = img => {
-                    if (!pending.delete(img)) return;
-                    if (!img.complete || !img.naturalWidth) img.parentElement.classList.add('failed');
-                    window[key] = !pending.size;
-                };
-                for (const img of pending) {
-                    img.onload = img.onerror = () => finish(img);
-                    if (img.complete) finish(img);
-                }
-                setTimeout(() => pending.forEach(finish), 10000);
-            })();
-        </script></body></html>`;
-        const frameTree = await tab.call('Page.getFrameTree');
-        await tab.call('Page.setDocumentContent', {frameId: frameTree.frameTree.frame.id, html});
-        for (let t = 0; t < 26; t++) {
-            const done = await tab.evaluate(k => Boolean(window[k]), sheetKey);
-            if (done) break;
+            .err{color:#fca5a5;font-size:13px;padding:12px;text-align:center;}
+        </style></head><body><div class="grid">${tilesHtml}</div></body></html>`;
+        const {frameTree} = await tab.call('Page.getFrameTree');
+        await tab.call('Page.setDocumentContent', {frameId: frameTree.frame.id, html});
+        for (let t = 0; t < 23; t++) {
+            if (await tab.evaluate(() => [...document.images].every(img => img.complete))) break;
             await wait(450);
         }
-        const loaded = await tab.evaluate(() => [...document.querySelectorAll('.tile img')]
-            .map(img => img.complete && img.naturalWidth > 0));
+        const loaded = await tab.evaluate(() => [...document.images].map(img => {
+            const ok = img.complete && img.naturalWidth > 0;
+            if (!ok) img.replaceWith(Object.assign(document.createElement('div'), {className:'err', textContent:'封面加载失败'}));
+            return ok;
+        }));
         const shot = await tab.call('Page.captureScreenshot', {format: 'png', captureBeyondViewport: true});
         const sheetNum = String(sheets.length + 1).padStart(2, '0');
         const sheetPath = join(resolve(outDir), `covers-${sheetNum}.png`);

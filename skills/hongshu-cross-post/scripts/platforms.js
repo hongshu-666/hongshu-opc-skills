@@ -103,4 +103,8 @@ export function minute(v){
   const m=normalizedDate(norm(v)).match(/(20\d\d-\d\d-\d\d)(?: ([01]?\d|2[0-3]):([0-5]\d))?/);
   return m?.[2]?m[1]+" "+m[2].padStart(2,"0")+":"+m[3]:m?.[1]||"";
 }
-export const native=(k,id)=>typeof id==="string"&&(k==="douyin"?/^[1-9]\d{15,21}$/.test(id):k==="xhs"&&/^[a-f0-9]{24}$/.test(id));
+const ids={
+  douyin:/^[1-9]\d{15,21}$/,xhs:/^[a-f0-9]{24}$/,bilibili:/^BV[a-zA-Z0-9]{10}$/,
+  channels:/^[\w/+=-]{20,256}$/
+};
+export const native=(k,id)=>typeof id==="string"&&Object.hasOwn(ids,k)&&ids[k].test(id);

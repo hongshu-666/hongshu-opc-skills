@@ -148,7 +148,7 @@ export async function verify(ctx,k,requested,options={}){
   const saved=await binding(k);
   check(saved?.display===found.display&&(!found.uid||found.uid===saved.uid),"当前账号与绑定记录不符，停止");
   if(!options.keep&&!options.page)await page.close();
-  return {page,account:found.display};
+  return {page,account:found.display,uid:found.uid};
 }
 
 export function bind(keys){

@@ -5,10 +5,10 @@ import {randomUUID} from "node:crypto";
 import {privateDir,replaceFile,createFile,absent,loadJson,home,slot} from "./runtime.js";
 import {groupSettings,registry,read,save,digest,flags,taskOf,ledger,batchFiles,fail,check} from "./control.js";
 import {withLease} from "./lease.js";
-import {cst,norm,native,minute} from "./platforms.js";
+import {cst,norm,native,minute,platforms,config} from "./platforms.js";
 
 export const analytics=path.join(home,"analytics");
-const platforms={douyin:"抖音",xhs:"小红书",mp:"公众号"};
+const original=["douyin","xhs","mp"];
 const fields=["views","likes","reads","follows"];
 export const age=a=>(Date.parse(cst().slice(0,10))-Date.parse(a.time.slice(0,10)))/86400000;
 export const values=a=>[a.metrics[a.platform==="mp"?"reads":"views"],a.metrics.likes,a.metrics.follows];
@@ -19,6 +19,7 @@ export function totals(rows){
     return n==null?sum:(sum??0)+n;
   },live.length?null:0))];
 }
+const inSpan=(a,s)=>!s||a.time.slice(0,10)>=s[0]&&a.time.slice(0,10)<=s[1];
 const marked=a=>["watch","pending_delete"].includes(a.lifecycle);
 const key=a=>JSON.stringify([a.platform,a.account,a.workId||a.link]);
 function group(list,fn){
@@ -47,8 +48,8 @@ export function reconcile(old,runs,id,media="both",names=[],rules={}){
   const previous=new Map((old?.rows||[]).map(a=>[key(a),a])),pending=[],gaps=[];
   check(previous.size===(old?.rows.length||0),"台账身份重复，待核实");
   const changes=[];
-  for(const {platform:k,account,rows,analysis=[],complete,gaps:issues=[]} of runs){
-    gaps.push(...issues.map(s=>platforms[k]+" · "+s));
+  for(const {platform:k,account,rows,analysis=[],complete,managementComplete,gaps:issues=[]} of runs){
+    gaps.push(...issues.map(s=>config(k).label+" · "+s));
     const mp=k==="mp",byId=group(rows,a=>mp?a.link:a.workId);
     let unlinked=0;
     for(const raw of rows){
@@ -87,7 +88,7 @@ export function reconcile(old,runs,id,media="both",names=[],rules={}){
         if(candidates.length===1)a.localTitle=candidates[0].title;
         else if(candidates.length)reason("未唯一匹配本机标题");
       }
-      const match=k==="douyin"||a.state!=="published"?{}:joinMetrics(a,rows,analysis);
+      const match=(mp||k==="xhs")&&a.state==="published"?joinMetrics(a,rows,analysis):{};
       if(match.pending){reason("内容分析同名或链接冲突");if(mp)continue;}
       const latest={...a.metrics};
       for(const [field,v] of Object.entries(match.metrics||{}))if(v!=null)latest[field]??=v;
@@ -97,7 +98,7 @@ export function reconcile(old,runs,id,media="both",names=[],rules={}){
       previous.set(key(a),a);
     }
     // 全量覆盖才能按编号消失核销，公众号必须有明确删除记录。
-    if(!mp&&complete&&rows.every(a=>native(k,a.workId))&&byId.size===rows.length)for(const a of previous.values()){
+    if(!mp&&complete&&(k==="douyin"||k==="xhs"||managementComplete)&&rows.every(a=>native(k,a.workId))&&byId.size===rows.length)for(const a of previous.values()){
       if(a.account===account&&a.platform===k&&marked(a)&&native(k,a.workId)&&!byId.has(a.workId)&&
         !(a.time.slice(0,7)<rules.startMonth)){
         changes.push(key(a));
@@ -133,7 +134,7 @@ export const status=a=>({watch:"待观察",pending_delete:"待删"}[a.lifecycle]
   {published:"已发布",scheduled:"预约",failed:"未通过",deleted:"已删除",protected:"保护或待核实"}[a.state]);
 export function render(data){
   const lines=["# 发布数据记录",data.observedAt+" · 北京时间","缺失保留前值或留空，汇总只加已知值。",...data.gaps];
-  for(const [name,rows] of group(data.rows,a=>platforms[a.platform]+" · "+a.time.slice(0,7)+" · "+escape(a.account))){
+  for(const [name,rows] of group(data.rows,a=>config(a.platform).label+" · "+a.time.slice(0,7)+" · "+escape(a.account))){
     lines.push("","## "+name,"在架 / 播放或阅读 / 点赞 / 转粉　"+totals(rows).join(" / "),"",
       "|日期|作品|播放／阅读|点赞|转粉|状态|缺口|编号或链接|","|---|---|---|---|---|---|---|---|");
     for(const a of rows)lines.push("|"+[a.time,title(a),...values(a),status(a),
@@ -175,8 +176,13 @@ export async function output(data,out,name,dir=analytics){
   }
   return files;
 }
+async function defaults(){
+  const {accounts}=(await registry())[slot];
+  const bound=original.filter(k=>accounts[k]);
+  return bound.length?bound:Object.keys(accounts);
+}
 export async function stats([op,...args],dir=analytics){
-  const opts=flags(args,["platform","media","output"]),g=await groupSettings();
+  const opts=flags(args,["platform","media","output","from","to"]),g=await groupSettings();
   if(g.management==="external")fail("本组数据由外部流程管理，未运行内置统计");
   check(["collect","export"].includes(op),"stats collect | export");
   const out=opts.output&&opts.output!=="desktop"?await loadJson(opts.output):opts.output?{format:"md"}:g.output;
@@ -184,11 +190,14 @@ export async function stats([op,...args],dir=analytics){
   await validateOutput(out);
   const cloud=out.format==="feishu";
   check(!cloud||!opts.output,"请先用 config set 确认飞书目标");
-  const configured=cloud?Object.keys(out.targets):g.platforms?.filter(k=>Object.hasOwn(platforms,k));
-  const keys=opts.platform?.split(",")||(configured?.length?configured:Object.keys(platforms));
+  const keys=opts.platform?.split(",")||(cloud?Object.keys(out.targets):g.stats?.platforms)||await defaults();
+  const custom=opts.from||opts.to;
+  if(custom)check(op==="collect"&&keys.includes("channels"),"自定义日期仅用于采集视频号");
+  const span=op==="collect"&&keys.includes("channels")?
+    (await import("./video-data.js")).channelSpan(opts):null;
   const scope=g.stats?.media||g.media||"both",media=opts.media||scope;
   check(!cloud||media===scope,"飞书体裁与配置不符，请单独导出本地");
-  if(!keys.length||keys.some(k=>!Object.hasOwn(platforms,k))||!["both","video","photo"].includes(media))fail("数据仅支持 douyin,xhs,mp 和 both、photo、video");
+  if(!keys.length||keys.some(k=>!Object.hasOwn(platforms,k))||!["both","video","photo"].includes(media))fail("请核对已绑定平台和体裁 both、photo、video");
   return withLease("profile",async()=>{
     const {savedRules,qualified,autoList}=await import("./clean.js"),rules=savedRules(g);
     let data=await read(path.join(dir,"ledger.json"));
@@ -197,8 +206,14 @@ export async function stats([op,...args],dir=analytics){
       const id=randomUUID();
       await privateDir(path.join(dir,"snapshots"));
       await save(path.join(dir,"current.json"),{id});
-      const runs=await (await import("./collect.js")).collect([...new Set(keys)]);
+      const runs=await (await import("./collect.js")).collect([...new Set(keys)],span);
+      const oldSpan=data?.coverage?.channels?.span;
       data=reconcile(data,runs,id,media,keys.includes("douyin")?await localNames():[],rules);
+      const coverage=runs.filter(r=>!original.includes(r.platform));
+      if(coverage.length)data.coverage=Object.fromEntries(coverage.map(r=>[r.platform,{
+        management:!!(r.complete&&r.managementComplete),metrics:!!(r.complete&&r.metricsComplete),span:r.span
+      }]));
+      if(oldSpan&&!keys.includes("channels"))(data.coverage??={}).channels={management:false,metrics:false,span:oldSpan};
       data.covered=runs.filter(r=>r.account&&r.complete).map(r=>r.platform);
       for(const a of data.rows)if(a.seen===id&&a.lifecycle&&qualified(a,rules)){
         a.lifecycle=null;data.changes.push(key(a));
@@ -208,10 +223,12 @@ export async function stats([op,...args],dir=analytics){
     }
     if(!data||data.slot!==slot)fail("本组尚无台账");
     if(cloud)check((await read(path.join(dir,"current.json")))?.id===data.id,"请先完成本组采集");
-    const included=a=>keys.includes(a.platform)&&(media==="both"||a.media===media)&&
+    const range=data.coverage?.channels?.span;
+    const included=a=>keys.includes(a.platform)&&
+      (a.platform!=="channels"||inSpan(a,range))&&(media==="both"||a.media===media)&&
       !(a.time.slice(0,7)<g.startMonth)&&age(a)>=(g.stats?.minAgeDays??0);
     const rows=data.rows.filter(included);
-    const view={slot,id:data.id,observedAt:data.observedAt,media,rows,gaps:data.gaps,
+    const view={slot,coverage:data.coverage,id:data.id,observedAt:data.observedAt,media,rows,gaps:data.gaps,
       pending:data.pending.filter(a=>keys.includes(a.platform)&&(!a.time||!a.media||included(a)))};
     const active=keys.filter(k=>data.covered?.includes(k));
     const summary=Object.fromEntries([...group(rows,a=>a.platform)].map(([k,list])=>[k,totals(list)]));
@@ -222,7 +239,7 @@ export async function stats([op,...args],dir=analytics){
       groups[slot].management!=="external","目标已变更或覆盖不足，已保留本机台账，飞书未同步");
     const files=cloud?await (await import("./feishu.js")).sync(out,view,active,groups[slot].accounts,g.startMonth):
       await output(view,out,Object.keys(groups).length>1?g.name:"",dir);
-    return {id:data.id,slot,media,files,gaps:data.gaps,pending:data.pending.length,summary,candidates,changes:op==="collect"?
+    return {id:data.id,slot,media,coverage:data.coverage,files,gaps:data.gaps,pending:data.pending.length,summary,candidates,changes:op==="collect"?
       data.rows.filter(a=>data.changes.includes(key(a))).map(a=>({platform:a.platform,id:a.workId||a.link,status:status(a)})):[],recent,
       counts:Object.fromEntries([...group(rows.filter(a=>a.seen===data.id),a=>[a.platform,a.media,a.state].join("-"))].map(([k,v])=>[k,v.length]))};
   });

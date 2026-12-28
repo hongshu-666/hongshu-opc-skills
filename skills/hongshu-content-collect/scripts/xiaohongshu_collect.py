@@ -2,7 +2,6 @@
 """Prepare Xiaohongshu video/image-text drafts and save quality-gated Markdown notes."""
 from __future__ import annotations
 
-import argparse
 from pathlib import Path
 import re
 import sys
@@ -10,12 +9,12 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
-    media_commands, prepare_result, run_media_cli, source_prepare_args,
-    EnvironmentBlocked, NoSpeechDetected, _next_acquisition_route, acquisition, acquisition_denied, cancel_pending_acquisition,
-    _sha256, checked_draft, clean_topic_title, default_work_root, image_count, image_text_count, reassess_repetition,
-    executable, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
-    explicit_media_changed, image_draft_body, is_environment_error, media_signature, probe_media, read_json, run,
-    record_manifest, retarget_prepared, safe_error, transcribe_and_merge, write_draft, write_json,
+    acquisition_failure, download_source, media_commands, prepare_result, run_media_cli,
+    _next_acquisition_route, acquisition, prepare_images, prepare_transcript,
+    _sha256, checked_draft, clean_topic_title, default_work_root, image_count, reassess_repetition,
+    fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
+    explicit_media_changed, is_environment_error, probe_media, read_json,
+    record_manifest, retarget_prepared, safe_error, write_json,
 )
 
 ID_RE = re.compile(r"/(?:explore|discovery/item|user/profile/[0-9a-f]{24})/([0-9a-f]{24})(?:[/?#]|$)", re.I)
@@ -36,14 +35,11 @@ def replacement(data: dict, existing: Path | None) -> Path | None:
 
 
 def _resolve_work_dir(source_path: Path, output_dir: Path, iid: str, work_dir: Path | None, data: dict) -> Path:
-    raw = work_dir or (Path(data["work_dir"]) if data.get("work_dir") else None)
-    if raw is not None:
-        cand = Path(raw).expanduser().resolve()
-        if cand != output_dir:
-            cand.mkdir(parents=True, exist_ok=True)
-            return cand
-    if source_path.parent != output_dir:
-        return source_path.parent
+    for raw in (work_dir or data.get("work_dir"), source_path.parent):
+        if raw and (work := Path(raw).expanduser().resolve()) != output_dir:
+            if not work.is_dir():
+                work.mkdir(parents=True, exist_ok=True)
+            return work
     return default_work_root("xiaohongshu", iid)
 
 
@@ -135,9 +131,9 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
     use_speakers = bool(speakers or data.get("speakers"))
     timings = {}
 
-    if direct_input and data["content_type"] == "视频":
-        write_json(source_path, data)
     if data["content_type"] == "视频":
+        if direct_input:
+            write_json(source_path, data)
         if data.get("acquisition", {}).get("blocked") or data.get("media_incomplete"):
             raise RuntimeError("来源已受限或媒体已知不完整，停止该条")
         stage = time.perf_counter()
@@ -176,71 +172,35 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
                     return {"status": "needs_media", "route": "B", "source": str(source_path)}
                 data = acquisition(source_path, "begin", route="A")
                 try:
-                    res = run([
-                        executable("yt-dlp"), "--ignore-config", "--retries", "0", "--extractor-retries", "0",
-                        "--fragment-retries", "0", "--socket-timeout", "20", "--no-playlist",
-                        "--print", "after_move:filepath", "-P", str(work), "-o", "source.%(ext)s", data["url"],
-                    ])
-                    if acquisition_denied(res.stderr, unauthenticated_cli=True):
-                        raise RuntimeError(res.stderr)
-                    lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
-                    if not lines:
-                        raise RuntimeError(res.stderr or "yt-dlp 未产出媒体文件")
-                    media = Path(lines[-1]).resolve()
+                    media = download_source(data["url"], work)
                     data = acquisition(source_path, "finish", outcome="success", media=media)
                 except Exception as exc:
-                    if is_environment_error(exc):
-                        cancel_pending_acquisition(source_path)
-                        raise EnvironmentBlocked(f"本地工作目录权限或临时文件清理受限，请改用缓存工作目录或申请本机权限后重试：{safe_error(exc)}") from None
-                    denied = acquisition_denied(exc, unauthenticated_cli=True)
-                    acquisition(source_path, "finish", outcome="denied" if denied else "failed", detail=safe_error(exc))
+                    denied = acquisition_failure(source_path, exc)
                     return {"status": "blocked" if denied else "needs_media", "route": None if denied else "B", "source": str(source_path), "error": safe_error(exc), "download_seconds": round(time.perf_counter() - stage, 3)}
         data.update(id=note_id(data["url"]), title=clean_title, multi_speaker_hint=hint, output_dir=str(output_dir), **proof)
+        data["work_dir"] = str(work)
         data.setdefault("started_at_epoch", time.time())
         timings["download"] = round(time.perf_counter() - stage, 3)
 
-        try:
-            tx = transcribe_and_merge(media, work, speakers=use_speakers, expected_duration=float(raw_exp) if raw_exp else None, replacing=replacing_media)
-        except NoSpeechDetected as exc:
-            timings["prepare_total"] = round(time.perf_counter() - started, 3)
-            record_manifest(manifest, data, status="no_speech", media=str(media), media_sig=media_signature(media),
-                            note=str(exc), timings=timings)
-            return prepare_result(data, status="no_speech", manifest=str(manifest), id=data["id"], note=str(exc))
-        timings.update(tx["timings"], prepare_total=round(time.perf_counter() - started, 3))
-        if tx["replaced_invalid"]:
-            return {"status": "invalid_draft", "manifest": str(manifest), "attempted_media": str(media), "invalid_draft": tx["invalid_draft"], "draft_quality": tx["draft_quality"], "timings": timings}
-        if replacing_media:
-            for k in ("verified_silence", "verified_silence_sig"):
-                data.pop(k, None)
-            if manifest.exists():
-                preserved = read_json(manifest)
-                for k in ("recovery_used", "excerpt_retries", "acquisition"):
-                    if k in preserved and k not in data:
-                        data[k] = preserved[k]
-        draft, quality = Path(tx["draft"]), tx["draft_quality"]
-        data.update(media=str(media), media_sig=media_signature(media), duration=tx["duration"], asr=tx["asr"], speaker_count=tx["speaker_count"], diarized=use_speakers)
+        result = prepare_transcript(manifest, data, media, use_speakers, raw_exp, replacing_media, timings, start=started)
+        if result is not data:
+            return dict(result, manifest=str(manifest))
+        if data["status"] == "no_speech":
+            write_json(manifest, data)
+            return prepare_result(data, status="no_speech", manifest=str(manifest), id=data["id"], note=data["note"])
+        write_json(manifest, data)
     elif data["content_type"] in ("图文", "纯文字"):
-        image_texts = data.get("image_texts", []) if data["content_type"] == "图文" else []
-        if expected:
-            data["expected_image_count"] = expected
-        if image_text_count(image_texts) < 0 or (expected and len(image_texts) != expected):
-            warning = f'请按图序补齐 image_texts 字符串列表（预期 {expected} 张，无字图用 "" 占位），重跑 prepare'
-            record_manifest(manifest, data, status="needs_image_ocr", warnings=[warning])
-            return {"status": data["status"], "manifest": str(manifest), "message": warning, "image_urls": data.get("image_urls", [])}
-        body = image_draft_body(data.get("text") or "", image_texts, heading=bool(image_texts))
-        if not body:
-            raise ValueError("没有取得正文")
-        draft = work / "draft.txt"
-        quality = write_draft(draft, body)
-        timings["prepare_total"] = round(time.perf_counter() - started, 3)
+        data["work_dir"] = str(work)
+        images = data.get("image_texts", []) if data["content_type"] == "图文" else []
+        prepare_images(manifest, data, data.get("text") or "", images, expected, started)
+        if data["status"] == "needs_image_ocr":
+            return dict(status=data["status"], manifest=str(manifest), message=data["warnings"][0], image_urls=data.get("image_urls", []))
     else:
         raise ValueError("content_type 只能为视频、图文或纯文字")
 
-    data.update(status="prepared" if quality["usable"] else "invalid_draft", draft=str(draft), draft_quality=quality, work_dir=str(work), timings=timings)
-    write_json(manifest, data)
     ref_text = str(data.get("text") or "").strip()
-    return prepare_result(data, status=data["status"], manifest=str(manifest), draft=str(draft),
-                          multi_speaker_hint=data["multi_speaker_hint"], draft_quality=quality,
+    return prepare_result(data, status=data["status"], manifest=str(manifest), draft=data["draft"],
+                          multi_speaker_hint=data["multi_speaker_hint"], draft_quality=data["draft_quality"],
                           warnings=[], timings=data["timings"], **({"reference_text": ref_text[:500]} if ref_text else {}))
 
 
@@ -257,12 +217,7 @@ def finalize(manifest: Path, reviewed: Path, tags: list[str] | None = None, outp
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="action", required=True)
-    media_commands(sub, lambda a: finalize(a.manifest, a.reviewed, a.tags, a.output_dir, a.title, a.verified_silence), downloader=True)
-    prep = sub.add_parser("prepare")
-    source_prepare_args(prep)
-    prep.set_defaults(run_action=lambda a: prepare(a.source, speakers=a.speakers, work_dir=a.work_dir, output_dir=a.output_dir))
+    parser, _ = media_commands(__doc__, finalize, prepare)
     return run_media_cli(parser, compact_errors=True)
 
 

@@ -62,6 +62,10 @@ class EnvironmentBlocked(RuntimeError):
     pass
 
 
+class PlatformDenied(RuntimeError):
+    """Explicit platform restriction, including a verified denial body."""
+
+
 class DirectMediaForbidden(RuntimeError):
     """Only an unauthenticated download returned HTTP 403, without a platform denial."""
 
@@ -115,8 +119,7 @@ def legacy_env_ready_path() -> Path:
 
 
 def _inside(path: Path, root: Path) -> bool:
-    p, r = path.resolve(), root.resolve()
-    return p == r or r in p.parents
+    return path.resolve().is_relative_to(root.resolve())
 
 
 def _write_atomic(path: Path, text: str, *, exclusive=False) -> None:
@@ -170,7 +173,7 @@ def persistent_app_dir() -> Path:
 
 
 def dedicated_chrome_profile() -> Path:
-    recorded = _recorded_env().get("chrome_profile")
+    recorded = (_read_state(env_ready_path()) or _read_state(legacy_env_ready_path())).get("chrome_profile")
     if recorded and Path(recorded).is_dir():
         return Path(recorded)
     app_dir = persistent_app_dir()
@@ -349,13 +352,11 @@ def smoke_audio_path() -> Path:
 
 
 def _read_state(path: Path) -> dict:
-    try:
-        if not path.is_file():
-            return {}
-        data = read_json(path)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    with suppress(Exception):
+        data = read_json(path) if path.is_file() else None
+        if isinstance(data, dict):
+            return data
+    return {}
 
 
 def _rec_path(rec: dict, key: str) -> str:
@@ -366,26 +367,18 @@ def _rec_path(rec: dict, key: str) -> str:
         if isinstance(source, dict):
             value = source.get(key) or source.get(alias)
             if isinstance(value, str) and value.strip():
-                try:
+                with suppress(RuntimeError):
                     return str(Path(value).expanduser())
-                except RuntimeError:
-                    continue
     return ""
-
-
-def _recorded_env() -> dict:
-    return _read_state(env_ready_path()) or _read_state(legacy_env_ready_path())
 
 
 def _recorded_tool(name: str) -> str | None:
     key = "asr_python" if name == "asr_runtime" else name
     sources = (env_ready_path(), legacy_env_ready_path())
     if key in ("ffmpeg", "ffprobe", "asr_python"):
-        try:
+        with suppress(OSError, ValueError, RuntimeError):
             if record := reach_runtime()["asr_proof"]:
                 return _rec_path(record, key)
-        except (OSError, ValueError, RuntimeError):
-            pass
         sources = (shared_asr_path(), *sources)
     for path in sources:
         if (recorded := _rec_path(_read_state(path), key)) and Path(recorded).is_file():
@@ -411,13 +404,6 @@ def _asr_required_files(runtime: dict) -> list[Path]:
     if runtime["backend"] == "mlx-audio":
         return [root / name for root in (model, aux) for name in MLX_FILES]
     return [model / name for name in ONNX_FILES] + [aux]
-
-
-def _asr_paths_ready(runtime: dict) -> bool:
-    try:
-        return all(f.is_file() and f.stat().st_size > 0 for f in [Path(runtime["asr_python"]), *_asr_required_files(runtime)])
-    except OSError:
-        return False
 
 
 def asr_identity(runtime, *, full=False):
@@ -461,8 +447,8 @@ def _proof_paths(proof, host):
         if not all((py, model, aux, ff, fp)) or not all(p.is_file() and p.stat().st_size for p in (Path(ff), Path(fp))):
             return None
         paths = dict(asr_python=py, model=Path(model).resolve(), aux=Path(aux).resolve())
-        if _asr_paths_ready(dict(paths, backend=host["backend"])):
-            return paths
+        asr_identity({**host, **paths})
+        return paths
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -477,29 +463,18 @@ def same_asr(proof, runtime, *, require_smoke_passed: bool = False) -> bool:
 def executable(name: str) -> str:
     if recorded := _recorded_tool(name):
         return recorded
-    home = Path.home()
-    is_win = platform.system() == "Windows"
-    suffixes = (".exe", ".cmd", "") if is_win else ("",)
-    asr_dir = [Path(p).parent] if (p := _recorded_tool("asr_python")) else []
-    search_dirs = asr_dir + (
-        [
-            shared_root() / "runtimes/sherpa-onnx/Scripts",
-            home / ".cache/reach-tools/sherpa-onnx/Scripts",
-            home / ".local/bin",
-            *([Path(local_app) / "Microsoft/WinGet/Links"] if (local_app := os.environ.get("LOCALAPPDATA")) else []),
-        ]
-        if is_win
-        else [
-            shared_root() / "runtimes/mlx-audio/bin",
-            home / ".cache/reach-tools/mlx-audio/bin",
-            home / ".local/bin",
-            Path("/opt/homebrew/bin"),
-        ]
-    )
-    for directory in search_dirs:
-        for suffix in suffixes:
-            candidate = directory / f"{name}{suffix}"
-            if candidate.is_file():
+    win = platform.system() == "Windows"
+    runtime = "sherpa-onnx/Scripts" if win else "mlx-audio/bin"
+    dirs = [shared_root() / "runtimes" / runtime, Path.home() / ".cache/reach-tools" / runtime, Path.home() / ".local/bin"]
+    if python := _recorded_tool("asr_python"):
+        dirs.insert(0, Path(python).parent)
+    if not win:
+        dirs.append(Path("/opt/homebrew/bin"))
+    elif local := os.getenv("LOCALAPPDATA"):
+        dirs.append(Path(local) / "Microsoft/WinGet/Links")
+    for directory in dirs:
+        for suffix in (".exe", ".cmd", "") if win else ("",):
+            if (candidate := directory / (name + suffix)).is_file():
                 return str(candidate)
     path = shutil.which(name)
     if not path:
@@ -596,13 +571,11 @@ def reach_runtime() -> dict:
     diar_model = next((str(Path(v).expanduser()) for k in ("model_path", "model", "speaker_model", "diarization_model") if isinstance(v := diar.get(k), str) and v.strip()), "")
 
     def pick(env_p: str, proof_p: str, shared_p: Path, legacy_p: Path, is_file: bool = False) -> Path:
-        exists = (lambda p: p.is_file()) if is_file else (lambda p: p.exists())
         if env_p:
             return Path(env_p).expanduser()
-        for cand in ([Path(proof_p)] if proof_p else []) + [shared_p, legacy_p]:
-            if exists(cand):
-                return cand
-        return shared_p
+        exists = Path.is_file if is_file else Path.exists
+        candidates = (Path(proof_p), shared_p, legacy_p) if proof_p else (shared_p, legacy_p)
+        return next(filter(exists, candidates), shared_p)
 
     chosen_asr_py = pick(py_env, _rec_path(chosen, "asr_python"), sroot / "runtimes" / backend / python_tail, ltools / backend / python_tail, True)
     chosen_model = pick(model_env, _rec_path(chosen, "model_path"), sroot / "models" / main, lmodels / main)
@@ -612,9 +585,8 @@ def reach_runtime() -> dict:
     chosen_spk_model = pick(_env_first("HONGSHU_DIARIZATION_MODEL", "REACH_DIARIZATION_MODEL"), diar_model,
                             sroot / "models/pyannote-community-1", lmodels / "pyannote-community-1")
     return {
-        "os": system, "arch": arch, "processor": processor,
+        **host, "processor": processor,
         "cpu_class": "Apple Silicon" if apple else "x86-64（按运行架构）" if arch in ("x86_64", "amd64") else "ARM64（按运行架构）",
-        "backend": backend,
         "asr_python": str(chosen_asr_py), "asr_proof": proof,
         "aux": chosen_aux.resolve(),
         "model": chosen_model.resolve(),
@@ -667,11 +639,10 @@ print(json.dumps({'path':str(root),'config_references':'checked','files':[str(p)
 def speaker_ready_hint(runtime: dict) -> bool:
     if not Path(runtime["speaker_python"]).is_file() or not (Path(runtime["speaker_model"]) / "config.yaml").is_file():
         return False
-    try:
+    with suppress(Exception):
         check_speaker_files(runtime)
         return True
-    except Exception:
-        return False
+    return False
 
 
 def probe_tool(name, tools, lookup, *, check_version=True):
@@ -725,16 +696,10 @@ def check_runtime(directories: list, lookup=executable, speakers: bool = False, 
     def writable(directory: Path | str) -> str:
         target = Path(directory).expanduser().resolve()
         target.mkdir(parents=True, exist_ok=True)
-        probe_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(prefix=".reach-write-probe-", dir=target, delete=False) as probe:
-                probe_path = Path(probe.name)
-                probe.write(b"probe")
-                probe.flush()
-                os.fsync(probe.fileno())
-        finally:
-            if probe_path is not None:
-                probe_path.unlink(missing_ok=True)
+        with tempfile.NamedTemporaryFile(prefix=".reach-write-probe-", dir=target) as probe:
+            probe.write(b"probe")
+            probe.flush()
+            os.fsync(probe.fileno())
         return str(target)
 
     if sys.version_info < (3, 11):
@@ -829,15 +794,11 @@ def _local_payload(runtime: dict, tools: dict, *, agents: dict, chrome_profile: 
     }
 
 
-def _merge_tools(browser_rec: dict, asr_rec: dict) -> dict:
-    tools = {}
-    for key in ("chrome", "node", "python", "curl", "yt-dlp"):
-        if val := _rec_path(browser_rec, key):
-            tools[key] = val
-    for key, src_key in (("ffmpeg", "ffmpeg"), ("ffprobe", "ffprobe"), ("asr_runtime", "asr_python")):
-        if val := (_rec_path(asr_rec, src_key) or _rec_path(browser_rec, src_key)):
-            tools[key] = val
-    return tools
+def _merge_tools(browser_rec, asr_rec):
+    tools = {key: _rec_path(browser_rec, key) for key in ("chrome", "node", "python", "curl", "yt-dlp")}
+    for key in ("ffmpeg", "ffprobe", "asr_python"):
+        tools["asr_runtime" if key == "asr_python" else key] = _rec_path(asr_rec, key) or _rec_path(browser_rec, key)
+    return {key: value for key, value in tools.items() if value}
 
 
 def same_browser(data, runtime):
@@ -847,15 +808,20 @@ def same_browser(data, runtime):
             and bool(chrome) and Path(chrome).is_file())
 
 
+def _browser_record(runtime):
+    for path in (env_ready_path(), legacy_env_ready_path()):
+        if same_browser(record := _read_state(path), runtime):
+            return record
+    return {}
+
+
 def env_status(agent: str | None = None) -> dict:
     path = env_ready_path()
     try:
         runtime = reach_runtime()
-        local_rec = _read_state(path)
-        legacy_rec = _read_state(legacy_env_ready_path())
+        browser_rec = _browser_record(runtime)
     except Exception as exc:
         return {"status": "not_ready", "reason": safe_error(exc), "path": str(path)}
-    browser_rec = local_rec if same_browser(local_rec, runtime) else (legacy_rec if same_browser(legacy_rec, runtime) else {})
     if not browser_rec:
         return {"status": "not_ready", "reason": "未找到本机有效浏览器验收记录", "path": str(path)}
     asr_rec = runtime["asr_proof"]
@@ -872,14 +838,12 @@ def env_status(agent: str | None = None) -> dict:
     chrome_profile = browser_rec.get("chrome_profile") or str(dedicated_chrome_profile())
     chrome_launcher = browser_rec.get("chrome_launcher") or str(dedicated_chrome_launcher())
     shared = _share_asr(_asr_payload(runtime, tools, asr_rec["asr_smoke"], diarization=asr_rec.get("diarization")))
-    try:
-        if not same_browser(local_rec, runtime):
+    with suppress(OSError):
+        if not same_browser(_read_state(path), runtime):
             _save_state(path, _local_payload(runtime, tools, agents=dict(browser_rec.get("agents") or {}),
                                              chrome_profile=chrome_profile, chrome_launcher=chrome_launcher))
         elif not (shared_root() / "PROTECTED.txt").is_file():
             _write_atomic(shared_root() / "PROTECTED.txt", PROTECTED_TEXT)
-    except OSError:
-        pass
     status, effective_tools = "ready", dict(tools)
     if agent:
         entry = (browser_rec.get("agents") or {}).get(agent) or {}
@@ -898,12 +862,10 @@ def env_status(agent: str | None = None) -> dict:
 
 def env_mark_ready(browser_proof_path, asr_proof_path, reuse_machine_asr, agent, chrome_path, node_path, reuse_machine_browser=False):
     runtime, stamp_path = reach_runtime(), env_ready_path()
-    local_existing, legacy_existing = _read_state(stamp_path), _read_state(legacy_env_ready_path())
-    existing = local_existing if same_browser(local_existing, runtime) else (legacy_existing if same_browser(legacy_existing, runtime) else {})
-    known = bool(existing)
-    agents = dict(existing.get("agents") or {}) if known else {}
+    existing = _browser_record(runtime)
+    agents = dict(existing.get("agents") or {})
     if reuse_machine_browser:
-        if not known or browser_proof_path or not asr_proof_path:
+        if not existing or browser_proof_path or not asr_proof_path:
             raise EnvironmentBlocked("轻升级须有本机浏览器验收记录和新转写凭证")
         chrome_path, node_path = (_rec_path(existing, key) for key in ("chrome", "node"))
     else:
@@ -913,7 +875,7 @@ def env_mark_ready(browser_proof_path, asr_proof_path, reuse_machine_asr, agent,
                 and all(browser.get(k) is True for k in ("browser_connected", "page_read_ok", "file_write_ok"))
                 and all(str(browser.get(k) or "").strip() for k in ("page_title", "url_checked"))):
             raise EnvironmentBlocked("浏览器读写验收凭证未通过，拒绝写入就绪记录")
-        if known and Path(chrome_path).resolve() != Path(_rec_path(existing, "chrome")).resolve():
+        if existing and Path(chrome_path).resolve() != Path(_rec_path(existing, "chrome")).resolve():
             agents = {}
     if bool(asr_proof_path) == bool(reuse_machine_asr):
         raise ValueError("请提供 --asr-proof 或 --reuse-machine-asr，二选一")
@@ -1333,42 +1295,52 @@ def _next_acquisition_route(attempts: list[dict], default_first: str = "A") -> s
     return nxt if sum(a.get("route") == nxt for a in attempts) < 2 else None
 
 
-def download_bilibili_audio(url: str, work: Path, *, save_info: bool = False) -> Path:
-    result = run([
-        executable("yt-dlp"), "--ignore-config", "--no-playlist", "-f", "bestaudio",
-        "--retries", "0", "--extractor-retries", "0", "--fragment-retries", "0",
-        "--socket-timeout", "20", *(["--write-info-json"] if save_info else []), "--print", "after_move:filepath",
-        "-o", str(work / "audio.%(ext)s"), url,
-    ])
-    if acquisition_denied(result.stderr, unauthenticated_cli=True):
-        raise RuntimeError(result.stderr)
+def download_source(url, work, *, audio=False, save_info=False):
+    options = ["-f", "bestaudio"] if audio else []
+    if save_info:
+        options.append("--write-info-json")
+    pattern = "audio.%(ext)s" if audio else "source.%(ext)s"
+    result = run([executable("yt-dlp"), "--ignore-config", "--no-playlist", *options,
+                  "--retries", "0", "--extractor-retries", "0", "--fragment-retries", "0",
+                  "--socket-timeout", "20", "--print", "after_move:filepath", "-o", work / pattern, url])
+    if acquisition_denied(result.stderr, unauthenticated_cli=True) or not result.stdout.strip():
+        raise RuntimeError(result.stderr or "yt-dlp 未产出媒体文件")
     return Path(result.stdout.strip().splitlines()[-1]).resolve()
 
 
-def _ensure_subtitle_audio(manifest_path: Path, data: dict, work: Path, purpose: str) -> tuple[Path | None, dict | None]:
+def acquisition_failure(path, exc):
+    if is_environment_error(exc):
+        cancel_pending_acquisition(path)
+        raise EnvironmentBlocked(f"本地工作目录权限或临时文件清理受限，请改用缓存工作目录或申请本机权限后重试：{safe_error(exc)}") from None
+    denied = acquisition_denied(exc, unauthenticated_cli=True)
+    acquisition(path, "finish", outcome="denied" if denied else "failed", detail=safe_error(exc))
+    return denied
+
+
+def _ensure_subtitle_audio(manifest_path: Path, data: dict, purpose: str) -> tuple[Path | None, dict | None]:
+    work = manifest_path.parent
+    media = Path(data.get("media") or "")
+    if media.is_file():
+        return media, None
     if not (data.get("subtitle_source") and data.get("url")):
         raise RuntimeError(f"缺少已保存的媒体文件，无法{purpose}")
-    attempts = data.get("acquisition", {}).get("attempts", [])
-    if data.get("acquisition", {}).get("blocked"):
+    budget = data.get("acquisition", {})
+    attempts = budget.get("attempts", [])
+    if budget.get("blocked"):
         raise RuntimeError("本条获取已明确受限；不切换路线重试")
-    side = data.get("acquisition", {}).get("visual", {})
+    side = budget.get("visual", {})
     nxt = _next_acquisition_route(attempts, default_first="A")
-    if nxt is None or side.get("outcome") == "pending" or len(attempts) + bool(side) >= 4 or any(a["outcome"] == "pending" for a in attempts):
+    if nxt is None or side.get("outcome") == "pending" or len(attempts) + side_count(side) >= 4 or any(a["outcome"] == "pending" for a in attempts):
         raise RuntimeError("四次完整获取预算已用尽")
     if nxt == "B":
         return None, {"status": "needs_media", "route": "B", "manifest": str(manifest_path), "url": data["url"], "note": f"已保留现成字幕，请走路线 B 下载同篇音频后复跑{purpose}"}
     acquisition(manifest_path, "begin", route="A")
     try:
-        media = download_bilibili_audio(str(data["url"]), work)
-        acquisition(manifest_path, "finish", outcome="success", media=media)
+        media = download_source(str(data["url"]), work, audio=True)
+        data.update(acquisition(manifest_path, "finish", outcome="success", media=media))
         return media, None
     except Exception as exc:
-        if is_environment_error(exc):
-            cancel_pending_acquisition(manifest_path)
-            raise EnvironmentBlocked(f"本地补取音频受阻，请检查环境与目录权限：{safe_error(exc)}") from None
-        denied = acquisition_denied(exc, unauthenticated_cli=True)
-        acquisition(manifest_path, "finish", outcome="denied" if denied else "failed", detail=safe_error(exc))
-        if denied:
+        if acquisition_failure(manifest_path, exc):
             raise RuntimeError(safe_error(exc)) from None
         return None, {"status": "needs_media", "route": "B", "manifest": str(manifest_path), "url": data["url"], "error": safe_error(exc)}
 
@@ -1378,7 +1350,6 @@ def diarize_existing(manifest_path: Path) -> dict:
     manifest_path = manifest_path.resolve()
     data = read_json(manifest_path)
     work = manifest_path.parent
-    media = Path(data.get("media") or "")
     asr_path = Path(data.get("asr") or (work / "asr.json"))
     if not asr_path.is_file():
         raise RuntimeError("缺少已保存的 asr.json，无法就地补跑声纹")
@@ -1390,11 +1361,9 @@ def diarize_existing(manifest_path: Path) -> dict:
             "note": "当前环境未配置完整本地声纹模型或运行环境，已保留单轨文本；请依据问答语义与 asr.json 停顿切分对话并在简报说明",
         }
 
-    if not (media.name and media.is_file()):
-        media_res, pending_resp = _ensure_subtitle_audio(manifest_path, data, work, "diarize")
-        if pending_resp is not None:
-            return pending_resp
-        media, data = media_res, read_json(manifest_path)
+    media, pending = _ensure_subtitle_audio(manifest_path, data, "diarize")
+    if pending:
+        return pending
 
     speech = json.loads(run([runtime["speaker_python"], str(Path(__file__).resolve()), "_diarize", str(media), str(work)]).stdout)
     rows, asr = read_json(work / "speakers.json"), read_json(asr_path)
@@ -1413,6 +1382,60 @@ def diarize_existing(manifest_path: Path) -> dict:
     return {"status": "diarized", "manifest": str(manifest_path), "draft": str(draft_path), "speaker_count": speaker_count, "draft_quality": quality, "timings": timings}
 
 
+def can_fetch_side(budget, refresh):
+    side, attempts = budget.get("visual", {}), budget.get("attempts", [])
+    return (not budget.get("blocked") and len(attempts) + side_count(side) < 4
+            and not any(a["outcome"] == "pending" for a in attempts)
+            and (not side or refresh and side_count(side) == 1 and side["outcome"] == "failed"))
+
+
+def side_count(side):
+    return side.get("count", 1) if side else 0
+
+
+def fetch_side_visual(path, folder, binding, probe, data, download, *, refresh=False):
+    duration = float(data.get("duration") or 0)
+    if not 0 < duration < float("inf") or read_json(path) != data or visual_binding(data) != binding:
+        raise ValueError("任务、画面身份或时长不符")
+    budget = data.setdefault("acquisition", {})
+    side = budget.get("visual", {})
+    if not can_fetch_side(budget, refresh):
+        raise RuntimeError("已补取、受限、存在待核获取或预算已用尽")
+    if folder.is_symlink() or (folder := folder.resolve()) != path.resolve().parent / "visual":
+        raise ValueError("旁路视频须放入本篇画面目录")
+    folder.mkdir(exist_ok=True)
+    budget["visual"] = dict(outcome="pending", count=side_count(side)+1)
+    write_json(path, data)
+    stem, pending = os.urandom(6).hex(), _sha256(path)
+    try:
+        f, strict = download(folder, stem)
+        if f.parent != folder or f.resolve()!=f or f.stem!=stem or f.suffix not in (".mp4",".webm",".mkv") or f.stat().st_nlink != 1:
+            raise ValueError("旁路文件与本篇不符")
+        t = probe(f)
+        if not t or not abs(t["duration"] - duration) <= (0.6 if strict else max(3.0, duration * 0.05)):
+            raise ValueError("旁路视频轨或时长不符")
+        rel = "visual/"+f.name
+        data["visual"] = dict(binding=binding,stream=rel,media_sig=media_signature(f),files={rel:_sha256(f)},status="pending_review")
+    except Exception as exc:
+        if isinstance(exc, (EnvironmentBlocked, OSError)) or is_environment_error(exc):
+            if side:
+                budget["visual"] = side
+            else:
+                budget.pop("visual")
+        else:
+            denied = isinstance(exc, PlatformDenied) if binding["identity"][0]=="douyin" else acquisition_denied(exc) or acquisition_denied(exc,True)
+            budget["visual"]["outcome"] = "denied" if denied else "failed"
+            budget["blocked"] = denied
+        raise
+    else:
+        budget["visual"]["outcome"] = "success"
+        return f, t
+    finally:
+        if _sha256(path) != pending or visual_binding(data) != binding:
+            raise RuntimeError("任务已变化，停止登记")
+        write_json(path, data)
+
+
 def acquisition(path: Path | str, action: str, route: str | None = None, outcome: str | None = None, detail: str = "", media: Path | str | None = None, info: dict | None = None, *, fetched=None) -> dict:
     path = Path(path)
     if not path.is_file() and action in ("begin", "skip"):
@@ -1425,7 +1448,7 @@ def acquisition(path: Path | str, action: str, route: str | None = None, outcome
         raise RuntimeError("本条获取已明确受限；不切换路线重试")
     pending = attempts and attempts[-1]["outcome"] == "pending"
     side = budget.get("visual", {})
-    if action in ("begin", "skip") and (side.get("outcome") == "pending" or len(attempts) + bool(side) >= 4):
+    if action in ("begin", "skip") and (side.get("outcome") == "pending" or len(attempts) + side_count(side) >= 4):
         raise RuntimeError("获取尚未结束或共享预算已用尽")
     if action == "begin":
         if pending:
@@ -1496,13 +1519,16 @@ def probe_media(path: Path, *, require_audio: bool = False, expected_duration: f
         raise RuntimeError("媒体文件不包含可解码音视频轨道")
     if require_audio and "audio" not in types:
         raise RuntimeError("媒体文件缺少音轨（疑似纯画面分轨）")
-    dur = float((meta.get("format") or {}).get("duration") or 0) or max((float(s.get("duration") or 0) for s in streams), default=0.0) or None
+    dur = float((meta.get("format") or {}).get("duration") or 0)
+    if strict_duration and not require_audio and not dur > 0:
+        raise RuntimeError("缺少旁路视频容器时长")
+    dur = dur or max((float(s.get("duration") or 0) for s in streams), default=0.0) or None
     if strict_duration and (expected_duration is None or float(expected_duration) <= 0 or dur is None):
         raise RuntimeError("未确认归属的备用音轨缺少精确播放器时长供交叉核对，拒绝盲用")
     if expected_duration is not None and float(expected_duration) > 0 and dur is not None:
         exp = float(expected_duration)
         tol = 0.6 if strict_duration else max(3.0, exp * 0.05)
-        if abs(dur - exp) > tol:
+        if not abs(dur - exp) <= tol:
             raise RuntimeError(f"媒体时长（{dur:.1f}s）与当前作品播放器时长（{exp:.1f}s）不符，疑似混入相邻视频")
     return {"duration": dur, "streams": types}
 
@@ -1584,7 +1610,7 @@ def fetch_verified_media(urls: str | list[str], platform: str, output: Path, sta
                     if denied:
                         if state_path is not None:
                             acquisition(state_path, "finish", outcome="denied", detail=safe_error(RuntimeError(detail)))
-                        raise RuntimeError(detail)
+                        raise PlatformDenied(detail)
                 errors.append(detail)
                 continue
             if not part.is_file() or not part.stat().st_size:
@@ -1840,7 +1866,9 @@ def visual_cues(data):
                 chars.append("|"); spans.append((a, a, False))
             text = re.sub(r"\s+", "", w.get("word") or w.get("text", ""))
             chars.extend(text); spans.extend([(a, b, w is seg)] * len(text))
-    for m in re.finditer(r"(截图|看屏幕|打在上面|插件名字|提示词|文案模板|看这张图|思维导图|表格|清单)|插件|目录|参数|步骤|PPT", "".join(chars), re.I):
+    for m in re.finditer(r"(截图|看屏幕|打在上面|插件名字|提示词|文案模板|思维导图|"
+                         r"画(?:了)?[一这那]?[个张幅]?图|画出来|坐标轴|[XY横纵]轴|柱状图|折线图|饼图|示意图|流程图|架构图|漏斗图|象限图|曲线图|"
+                         r"如图所示|看[这那]?[个张幅]?图|图中(?:可以)?看到|(?:屏幕上|下面|上面|这份|这张|完整|看)(?:的)?(?:清单|表格|表))|清单|表格|插件|目录|参数|步骤|PPT", "".join(chars), re.I):
         a, b, coarse = spans[m.start()][0], spans[m.end()-1][1], any(x[2] for x in spans[slice(*m.span())])
         pad = 7 if coarse else 5
         if not hits or hits[-1]["end"] < a-pad:
@@ -1853,12 +1881,11 @@ def visual_cues(data):
 
 def visual_plan_hint(data, hits=None):
     duration = float(data.get("duration") or 0)
-    if data["status"] == "no_speech" or data.get("audio_source_kind") or 0 < duration <= 30:
-        return "overview"
-    if _low_text_ratio(_effective_chars(checked_draft(data) or ""), duration):
-        return "overview"
     if hits is None:
         hits = visual_cues(data)
+    if (data["status"] == "no_speech" or data.get("audio_source_kind") or 0 < duration <= 30
+            or _low_text_ratio(_effective_chars(checked_draft(data) or ""), duration)):
+        return "overview"
     return "cues" if hits and hits[0]["strong"] else "audio"
 
 
@@ -1923,12 +1950,14 @@ def video_parts(body, data, draft, *, verified_text=..., check_punctuation=False
                 or not v.get("read") or v["read"] != {p: v.get("files",{}).get(p) for p in v["pages"]}
                 or not all(v["pages"].values()) or not all(v["read"].values())):
             raise ValueError("须完成同篇画面核查")
-    elif (check_punctuation and data.get("status") == "prepared"
-            and not (data.get("subtitle_source") and not data.get("media"))
-            and visual_plan_hint(data, hits=[]) == "overview"):
-        mp = Path(data["media"]) if data.get("media") else None
-        if (mp and mp.is_file() and "video" in probe_media(mp)["streams"]) or (data.get("media_sig") and not (mp and mp.is_file())):
-            raise ValueError("须完成同篇画面核查")
+    elif data.get("status") in ("prepared", "saved"):
+        hits = visual_cues(data)
+        if hits and hits[0]["strong"]:
+            raise ValueError("强画面线索须先抽帧核查并登记 review")
+        if visual_plan_hint(data, hits) == "overview" and not (data.get("subtitle_source") and not data.get("media")):
+            mp = Path(data.get("media") or "")
+            if (mp.is_file() and "video" in probe_media(mp)["streams"]) or (data.get("media_sig") and not mp.is_file()):
+                raise ValueError("须完成同篇画面核查")
     if not mixed and not silent:
         return body, False
     p = {k: "\n".join(lines).strip() for k, lines in parts.items() if k or "".join(lines).strip()}
@@ -2143,19 +2172,14 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
     checked_gaps: list[tuple[float, float]] = []
     if backup_dir is not None and Path(backup_dir).is_dir():
         bdir = Path(backup_dir)
-        mfile = bdir / "manifest.json"
-        retry_states: dict[tuple[float, float], str] = {}
-        if mfile.is_file():
-            try:
-                mdata = read_json(mfile)
-                cur_sig, stored_silence = recorded_media_evidence(mdata)
-                for item in mdata.get("excerpt_retries") or []:
-                    if "start" in item and "end" in item and str(item.get("media_sig") or "") == cur_sig:
-                        retry_states[(float(item["start"]), float(item["end"]))] = str(item.get("status") or "")
-                if stored_silence:
-                    verified_silence = True
-            except Exception:
-                pass
+        retry_states = {}
+        with suppress(Exception):
+            mdata = _read_state(bdir / "manifest.json")
+            cur_sig, stored_silence = recorded_media_evidence(mdata)
+            for item in mdata.get("excerpt_retries") or []:
+                if "start" in item and "end" in item and str(item.get("media_sig") or "") == cur_sig:
+                    retry_states[(float(item["start"]), float(item["end"]))] = str(item.get("status") or "")
+            verified_silence = verified_silence or stored_silence
         for sub_d in bdir.glob("local-retry-*"):
             m_retry = re.fullmatch(r"local-retry-(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)", sub_d.name)
             if not (m_retry and sub_d.is_dir()):
@@ -2285,16 +2309,62 @@ def transcribe_and_merge(
     }
 
 
+def prepare_transcript(manifest, data, media, speakers, duration, replacing, timings, *, start=None, reuse=None):
+    work = manifest.parent
+    try:
+        tx = transcribe_and_merge(media, work, speakers=speakers, expected_duration=duration, replacing=replacing, reuse_asr=reuse)
+    except NoSpeechDetected as exc:
+        tx = dict(status="no_speech", note=str(exc))
+    if start is not None:
+        timings["prepare_total"] = round(time.perf_counter() - start, 3)
+    if tx.get("replaced_invalid"):
+        timings.update(tx["timings"])
+        return dict(status="invalid_draft", attempted_media=str(media), timings=timings,
+                    invalid_draft=tx["invalid_draft"], draft_quality=tx["draft_quality"])
+    if replacing:
+        for key in ("verified_silence", "verified_silence_sig", "output", "note", "error"):
+            data.pop(key, None)
+        previous = read_json(manifest)
+        for key in ("recovery_used", "excerpt_retries", "acquisition"):
+            if key in previous:
+                data.setdefault(key, previous[key])
+    data.update(media=str(media), media_sig=media_signature(media), timings=timings)
+    if tx.get("status") == "no_speech":
+        data.update(tx)
+        return data
+    timings.update(tx.pop("timings"))
+    tx.pop("body", None)
+    tx.pop("replaced_invalid")
+    data.update(tx, diarized=speakers, status="prepared" if tx["draft_quality"]["usable"] else "invalid_draft")
+    return data
+
+
+def prepare_images(manifest, data, text, images, expected, started):
+    count = image_text_count(images)
+    if expected:
+        data.update(expected_image_count=expected, provided_image_count=count)
+    if count < 0 or expected and count != expected:
+        data.pop("draft", None)
+        data.pop("draft_quality", None)
+        message = f'图文预期 {expected} 张，收到 {count} 项。请按图序补齐 image_texts 字符串列表，无字图用 "" 占位，重跑 prepare'
+        return record_manifest(manifest, data, status="needs_image_ocr", warnings=[message])
+    body = image_draft_body(text, images, heading=bool(images))
+    if not body:
+        raise ValueError("图文／纯文字缺少可用正文")
+    draft = manifest.parent / "draft.txt"
+    quality = write_draft(draft, body)
+    return record_manifest(manifest, data, draft=str(draft), draft_quality=quality,
+                           timings=dict(prepare_total=round(time.perf_counter()-started, 3)),
+                           status="prepared" if quality["usable"] else "invalid_draft")
+
+
 def shared_retry_excerpt(manifest_path: Path, start: float, end: float) -> dict:
     started = time.perf_counter()
     manifest_path = manifest_path.resolve()
     data = read_json(manifest_path)
-    media = Path(data.get("media") or "")
-    if not (media.name and media.is_file()):
-        media_res, pending_resp = _ensure_subtitle_audio(manifest_path, data, manifest_path.parent, "retry-excerpt")
-        if pending_resp is not None:
-            return pending_resp
-        media, data = media_res, read_json(manifest_path)
+    media, pending = _ensure_subtitle_audio(manifest_path, data, "retry-excerpt")
+    if pending:
+        return pending
     cur_sig = media_signature(media)
     if not data.get("media_sig"):
         data["media_sig"] = cur_sig
@@ -2405,18 +2475,26 @@ def finalize_manifest_note(
     return {**data, "used_entry_date": saved["used_entry_date"]}
 
 
-def source_prepare_args(parser):
-    parser.add_argument("--source", type=Path, required=True)
-    parser.add_argument("--work-dir", type=Path)
-    parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--speakers", action="store_true")
-
-
-def media_commands(sub, finish, *, downloader=False, published=False):
+def media_commands(description, finish, prepare, *, douyin=False, bili=False):
+    parser = argparse.ArgumentParser(description=description)
+    sub = parser.add_subparsers(dest="action", required=True)
+    prep = sub.add_parser("prepare", aliases=["transcribe"] if douyin else [])
+    prep.add_argument("--work-dir", type=Path)
+    prep.add_argument("--output-dir", type=Path, required=bili)
+    prep.add_argument("--speakers", action="store_true")
+    if bili:
+        for name in ("media", "subtitle", "info-json"):
+            prep.add_argument("--" + name, type=Path)
+        prep.add_argument("urls", nargs="+")
+        prep.set_defaults(run_action=lambda a: prepare(a.urls, a.work_dir, a.output_dir, speakers=a.speakers,
+                          media_override=a.media, subtitle_override=a.subtitle, info_override=a.info_json))
+    else:
+        prep.add_argument("--source", type=Path, required=True)
+        prep.set_defaults(run_action=lambda a: prepare(a.source, speakers=a.speakers, work_dir=a.work_dir, output_dir=a.output_dir))
     check = sub.add_parser("check")
     check.add_argument("--output-dir", type=Path, required=True)
     check.add_argument("--speakers", action="store_true")
-    check.set_defaults(run_action=lambda a: check_runtime([a.output_dir], executable, speakers=a.speakers, downloader=downloader))
+    check.set_defaults(run_action=lambda a: check_runtime([a.output_dir], executable, speakers=a.speakers, downloader=not douyin))
     diarize = sub.add_parser("diarize")
     retry = sub.add_parser("retry-excerpt")
     finalize = sub.add_parser("finalize")
@@ -2431,9 +2509,12 @@ def media_commands(sub, finish, *, downloader=False, published=False):
     add("--tags", nargs="+")
     add("--title")
     add("--verified-silence", action="store_true")
-    if published:
+    if douyin:
         add("--published")
-    finalize.set_defaults(run_action=finish)
+        finalize.set_defaults(run_action=lambda a: finish(a.manifest, a.reviewed, a.output_dir, a.title, a.published, a.tags, a.verified_silence))
+    else:
+        finalize.set_defaults(run_action=lambda a: finish(a.manifest, a.reviewed, a.tags, a.output_dir, a.title, a.verified_silence))
+    return parser, sub
 
 
 def run_media_cli(parser, *, partial_error=False, compact_errors=False):
@@ -2530,7 +2611,7 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
                                         visual_count=len((data.get("visual") or {}).get("read") or [])))
                     if audio and (mixed or base >= 150) and 100 * spoken < 78 * base:
                         issues["audio_retention"].append(item)
-                except (ValueError, OSError, KeyError, TypeError):
+                except (ValueError, OSError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
                     issues["visual"].append(item)
         except (KeyError, TypeError, ValueError, AttributeError, OSError):
             counts["failed"] += 1

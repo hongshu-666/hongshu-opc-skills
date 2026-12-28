@@ -4,11 +4,7 @@
 
 ## 1. 首次触发全量体检与换端轻量复验
 
-- **`needs_agent_verify`** 同机换端只用本会话实测的 `$NODE` 和 `$PYTHON` 执行两步，无需重下模型或重算散列。凭证放 `$TMPDIR`／`%TEMP%`，通过后清理并续办原任务。
-  ```sh
-  "$NODE" "$SKILL_DIR/scripts/browser_collect.js" verify "<临时浏览器凭证.json>"
-  "$PYTHON" "$SKILL_DIR/scripts/media_common.py" env mark-ready --browser-proof "<临时浏览器凭证.json>" --reuse-machine-asr --agent "<当前Agent>" --chrome "<实测chrome路径>" --node "$NODE"
-  ```
+- **`needs_agent_verify`** 同机换端用本会话实测 Node 与 Python 执行第 4 节首末两条命令，末条将 `--asr-proof` 及路径替换为 `--reuse-machine-asr`。不重下模型或重算散列。临时凭证放 `$TMPDIR`／`%TEMP%`，通过后清理并续办。
 - 首次全检用系统命令一次核对① 系统与芯片架构；② 目标保存目录可写性；③ 官方 Google Chrome；④ 专用 Chrome 能否启动与连接（或宿主内置桌面浏览器是否可用）；⑤ Node.js 22+（WorkBuddy 优先探测 `~/.workbuddy/binaries/node/versions/...` 或 `%USERPROFILE%\.workbuddy\binaries\node\versions\...`，并以当前会话实测版本与 `typeof WebSocket === 'function'` 为准）；⑥ Python（Mac 3.12+、Windows x64 3.12，避开系统占位程序）与 `Asia/Shanghai` 时区；⑦ `curl`（支持 `--fail-with-body`）、`ffmpeg`、`ffprobe`、`yt-dlp`；⑧ 本平台转写程序、主模型及配套模型。先查已登记实路径、标准目录与 PATH，已有合规组件直接复用。
 
 按表报告，保留正式名称，第 6 项只列本平台程序。

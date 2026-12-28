@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import datetime as dt
 import hashlib
 from itertools import groupby
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import clean_douyin_author, clean_topic_title, read_json as load, same_work, yaml_line
 
 FIELDS = {"title": "title", "likes": "likes_display"}
+STANDARD = ("序号", "选题", "点赞数", "链接", "录入状态")
 PLATFORMS = {"douyin": "抖音", "bilibili": "B站", "xiaohongshu": "小红书"}
 
 
@@ -39,6 +41,16 @@ def write_file(path: Path, content: bytes, *, replace: bool = False) -> dict:
     return {"path": str(path), "bytes": len(content), "sha256": sha(content)}
 
 
+def replace_list(path, original, content, backup=None):
+    if backup:
+        if backup.parent == path.parent or backup.is_symlink() or (backup.exists() and backup.samefile(path)):
+            raise ValueError("请将 --dir 或 --work-dir 指向独立的缓存目录，以便保存原清单备份")
+        write_file(backup, original, replace=True)
+    if path.read_bytes() != original:
+        raise ValueError("清单已被其他窗口修改，停止写入，请重新确认替换")
+    return write_file(path, content, replace=True)
+
+
 def url_check(value: str, platform: str, identifier: str | None = None) -> None:
     part = urlsplit(str(value))
     host = (part.hostname or "").lower()
@@ -46,12 +58,9 @@ def url_check(value: str, platform: str, identifier: str | None = None) -> None:
     if part.scheme not in ("http", "https") or not any(host == x or host.endswith("." + x) for x in domains) or host == "creator.douyin.com":
         raise ValueError("normal platform URL required")
     if identifier:
-        pattern = {
-            "douyin": r"/(?:video|note)/" + re.escape(identifier) + r"/?",
-            "bilibili": r"/video/" + re.escape(identifier) + r"/?",
-            "xiaohongshu": r"/(?:explore|discovery/item|user/profile/[0-9a-fA-F]{24})/" + re.escape(identifier) + r"/?",
-        }[platform]
-        if not re.fullmatch(pattern, part.path, flags=re.I if platform == "xiaohongshu" else 0):
+        routes = {"douyin": "/(?:video|note)", "bilibili": "/video",
+                  "xiaohongshu": "/(?:explore|discovery/item|user/profile/[0-9a-fA-F]{24})"}
+        if not re.fullmatch(f"{routes[platform]}/{re.escape(identifier)}/?", part.path, re.I if platform == "xiaohongshu" else 0):
             raise ValueError("work URL path/ID mismatch")
 
 
@@ -63,12 +72,9 @@ def date(row: dict, normalized: bool = True) -> str:
     if not normalized:
         return value
     match = re.search(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?", value)
-    if not match:
-        return ""
-    try:
-        return dt.date(*map(int, match.groups())).isoformat()
-    except ValueError:
-        return ""
+    with suppress(ValueError):
+        return dt.date(*map(int, match.groups())).isoformat() if match else ""
+    return ""
 
 
 def likes(value) -> tuple[float | None, bool]:
@@ -89,9 +95,10 @@ def merge(old: dict, update: dict) -> dict:
             row.pop(key, None)
             if key in source:
                 row[key] = source[key]
-    if (old.get("id") == update.get("id") and all(isinstance(item.get("url"), str) for item in (old, row))
-            and urlsplit(old["url"]).query and not urlsplit(row["url"]).query and same_work(old["url"], row["url"])):
-        row["url"] = old["url"]
+        prev, current = old.get("url"), row.get("url")
+        if (isinstance(prev, str) and isinstance(current, str) and urlsplit(prev).query
+                and not urlsplit(current).query and same_work(prev, current)):
+            row["url"] = prev
     for key in ("evidence", "notes"):
         incoming = update.get(key, {})
         if key == "notes" and isinstance(incoming, str):
@@ -138,11 +145,10 @@ def view(directory: Path) -> tuple[dict, dict, list, list]:
 
 
 def stamp(value):
-    try:
+    with suppress(ValueError, OverflowError):
         result = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return result.astimezone(dt.timezone.utc) if result.utcoffset() is not None else None
-    except (ValueError, OverflowError):
-        return None
+        if result.utcoffset() is not None:
+            return result.astimezone(dt.timezone.utc)
 
 
 def times(batches: list) -> list[dict]:
@@ -254,13 +260,10 @@ def md_cell(value) -> str:
 
 
 def homepage_key(value: str) -> tuple[str, str] | None:
-    try:
+    with suppress(ValueError):
         parts = urlsplit(value)
         if parts.scheme in ("http", "https") and parts.hostname:
             return parts.hostname.removeprefix("www."), parts.path.rstrip("/")
-    except ValueError:
-        pass
-    return None
 
 
 def _first_collected_day(batches: list) -> str:
@@ -268,16 +271,14 @@ def _first_collected_day(batches: list) -> str:
     for _, saved in batches:
         if stored := stamp(saved.get("saved_at")):
             observed = stamp(saved["payload"]["source"].get("observed_at"))
-            try:
+            with suppress(OverflowError):
                 days.append(min(observed or stored, stored).astimezone(dt.timezone(dt.timedelta(hours=8))).date())
-            except OverflowError:
-                continue
     return min(days).isoformat() if days else ""
 
 
 def render_list(result: dict, config: dict, with_date: bool = False, clean_titles: bool = False, *, meta: dict | None = None, batches: list | None = None) -> tuple[bytes, list[dict]]:
     rows = result["selected_records"]
-    fields = config.get("works_fields") or ["序号", "选题", *(["日期"] if with_date else []), "点赞数", "链接", "录入状态"]
+    fields = config.get("works_fields") or [*STANDARD[:2], *(["日期"] if with_date else []), *STANDARD[2:]]
     title_warnings, prepared_rows = [], []
     for i, row in enumerate(rows, 1):
         raw_title = str(row.get("title") or "未知")
@@ -405,13 +406,8 @@ def main() -> dict:
         elif not args.replace:
             raise ValueError(f"同名清单内容不同，原文件已保留：{path}。确认替换后用 --replace，或指定位置另存。")
         else:
-            if directory == path.parent:
-                raise ValueError("请将 --dir 指向独立的缓存目录，以便保存原清单备份")
             backup = directory / f"replaced-list{path.suffix}"
-            write_file(backup, original, replace=True)
-            if path.read_bytes() != original:
-                raise ValueError("清单已被其他窗口修改，请重新确认替换")
-            result["report"] = {**write_file(path, content, replace=True), "backup": str(backup), "replaced": True}
+            result["report"] = dict(replace_list(path, original, content, backup), backup=str(backup), replaced=True)
         result["title_warnings"] = title_warnings
     else:
         result["requested_count"] = meta.get("count")

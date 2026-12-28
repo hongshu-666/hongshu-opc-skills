@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import account_data as ad
 from media_common import note_url, same_work, work_identity, yaml_line, yaml_value, clean_topic_title
 
-STANDARD = ("序号", "选题", "点赞数", "链接", "录入状态")
+STANDARD = ad.STANDARD
 URL = re.compile(r"https?://[^\s<>\[\])]+")
 
 
@@ -362,50 +362,42 @@ def process(args):
         lines[first:last] = [line(labels), line(["---"] * len(labels)), *(line(rows[k].get(s, "") for s in labels) for k in keys)]
     content = "".join(lines).encode("utf-8-sig" if original.startswith(b"\xef\xbb\xbf") else "utf-8")
     if content != original:
-        if action in ("update", "reorder"):
-            backup = args.work_dir.resolve() / "replaced-list.md"
-            if backup.parent == path.parent or backup.is_symlink() or (backup.exists() and backup.samefile(path)):
-                raise ValueError("请指定独立过程缓存")
-            ad.write_file(backup, original, replace=True)
+        backup = args.work_dir.resolve() / "replaced-list.md" if action in ("update", "reorder") else None
+        ad.replace_list(path, original, content, backup)
+        if backup:
             result["backup"] = str(backup)
-        if path.read_bytes() != original:
-            raise RuntimeError("清单已被其他窗口修改，停止写入")
-        ad.write_file(path, content, replace=True)
     return {**result, "changed": content != original}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for name in ("init", "mark", "update", "select", "check", "reorder"):
-        sub = actions.add_parser(name)
+    commands = {name: actions.add_parser(name) for name in ("init", "mark", "update", "select", "check", "reorder")}
+    for sub in commands.values():
         sub.add_argument("path", type=Path)
-        if name in ("reorder", "update"):
-            sub.add_argument("--work-dir", type=Path, required=True)
-        if name in ("update", "check"):
-            sub.add_argument("--sort", choices=("likes", "order"), default="likes")
-        if name in ("select", "reorder", "update"):
-            prefix = "--watch-" if name == "update" else "--"
-            threshold = sub.add_mutually_exclusive_group()
-            threshold.add_argument(prefix + "min-likes", dest="min_likes", type=int)
-            if name != "reorder":
-                threshold.add_argument(prefix + "gt-likes", dest="gt_likes", type=int)
-        if name == "check":
-            sub.add_argument("--before", type=Path)
-        if name == "select":
-            sub.add_argument("--include-status", action="append", default=[])
-            sub.add_argument("--unrecorded", action="store_true")
-            sub.add_argument("--limit", type=int)
-            sub.add_argument("--exclude-file", type=Path, help="暂缓作品链接，每行一条")
-            sub.add_argument("--save", type=Path)
-        if name == "update":
-            sub.add_argument("--input", type=Path, required=True)
-            sub.add_argument("--allow-missing-homepage", action="store_true")
-        if name == "mark":
-            sub.add_argument("--from-status")
-            group = sub.add_mutually_exclusive_group(required=True)
-            group.add_argument("--manifest", type=Path)
-            group.add_argument("--verified-note", type=Path)
+    for name in ("update", "reorder"):
+        commands[name].add_argument("--work-dir", type=Path, required=True)
+    for name in ("update", "check"):
+        commands[name].add_argument("--sort", choices=("likes", "order"), default="likes")
+    for name in ("select", "reorder", "update"):
+        prefix = "--watch-" if name == "update" else "--"
+        threshold = commands[name].add_mutually_exclusive_group()
+        threshold.add_argument(prefix + "min-likes", dest="min_likes", type=int)
+        if name != "reorder":
+            threshold.add_argument(prefix + "gt-likes", dest="gt_likes", type=int)
+    commands["check"].add_argument("--before", type=Path)
+    select = commands["select"].add_argument
+    select("--include-status", action="append", default=[])
+    select("--unrecorded", action="store_true")
+    select("--limit", type=int)
+    select("--exclude-file", type=Path, help="暂缓作品链接，每行一条")
+    select("--save", type=Path)
+    commands["update"].add_argument("--input", type=Path, required=True)
+    commands["update"].add_argument("--allow-missing-homepage", action="store_true")
+    commands["mark"].add_argument("--from-status")
+    group = commands["mark"].add_mutually_exclusive_group(required=True)
+    for opt in ("--manifest", "--verified-note"):
+        group.add_argument(opt, type=Path)
     parser.set_defaults(min_likes=None, gt_likes=None, limit=None, sort="likes")
     args = parser.parse_args()
     if min(args.min_likes or 0, args.gt_likes or 0) < 0 or (args.limit is not None and args.limit < 1):

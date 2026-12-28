@@ -17,11 +17,11 @@
 | 技能名称 | 目录与说明 | 版本 | 核心用途 | 适用平台 / 输入 |
 |---|---|---|---|---|
 | **洪树 · 口喷式写作** | [skills/hongshu-talk-to-write](skills/hongshu-talk-to-write/SKILL.md) | `0.2.0` | 保住原汁原味口语感，去啰嗦、顺逻辑并单独列核查结果 | 语音转写稿 / 口述文字 |
-| **洪树 · 一键采集** | [skills/hongshu-content-collect](skills/hongshu-content-collect/SKILL.md) | `0.16.0` | 采集作品选题清单，并将视频/图文/文章转为干净 Markdown | 抖音 / B站 / 小红书 / 微信公众号 |
+| **洪树 · 一键采集** | [skills/hongshu-content-collect](skills/hongshu-content-collect/SKILL.md) | `0.17.0` | 批量整理视频和文章，按需补看抖音画面，复用已有转写 | 抖音 / B站 / 小红书 / 微信公众号 |
 | **洪树 · 一键拆号** | [skills/hongshu-account-analysis](skills/hongshu-account-analysis/SKILL.md) | `0.2.0` | 深度分析单账号内容主题、产品、用户反馈、人群与人设 | 公开自媒体账号（搭配一键采集或已有文稿） |
 | **洪树 · 一键违规复盘** | [skills/hongshu-violation-review](skills/hongshu-violation-review/SKILL.md) | `0.4.0` | 结合通知、字幕、录屏和音频排查直播违规原因并起草申诉 | 抖音 / 视频号 / 小红书（直播内容与电商） |
 | **洪树 · 一键图文** | [skills/hongshu-social-graphics](skills/hongshu-social-graphics/SKILL.md) | `0.26.2` | 在 5 种版式中选用合适的排版，先看预览，再导出高清图和文案 | 小红书 / 小绿书 / 抖音 |
-| **洪树 · 一键分发** | [skills/hongshu-cross-post](skills/hongshu-cross-post/SKILL.md) | `1.2.3` | 多账号批量分发视频与图文，支持预约发布、备份与恢复个人分发配置、将发布数据同步到飞书月表 | 抖音 / 视频号 / 小红书 / B站 / 微信公众号 |
+| **洪树 · 一键分发** | [skills/hongshu-cross-post](skills/hongshu-cross-post/SKILL.md) | `1.3.0` | 多账号批量分发、预约发布和配置备份，新增 B 站与视频号作品数据统计 | 抖音 / 视频号 / 小红书 / B站 / 微信公众号 |
 
 ---
 
@@ -115,7 +115,7 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 📄 完整说明：[skills/hongshu-content-collect/SKILL.md](skills/hongshu-content-collect/SKILL.md)
 
-采集抖音、B站、小红书的作品和微信公众号文章，批量保存为 Markdown。视频里没念出来的步骤、清单和片尾文字，也能从画面中提取，和口播分开整理。
+采集抖音、B站、小红书的作品和微信公众号文章，批量保存为 Markdown。视频里没念出来的步骤、清单和片尾文字，也能从画面中提取，和口播分开整理。采集抖音视频时可按需补看同一条作品的画面，已有转写结果可以复用。
 
 - **两类任务**：
   - **作品选题清单**：沿账号作品栏采集、去重并导出汇总表（记录标题、点赞、形式与链接）。
@@ -191,6 +191,7 @@ git clone https://github.com/hongshu-666/hongshu-opc-skills.git
 
 - **覆盖视频与图文**：支持多条视频发往抖音、视频号、小红书、B站；支持按页排序的图文发往抖音、小红书和微信公众号。小红书图文可存草稿，公众号可直接发表或存草稿。
 - **批量、定时与跨对话追踪**：可设定时预约排期、支持只预览不提交确认画面，执行中断或扫码后可按批次号续跑，并支持随时查询后台排期、草稿和发表回执。
+- **作品数据**：可选 B 站和微信视频号。B 站数据可同步到飞书月表，视频号数据暂限本地导出。
 
 **直接对 AI 这样说：**
 

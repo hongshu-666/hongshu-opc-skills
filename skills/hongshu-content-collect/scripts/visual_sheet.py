@@ -81,6 +81,8 @@ def render(media, track, pts, native, detail, folder, tmp, overlay):
     return pages
 
 def main(args):
+    if args.source and not args.fetch:
+        raise ValueError("--source 仅配合 --fetch 使用")
     raw = args.manifest.expanduser()
     if raw.is_symlink() or raw.parent.is_symlink():
         raise ValueError("任务文件及直接父目录不能是软链")
@@ -127,13 +129,32 @@ def main(args):
     if v.get("stream") and (media.resolve()!=media or media.parent!=folder or mc.media_signature(media)!=v["media_sig"] or mc._sha256(media)!=v["files"][v["stream"]]):
         raise ValueError("旁路视频已变动")
     track = probe(media) if media.is_file() and (v.get("stream") or data.get("media_sig")) else None
-    if not track and args.fetch and mode!="probe" and not v.get("stream") and binding["identity"][0]=="bilibili":
-        from bilibili_collect import fetch_visual
-        media, track = fetch_visual(path, folder, binding, probe)
-        data = mc.read_json(path)
-        v = data["visual"]
-    if not track or mode=="probe":
-        return dict(stale_visual=stale, status="video" if track else "no_video" if media.is_file() or data.get("subtitle_source") else "missing_media", track=track)
+    platform = binding["identity"][0]
+    if args.source and platform != "douyin":
+        raise ValueError("--source 仅用于抖音")
+    if not track:
+        budget = data.get("acquisition", {})
+        side = budget.get("visual", {})
+        supported = platform in ("bilibili","douyin") and not v.get("stream")
+        fresh = platform=="douyin" and (not data.get("video_urls") or side.get("outcome")=="failed")
+        available = supported and mc.can_fetch_side(budget, fresh)
+        needs_source = available and fresh
+        if supported and args.fetch and mode!="probe" and (args.source or not needs_source):
+            from importlib import import_module
+            fetched = import_module(platform + "_collect").fetch_visual(path, folder, binding, probe, args.source)
+            needs_source = available and not fetched
+            if fetched:
+                media, track = fetched
+                data = mc.read_json(path)
+                v = data["visual"]
+        if not track:
+            message = "抽帧时加 --fetch" if available else "本篇无法补取，请保留现场"
+            if needs_source:
+                message = "请用 browser_collect.js media 取本篇最新凭证，再用 --fetch --source <凭证>"
+            return dict(stale_visual=stale, status="no_video" if media.is_file() or data.get("subtitle_source") else "missing_media",
+                        track=None, can_fetch=available, needs_source=needs_source, message=message)
+    if mode=="probe":
+        return dict(stale_visual=stale, status="video", track=track)
     n = sum(h["start"] < track["duration"] for h in hits[:n])
     if mode == "cues" and not n:
         return dict(status="choose_window", remaining=hits)
@@ -161,6 +182,7 @@ if __name__=="__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("mode",choices="plan probe overview tail cues window detail review".split())
     cli.add_argument("--manifest",required=True,type=Path)
+    cli.add_argument("--source",type=Path)
     cli.add_argument("--fetch",action="store_true")
     for flag,typ,n in [("--at",float,"+"),("--window",float,2),("--read",str,"+")]:
         cli.add_argument(flag,type=typ,nargs=n)

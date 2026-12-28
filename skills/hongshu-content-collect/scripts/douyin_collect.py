@@ -2,11 +2,10 @@
 """Prepare Douyin media/image-text drafts and save quality-gated Markdown notes."""
 from __future__ import annotations
 
-import argparse
 import base64
+from contextlib import suppress
 import json
 import math
-import os
 from pathlib import Path
 import re
 import sys
@@ -16,12 +15,12 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
-    media_commands, prepare_result, run_media_cli, source_prepare_args,
-    NoSpeechDetected, acquisition, cancel_pending_acquisition, checked_draft, clean_douyin_author, clean_topic_title, diarize_existing,
+    _env_first, fetch_side_visual, side_count, media_commands, prepare_result, run_media_cli,
+    acquisition, cancel_pending_acquisition, checked_draft, clean_douyin_author, clean_topic_title, diarize_existing,
     DirectMediaForbidden, EnvironmentBlocked, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, normalize_published_date,
-    image_count, image_text_count, reassess_repetition, image_draft_body, probe_media, read_json, record_manifest, retarget_prepared, run_asr, safe_error,
-    transcribe_and_merge, work_dir_with_fallback, work_identity, write_draft, write_json,
+    image_count, prepare_images, reassess_repetition, probe_media, read_json, record_manifest, retarget_prepared, run_asr, safe_error,
+    prepare_transcript, work_dir_with_fallback, work_identity, write_draft, write_json,
 )
 
 ID_RE = re.compile(r"(?:video|note)/(\d+)|\b(\d{15,22})\b")
@@ -59,6 +58,42 @@ def _full_cdn(url: str, iid: str) -> bool:
         and all(v == iid for v in work_ids)
         and not any(k.lower() in ("bytestr", "range") for k in query)
     )
+
+
+def video_candidates(info, iid, player=None):
+    urls = list(info.get("videoUrls") or [])
+    player = player or _select_video(info, iid)
+    if player:
+        urls.extend(_source_urls(player))
+    return [u for u in dict.fromkeys(urls) if _full_cdn(u, iid) and "/media-audio" not in urlsplit(u).path]
+
+
+def fetch_visual(path, folder, binding, probe, source):
+    data = read_json(path)
+    iid, duration = binding["identity"][1], float(data.get("duration") or 0)
+    if not 0 < duration < math.inf:
+        raise ValueError("任务、画面身份或时长不符")
+    if source:
+        src = read_json(source)
+        missing_duration = src.get("duration") is None
+        if work_identity(src["url"]) != ("douyin", iid) or (not missing_duration and
+                not abs(float(src["duration"]) - duration) <= 0.6):
+            raise ValueError("抖音新凭证作品或时长不符")
+        urls = video_candidates(src, iid)
+    else:
+        missing_duration = data.get("expected_duration") is None
+        urls = video_candidates({"videoUrls": data.get("video_urls")}, iid)
+    if not urls:
+        return None
+    if not Path(data.get("media") or "").is_file() or not data.get("media_sig"):
+        raise ValueError("原音轨文件或签名缺失，停止补取")
+
+    def download(folder, stem):
+        attr = {u for u in urls if not missing_duration and "__vid" in parse_qs(urlsplit(u).query)}
+        dest = folder / (stem + ".mp4")
+        result = fetch_verified_media(urls, "douyin", dest, expected_duration=duration, attributed_urls=attr)
+        return dest, result["url_used"] not in attr
+    return fetch_side_visual(path, folder, binding, probe, data, download, refresh=bool(source))
 
 
 def import_media(payload_path: Path, output: Path) -> dict[str, Any]:
@@ -115,10 +150,8 @@ def import_media(payload_path: Path, output: Path) -> dict[str, Any]:
         part.replace(output)
     except Exception as exc:
         if wrote_part:
-            try:
+            with suppress(OSError):
                 part.unlink(missing_ok=True)
-            except OSError:
-                pass
         if pending:
             if isinstance(exc, OSError) or is_environment_error(exc):
                 cancel_pending_acquisition(mfile)
@@ -155,19 +188,17 @@ def _select_video(info: dict[str, Any], iid: str) -> dict[str, Any] | None:
 
 
 def _candidate_urls(info: dict[str, Any], active_video: dict[str, Any] | None = None, iid: str | None = None, *, out_attributed: set[str] | None = None) -> list[str]:
-    work_iid = iid or (item_id(info if info.get("id") else info["url"]) if (info.get("id") or info.get("url")) else "")
+    work_iid = iid or str(info.get("id") or (item_id(info["url"]) if info.get("url") else ""))
     loaded_videos = _video_inputs(info)
     if active_video is None and loaded_videos and work_iid:
         active_video = _select_video(info, work_iid)
     sources = _source_urls(active_video) if isinstance(active_video, dict) else []
     raw = [url.strip() for url in sources[1:] + sources[:1] if url.strip().startswith(("https://", "http://"))]
     active_urls = set(raw)
-    active_vids = {vid for u in active_urls for vid in parse_qs(urlsplit(u).query).get("video_id", []) if vid}
-    other_vids = {
-        vid for v in loaded_videos if v is not active_video
-        for u in _source_urls(v)
-        for vid in parse_qs(urlsplit(u).query).get("video_id", []) if vid
-    } - active_vids
+    def video_ids(urls):
+        return {vid for url in urls for vid in parse_qs(urlsplit(url).query).get("video_id", []) if vid}
+    active_vids = video_ids(active_urls)
+    other_vids = video_ids(u for v in loaded_videos if v is not active_video for u in _source_urls(v)) - active_vids
     for key in ("audio_url", "audioUrls", "play_url", "play_urls", "source_urls", "sourceUrls", "media_url", "media_urls"):
         val = info.get(key)
         raw.extend([val] if isinstance(val, str) else (val if isinstance(val, list) else []))
@@ -175,18 +206,18 @@ def _candidate_urls(info: dict[str, Any], active_video: dict[str, Any] | None = 
         work_iid and (vids := parse_qs(urlsplit(u).query).get("__vid", [])) and work_iid not in vids
         for v in loaded_videos for u in _source_urls(v)
     )
-    seen: list[str] = []
+    seen: dict[str, None] = {}
     attr_set: set[str] = set()
     for item in raw:
         u = str(item or "").strip()
-        if not u.startswith(("https://", "http://")) or u in seen:
+        if not u.startswith(("https://", "http://")) or u in seen or "/media-video" in urlsplit(u).path:
             continue
         q = parse_qs(urlsplit(u).query)
         vids, uvids = q.get("__vid", []), q.get("video_id", [])
         if (work_iid and vids and work_iid not in vids) or (active_vids and uvids and not (set(uvids) & active_vids)) or (other_vids and uvids and bool(set(uvids) & other_vids)):
             foreign_seen = True
             continue
-        seen.append(u)
+        seen[u] = None
         if u in active_urls or (bool(work_iid) and work_iid in vids) or (bool(active_vids) and bool(set(uvids) & active_vids)):
             attr_set.add(u)
     unattr_audio_paths = {urlsplit(u).path for u in seen if u not in attr_set and "media-audio-und-mp4a" in u}
@@ -263,8 +294,7 @@ def media_script(source: Path, output: Path) -> dict[str, Any]:
 
 
 def _resolve_work_dir(iid: str, target_out: Path, work_dir: Path | None, info: dict[str, Any]) -> Path:
-    raw_wd = work_dir or (Path(info["work_dir"]) if info.get("work_dir") else None)
-    if raw_wd is not None:
+    if raw_wd := work_dir or info.get("work_dir"):
         base_wd = Path(raw_wd).expanduser().resolve()
         work = base_wd if base_wd.name == iid else (base_wd / iid)
         work.mkdir(parents=True, exist_ok=True)
@@ -272,7 +302,7 @@ def _resolve_work_dir(iid: str, target_out: Path, work_dir: Path | None, info: d
     legacy = target_out / ".douyin-reach" / iid
     if (legacy / "manifest.json").is_file():
         return legacy
-    raw_cache = (os.environ.get("HONGSHU_DOUYIN_CACHE") or "").strip() or (os.environ.get("REACH_DOUYIN_CACHE") or "").strip()
+    raw_cache = _env_first("HONGSHU_DOUYIN_CACHE", "REACH_DOUYIN_CACHE")
     cache = Path(raw_cache or "~/.cache/hongshu-work/hongshu-content-collect/douyin").expanduser() / iid
     return work_dir_with_fallback(cache, Path("hongshu-work/hongshu-content-collect/douyin") / iid, resolve_first=True)
 
@@ -365,32 +395,21 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
     for key in ("error", "route", "media_script", "import_target"):
         result.pop(key, None)
     if content_type in ("图文", "纯文字"):
-        if image_text_count(image_texts) < 0:
-            raise ValueError('image_texts 必须按图序提供字符串列表，无字图用 "" 占位')
-        if content_type == "图文" and expected:
-            result.update(expected_image_count=expected, provided_image_count=len(image_texts))
-            if len(image_texts) != expected:
-                result.pop("draft", None)
-                result.pop("draft_quality", None)
-                message = f'图文预期 {expected} 张，收到 {len(image_texts)} 项。请按图序补齐 image_texts，无字图用 "" 占位，重跑 prepare'
-                record_manifest(manifest, result, status="needs_image_ocr", warnings=[message], timings=timings)
-                return {**result, "image_urls": image_urls}
         if prior.get("status") == "needs_image_ocr":
             result.pop("warnings", None)
-        body = image_draft_body(description, image_texts if content_type == "图文" else [], heading=bool(image_texts))
-        if not body:
-            raise RuntimeError("图文／纯文字缺少可用正文")
-        draft = work / "draft.txt"
-        quality = write_draft(draft, body)
-        timings["prepare_total"] = round(time.perf_counter() - started, 3)
-        return record_manifest(manifest, result, status="prepared" if quality["usable"] else "invalid_draft",
-                               draft=str(draft), draft_quality=quality, timings=timings)
+        if content_type == "纯文字":
+            image_texts, expected = [], 0
+        prepare_images(manifest, result, description, image_texts, expected, started)
+        return dict(result, image_urls=image_urls, timings=timings) if result["status"] == "needs_image_ocr" else result
 
-    active_video = _select_video(info, iid) if info.get("videos") else None
+    active_video = _select_video(info, iid)
     raw_dur = info.get("duration") if isinstance(info.get("duration"), (int, float)) and info["duration"] > 0 else (
         active_video.get("duration") if active_video and isinstance(active_video.get("duration"), (int, float)) and active_video["duration"] > 0 else None
     )
     expected_dur = float(raw_dur) if raw_dur is not None else None
+    if info.get("url") and (active_video or info.get("videoUrls")) and work_identity(info["url"]) != ("douyin", iid):
+        raise ValueError("视频候选与作品不符")
+    result.update(video_urls=video_candidates(info, iid, active_video), expected_duration=expected_dur)
     attr_urls: set[str] = set()
     candidates = _candidate_urls(info, active_video=active_video, iid=iid, out_attributed=attr_urls)
     if explicit_media is not None:
@@ -435,7 +454,7 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
                         raise
                     last["plain_403_verified"] = True
             if dl is None:
-                if last.get("plain_403_verified") is not True or len(attempts) + bool(budget.get("visual")) >= 4:
+                if last.get("plain_403_verified") is not True or len(attempts) + side_count(budget.get("visual")) >= 4:
                     raise RuntimeError("上次获取未满足切换条件或预算已尽，保留缺口")
                 obs = work / "observation.json"
                 script = work / "media.js"
@@ -460,42 +479,29 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
             raise
         result["acquisition"] = read_json(manifest).get("acquisition", {})
         timings["download"] = round(time.perf_counter() - dl_stage, 3)
-        result["duration"] = dl.get("duration") or expected_dur
-        media_kind = media_kind or ("audio" if "video" not in dl.get("streams", []) else "video")
+        probed = dl
     else:
         strict_local = bool(expected_dur and not attr_urls and candidates and explicit_media is None)
         probed = probe_media(media, require_audio=True, expected_duration=expected_dur, strict_duration=strict_local)
-        result["duration"] = probed.get("duration") or expected_dur
-        media_kind = media_kind or ("audio" if "video" not in probed.get("streams", []) else "video")
+    media_kind = media_kind or ("video" if "video" in probed.get("streams", []) else "audio")
     if media_kind not in ("audio", "video"):
         raise RuntimeError("source.media_kind 必须为 audio 或 video")
 
     use_speakers = bool(speakers or info.get("speakers"))
-    result.update(media_kind=media_kind, media=str(media), media_sig=media_signature(media), duration=result.get("duration") or expected_dur)
+    result.update(media_kind=media_kind, media=str(media), media_sig=media_signature(media), duration=probed.get("duration") or expected_dur)
     if not replacing_media:
         write_json(manifest, result)
     try:
-        tx = transcribe_and_merge(media, work, speakers=use_speakers, expected_duration=result["duration"], replacing=replacing_media)
-    except NoSpeechDetected as exc:
-        timings["prepare_total"] = round(time.perf_counter() - started, 3)
-        record_manifest(manifest, result, status="no_speech", note=str(exc), timings=timings)
-        return prepare_result(result)
+        tx = prepare_transcript(manifest, result, media, use_speakers, result["duration"], replacing_media, timings, start=started)
     except Exception as exc:
         if not replacing_media:
             status = "environment_blocked" if is_environment_error(exc) else "failed"
             record_manifest(manifest, result, status=status, error=safe_error(exc))
         raise
 
-    timings.update(tx["timings"], prepare_total=round(time.perf_counter() - started, 3))
-    if tx["replaced_invalid"]:
-        return {**prior, "status": "invalid_draft", "attempted_media": str(media), "invalid_draft": tx["invalid_draft"], "draft_quality": tx["draft_quality"], "timings": timings}
-    if replacing_media:
-        for k in ("output", "note", "error", "verified_silence", "verified_silence_sig"):
-            result.pop(k, None)
-    quality = tx["draft_quality"]
-    record_manifest(manifest, result, status="prepared" if quality["usable"] else "invalid_draft",
-                    asr=tx["asr"], draft=tx["draft"], draft_quality=quality, speaker_count=tx["speaker_count"],
-                    duration=tx["duration"] or result["duration"], diarized=use_speakers, timings=timings)
+    if tx is not result:
+        return {**prior, **tx}
+    write_json(manifest, result)
     return prepare_result(result)
 
 
@@ -558,20 +564,12 @@ def finalize(manifest_path: Path, reviewed_path: Path, output_dir: Path | None =
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="action", required=True)
-    media_commands(sub, lambda a: finalize(a.manifest, a.reviewed, a.output_dir, a.title, a.published, a.tags, a.verified_silence), published=True)
-    imported = sub.add_parser("import-media")
-    imported.add_argument("--payload", type=Path, required=True)
-    imported.add_argument("--output", type=Path, required=True)
-    imported.set_defaults(run_action=lambda a: import_media(a.payload, a.output))
-    generated = sub.add_parser("media-script")
-    generated.add_argument("--source", type=Path, required=True)
-    generated.add_argument("--output", type=Path, required=True)
-    generated.set_defaults(run_action=lambda a: media_script(a.source, a.output))
-    prep = sub.add_parser("prepare", aliases=["transcribe"])
-    source_prepare_args(prep)
-    prep.set_defaults(run_action=lambda a: prepare_one(a.source, a.output_dir, speakers=a.speakers, work_dir=a.work_dir))
+    parser, sub = media_commands(__doc__, finalize, prepare_one, douyin=True)
+    for name, key, handler in (("import-media", "payload", import_media), ("media-script", "source", media_script)):
+        command = sub.add_parser(name)
+        command.add_argument("--" + key, type=Path, required=True)
+        command.add_argument("--output", type=Path, required=True)
+        command.set_defaults(run_action=lambda a, fn=handler, attr=key: fn(getattr(a, attr), a.output))
     recovery = sub.add_parser("recover")
     recovery.add_argument("--manifest", type=Path, required=True)
     recovery.set_defaults(run_action=lambda a: recover(a.manifest))

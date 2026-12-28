@@ -4,6 +4,11 @@ import {native} from "./platforms.js";
 import {mpLink} from "./collect.js";
 import {title,status,values,totals} from "./ledger.js";
 
+const links={
+  douyin:a=>"https://www.douyin.com/"+(a.media==="video"?"video/":"note/")+a.workId,
+  xhs:a=>"https://www.xiaohongshu.com/explore/"+a.workId,
+  bilibili:a=>"https://www.bilibili.com/video/"+a.workId
+};
 const metrics=["播放／阅读","点赞","转粉"];
 const summary=["月份","在架作品数量",...metrics],detail=["发布日期","作品标题",...metrics,"状态"];
 const object=v=>v&&typeof v==="object"&&!Array.isArray(v);
@@ -11,7 +16,8 @@ export function validate(out){
   const seen=new Set();
   check(object(out.targets)&&Object.keys(out.targets).length&&Object.keys(out).length===2,"请指定飞书 targets");
   for(const [k,t] of Object.entries(out.targets)){
-    check(["douyin","xhs","mp"].includes(k)&&object(t)&&Object.keys(t).length===3&&typeof t.account==="string"&&t.account.trim(),"目标平台或账号不明");
+    check(k==="mp"||Object.hasOwn(links,k),"该平台无已核实的永久公开链接，请使用本地导出");
+    check(object(t)&&Object.keys(t).length===3&&typeof t.account==="string"&&t.account.trim(),"目标平台或账号不明");
     const tabs=object(t.detail)?Object.entries(t.detail):[["all",t.detail]];
     check(tabs.length&&tabs.every(([m])=>m==="all"&&tabs.length===1||/^20\d\d-(0[1-9]|1[012])$/.test(m)),"月份映射无效");
     for(const ref of [t.home,...tabs.map(t=>t[1])]){
@@ -57,7 +63,7 @@ function grid(ref,head){
 }
 function url(a){
   if(a.platform==="mp")return mpLink(a.link);
-  if(native(a.platform,a.workId))return (a.platform==="douyin"?"https://www.douyin.com/"+(a.media==="video"?"video/":"note/"):"https://www.xiaohongshu.com/explore/")+a.workId;
+  if(native(a.platform,a.workId))return links[a.platform]?.(a);
 }
 const cell=v=>typeof v==="number"?{value:v,cell_styles:{number_format:"#,##0"}}:{value:v??""};
 const label=value=>({value,cell_styles:{number_format:"@"}});

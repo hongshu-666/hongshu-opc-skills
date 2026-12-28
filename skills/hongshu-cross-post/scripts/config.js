@@ -119,8 +119,9 @@ async function validate(group,groups,backup=false){
     if(k==="platforms")check(Array.isArray(v)&&v.length&&v.every(p=>platforms.includes(p)),"平台无效");
     if(k==="management")check(["builtin","external"].includes(v),"数据管理方式无效");
     if(k==="clock")check(["ask","next"].includes(v),"日期策略无效");
-    if(k==="stats")for(const [f,x] of keys(v,["media","minAgeDays"]))
-      check(f==="media"?["both","photo","video"].includes(x):Number.isSafeInteger(x)&&x>=0,"统计范围或入表日龄无效");
+    if(k==="stats")for(const [f,x] of keys(v,["media","minAgeDays","platforms"]))
+      check(f==="platforms"?Array.isArray(x)&&x.length&&x.every(p=>platforms.includes(p)):
+        f==="media"?["both","photo","video"].includes(x):Number.isSafeInteger(x)&&x>=0,"统计范围或入表日龄无效");
     if(k==="startMonth")(await import("./clean.js")).validateRules({startMonth:v});
     if(k==="rules"&&!(v===null&&!backup))(await import("./clean.js")).validateRules(v);
     if(k==="output"&&!(v===null&&!backup)){
@@ -318,7 +319,7 @@ export const configure=([op="show",arg,...args],mode,profile)=>withLease("groups
     await validate(patch,groups);
     if(patch.output?.format==="feishu"){
       const approval=digest([slot,g,changes,values]);
-      for(const [k,t] of Object.entries(patch.output.targets))check(accounts[k]?.display===t.account,"飞书目标与绑定不符");
+      for(const [k,t] of Object.entries(patch.output.targets))check(g.accounts[k]===t.account,"飞书目标与绑定不符");
       if(!args.length)return {needs_confirmation:true,targets:patch.output.targets,approval};
       check(args[1]===approval,"请重新确认飞书目标");
     }else check(!args.length,"仅绑定飞书时使用 --confirm");

@@ -90,29 +90,31 @@ export async function selectMusic(p,request) {
   const sheet=p.locator(".semi-sidesheet:visible").filter({has:box});
   const favorites=request.source==="favorites";
   const tab=sheet.getByRole("tab",{name:"收藏",exact:true}),search=sheet.locator(box);
-  const control=favorites?tab:search;
-  const container='[class^="music-collection-container-"]',card='[class^="card-wrapper-"]';
-  const last=/^(?:没有更多了?|已加载全部|暂无音乐|暂无搜索结果|已到底了?)$/;
+  const container='[class^="music-collection-container-"]:visible',card='[class^="card-wrapper-"]';
+  const last=/^(?:暂无更多|没有更多了?|已加载全部|暂无音乐|暂无搜索结果|已到底了?)$/;
   if(favorites){
-    if(await tab.getAttribute("aria-selected")!=="true")await tab.click();
+    if(await tab.getAttribute("aria-selected")!=="true"){
+      const [previous]=await sheet.locator(container).elementHandles();
+      await tab.click();
+      await previous?.waitForElementState("hidden",{timeout:6500});
+    }
   }else{
     await search.fill(request.title);await search.press("Enter");
     await waitHidden(tab,6500);
   }
-  const id=await control.getAttribute("aria-controls");
-  if(!id||!/^[A-Za-z0-9_:.-]+$/.test(id))fail("无法确认音乐来源与列表的对应关系");
-  const root='[id="'+id+'"]',panel=sheet.locator(root);
-  // 只排除面板内独立区域。
-  const nested=root+' :is(aside,[role=complementary],[role=tabpanel],[role=region],section[aria-label],[aria-label*="推荐"])';
-  const source=root+" *:not("+nested+","+nested+" *)",owned=p.locator(source);
-  const results=panel.and(sheet.locator(container)).or(panel.locator(container).and(owned)).filter({visible:true});
-  const cards=results.locator(card+":visible").and(owned);
-  const end=results.getByText(last).and(owned).filter({visible:true});
-  const busy=panel.locator('[aria-busy=true]:visible,.semi-spin-spinning:visible').and(owned);
+  // 收藏属于选中标签的活动面板，搜索列表直属选择器。只读列表自己的卡片和页尾。
+  const panel=favorites?sheet.locator('[class^="music-collection-tabs-"]').filter({
+    has:p.getByRole("tab",{name:"收藏",exact:true,selected:true})
+  }).locator(".semi-tabs-pane-active > .semi-tabs-pane-motion-overlay"):sheet.locator('[class*="music-selector-container-"]');
+  const results=panel.locator(":scope > "+container);
+  const list=results.locator(":scope > div:only-child");
+  const cards=list.locator(':scope > [class^="card-container-"] > '+card+':visible');
+  const end=list.locator(':scope > [class^="empty-"]:last-child:visible').filter({hasText:last});
+  const busy=results.locator('[aria-busy=true]:visible,.semi-spin-spinning:visible');
   async function ready(){
     await busy.first().waitFor({state:"hidden",timeout:3500});
-    check(await control.getAttribute("aria-controls")===id&&await panel.count()===1&&await results.count()===1&&
-      await panel.getAttribute("aria-busy")!=="true"&&(favorites?await tab.getAttribute("aria-selected")==="true":
+    check(await results.count()===1&&await results.getAttribute("aria-busy")!=="true"&&
+      (favorites?await tab.getAttribute("aria-selected")==="true":
         await search.inputValue()===request.title&&!await tab.isVisible()),"音乐来源不明确或仍在加载");
   }
   await cards.or(end).first().waitFor({timeout:6500});
@@ -120,25 +122,20 @@ export async function selectMusic(p,request) {
   for(let i=0;i<12&&!await end.count();i++){
     const count=await cards.count();
     if(!count)break;
-    await cards.last().scrollIntoViewIfNeeded();
-    if(!await appears(cards.nth(count).or(end).first(),1800))break;
+    await results.evaluate(e=>e.scrollTop=e.scrollHeight);
+    if(!await appears(cards.nth(count).or(end).first(),3500))break;
   }
   const fields={title:'[class^="song-name-"]',artist:".song-author",duration:".song-duration"};
-  const readRows=loc=>loc.evaluateAll((es,{card,source,fields})=>es.map(e=>{
+  const readRows=loc=>loc.evaluateAll((es,{card,fields})=>es.map(e=>{
     const field=sel=>{
       const nodes=e.querySelectorAll(sel);
-      if(nodes.length!==1||!nodes[0].matches(source)||!nodes[0].getClientRects().length||nodes[0].closest(card)!==e)throw Error("音乐卡片字段不唯一");
+      if(nodes.length!==1||!nodes[0].getClientRects().length||nodes[0].closest(card)!==e)throw Error("音乐卡片字段不唯一");
       return nodes[0].innerText.trim();
     };
     return Object.fromEntries(Object.entries(fields).map(([key,sel])=>[key,field(sel)]));
-  }),{card,source,fields});
-  async function atEnd(){
-    if(!await end.count())return false;
-    check(await end.count()===1&&!await end.evaluate((el,card)=>!!el.closest(card),card),"音乐列表末尾归属不明");
-    return true;
-  }
+  }),{card,fields});
   await ready();
-  const rows=await readRows(cards),complete=await atEnd(),chosen=chooseMusic(rows,request,complete);
+  const rows=await readRows(cards),complete=await end.isVisible(),chosen=chooseMusic(rows,request,complete);
   if(!chosen){
     await sheet.locator(".semi-sidesheet-close").click();await waitHidden(sheet);
     return {silent:true};
@@ -146,13 +143,14 @@ export async function selectMusic(p,request) {
   // 悬停可能重绘，只复核目标卡及其按钮。
   const row=cards.nth(rows.indexOf(chosen));
   await row.hover();
+  await ready();
   const button=await exactButton(row,"使用").elementHandle({timeout:2500});
   await button.hover({timeout:2500});
   await ready();
   const [live]=await readRows(row);
-  check(live&&Object.keys(fields).every(k=>live[k]===chosen[k])&&complete===await atEnd()&&
-    await button.isEnabled()&&await row.evaluate((el,{button,card,source})=>
-      button.matches(source)&&button.closest(card)===el,{button,card,source}),"所选音乐或按钮归属改变");
+  check(live&&Object.keys(fields).every(k=>live[k]===chosen[k])&&complete===await end.isVisible()&&
+    await button.isEnabled()&&await row.evaluate((el,{button,card})=>
+      button.closest(card)===el,{button,card}),"所选音乐或按钮归属改变");
   await button.click({timeout:2500});
   await waitHidden(sheet);
   await field.locator('[class^="sub-desc-title-"]').and(exactText(p,chosen.title)).waitFor();
