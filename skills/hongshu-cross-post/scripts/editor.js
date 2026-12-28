@@ -1,33 +1,26 @@
-import {bindChannelTopics} from "./channels.js";
-import {biliDeclaration,originalSwitch,validateChoices} from "./original.js";
-import {find, readText, displayText} from "./page.js";
+import {fail} from "./control.js";
+import {biliDeclaration,originalSwitch} from "./original.js";
+import {find,readText,displayText,visibleText} from "./page.js";
 
-// Consume URLs as a whole. Adjacent hashtags share one boundary before the first #.
-function topicParts(text) {
-  return text.split(/(https?:\/\/\S+|(?<![\p{L}\p{N}\p{M}_/#])(?:#[^\s#，。！？、；：,.!?;:（）【】《》]+(?:\.[^\s#，。！？、；：,.!?;:（）【】《》]+)*)+)/giu)
-    .flatMap((s,i)=>i%2 && s.startsWith("#")?s.slice(1).split("#").map(name=>({name,s:"#"+name})):[{s}]);
-}
-export function bodyTopics(text){
-  return new Set(topicParts(text).map(part=>part.name).filter(Boolean));
-}
-async function typeRichText(page, ed, body, names, pick) {
-  for (const {s,name} of topicParts(body)) {
-    if (!s) continue;
-    if (name && names.includes(name)) {
+import {topicParts,topicNames} from "./material.js";
+import {config} from "./platforms.js";
+
+export async function typeRichText(page,ed,body,names=[],xhs=false){
+  const parts=names.length?topicParts(body):[{s:body}];
+  for(const {s,name} of parts){
+    if(name&&names.includes(name)){
       await ed.pressSequentially("#");
       await page.keyboard.insertText(name);
-      await pick(s);
-    } else {
-      const lines = s.split("\n");
-      for (let i = 0; i < lines.length; i++) {
-        if (i) await ed.press("Enter");
-        if (lines[i]) await page.keyboard.insertText(lines[i]);
-      }
+      await pickTopic(ed,s);
+      if(xhs&&(await ed.innerText()).endsWith("\u00a0"))await ed.press("Backspace");
+    }else if(s)for(const [i,line] of s.split("\n").entries()){
+      if(i)await ed.press("Enter");
+      if(line)await page.keyboard.insertText(line);
     }
   }
 }
 
-// Resolve the active editor, its popup and the exact option together. No document-wide text locator.
+// 同一编辑器内核对弹窗和精确选项。
 async function pickTopic(ed,part){
   await ed.evaluate(async (editor,label)=>{
     const visible=e=>e.getClientRects().length && e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
@@ -78,95 +71,63 @@ async function pickTopic(ed,part){
   },part);
 }
 
-async function bindTopics(page, body, topics, verifyOnly=false) {
-  const ed=page.locator('.tiptap[contenteditable=true]');
-  if (!Array.isArray(topics) || !topics.length) throw Error("请列明正文中须绑定的话题，名称不含 #");
-  const names=[...new Set(topics)];
-  const present=bodyTopics(body);
-  for (const name of names) if (!present.has(name)) throw Error("请核对正文与话题名");
-  if (!verifyOnly) {
-    await ed.fill("");
-    await typeRichText(page, ed, body, names, async s => {
-      await pickTopic(ed,s);
-      // The editor appends one space; the user's next segment supplies its own separator.
-      if ((await ed.innerText()).endsWith("\u00a0")) await ed.press("Backspace");
-    });
+export const channelBody='.input-editor[contenteditable]';
+async function bindChannelTopics(page,t,apply){
+  const ed=page.locator(channelBody),tags=ed.locator('span.hl.topic[data-type="topic"]');
+  if(apply){
+    await ed.fill(t.title);
+    await ed.press("End");
+    if(t.topics.length)await ed.press("Enter");
+    for(const name of t.topics){
+      await ed.pressSequentially("#");
+      await ed.pressSequentially(name,{delay:65});
+      await page.waitForTimeout(1050); // 等联想框稳定
+      await ed.press("End");
+      await ed.press("Space");
+    }
   }
-  const bound=await ed.locator("a.tiptap-topic[data-topic]").evaluateAll(nodes=>nodes.map(e=>{
-    const t=JSON.parse(e.getAttribute("data-topic"));return t.id && t.name;
-  }));
-  if (names.some(n=>!bound.includes(n)) || displayText(await readText(ed))!==displayText(body))
-    throw Error("话题链接或正文未回读一致，保留编辑页核对");
+  if(t.topics.length)await tags.nth(t.topics.length-1).waitFor();
+  const bound=await tags.allTextContents();
+  if(JSON.stringify(bound)!==JSON.stringify(t.topics.map(name=>"#"+name))||displayText(await ed.innerText())!==displayText(t.body))
+    fail("视频号描述或已绑定的话题与清单不同");
   return {bound};
 }
-
-function topicNames(t) {
-  if(!Array.isArray(t.topics) || !t.topics.every(n=>typeof n==="string" && n.trim()===n && n && !n.startsWith("#")))
-    throw Error("本平台的话题/标签需要逐项列明，无话题用空数组");
-  const names=[...new Set(t.topics)];
-  const actual=t.platform==="channels" ? Array.from(t.body.matchAll(/(?:^|\s)#([^\s#，。！？、]+)/gu),m=>m[1])
-    : t.platform==="bilibili" ? [] : bodyTopics(t.body);
-  for(const name of actual)if(!names.includes(name))throw Error("正文中有未核对的话题 "+name);
-  return names;
-}
+export const xhsBody='.tiptap[contenteditable=true]';
 export const douyinBody='.editor-comp-publish[contenteditable=true]';
 export const bilibiliDescription = {css: '.ql-editor[contenteditable="true"][data-placeholder*="相关信息"]'};
 
-export function platformBody(t) {
-  if (t.platform !== "bilibili" || !t.topics.length) return t.body;
-  const names = t.topics.slice().sort((a,b) => b.length-a.length)
-    .map(name => name.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&"));
-  // URLs can contain title-like fragments. Match only complete, explicitly selected tags.
-  const tag = "#(?:" + names.join("|") + ")(?=$|[\\s#，。！？、；：,.!?;:）】》])";
-  const token = new RegExp("https?://[^\\s]+|(?<![A-Za-z0-9_/#])(?:" + tag + ")+", "gu");
-  return t.body.split(/\r?\n/).flatMap(line => {
-    let prose = "", end = 0, removed = false;
-    for (const match of line.matchAll(token)) {
-      if (!match[0].startsWith("#")) continue;
-      removed = true;
-      prose += line.slice(end, match.index);
-      end = match.index + match[0].length;
-      if (!prose.trim() || /[ \t]$/.test(prose))
-        while (end < line.length && /[ \t]/.test(line[end])) end++;
-    }
-    if (!removed) return [line];
-    prose = (prose + line.slice(end)).trimEnd();
-    return prose && !/^[\s，、,；;]+$/u.test(prose) ? [prose] : [];
-  }).join("\n").trim();
-}
-
-export function validateFields(t) {
-  validateChoices(t,false);
-  topicNames(t);
-  if (t.platform === "bilibili") {
-    for (const match of platformBody(t).matchAll(/(?:^|\s)#([\p{L}\p{N}_]+)(?=$|[\s#，。！？、；：,.!?;:])/gu))
-      throw Error("请将清单里的话题「" + match[1] + "」加入 B站独立标签后重试");
-  }
-  if (t.platform === "douyin" && t.declaration == null) return;
-  if (t.platform === "channels" && (typeof t.shortTitle!=="string" || !t.shortTitle.trim())) throw Error("请提供视频号短标题，完整标题将进入视频描述");
-  if (!t.declaration || typeof t.declaration.value!=="string" || !t.declaration.value.trim())
-    throw Error("请根据作者意愿和当前平台控件列出原创、自制或对应声明。缺少对应入口须报告");
-}
 export async function declaration(page,t,apply=false) {
   if(t.platform==="douyin" && t.declaration==null) return {mode:"平台默认，未操作"};
   if(t.platform==="xhs" || t.platform==="channels") return originalSwitch(page,t,apply);
   if(t.platform==="bilibili") return biliDeclaration(page,t,apply);
-  throw Error("该平台声明项未接入，请核对平台控件");
+  fail("该平台声明项未接入，请核对平台控件");
 }
-export async function topics(page,cfg,t,spec,verifyOnly=false) {
-  const names=topicNames(t);
+export async function topics(page,t,verifyOnly=false) {
+  const cfg=config(t.platform),names=topicNames(t,true);
   if(t.platform==="channels") return bindChannelTopics(page,t,!verifyOnly);
   if(!names.length) return {bound:[]};
-  if(t.platform==="xhs") return bindTopics(page,t.body,names,verifyOnly);
-  if(t.platform==="douyin"){
-    const ed=await find(page,cfg,{css:douyinBody});
+  const xhs=t.platform==="xhs";
+  if(xhs||t.platform==="douyin"){
+    const ed=xhs?page.locator(xhsBody):await find(page,cfg,{css:douyinBody});
     if(!verifyOnly){
-      await ed.focus();
-      await ed.press("ControlOrMeta+a");
-      await ed.press("Backspace");
-      if(displayText(await ed.innerText()) || await ed.locator("[contenteditable=false]").count()) throw Error("抖音正文未清空");
-      await typeRichText(page,ed,t.body,names,part=>pickTopic(ed,part));
-      await ed.locator("[contenteditable=false]:visible").nth(names.length-1).waitFor();
+      if(xhs)await ed.fill("");
+      else{
+        await ed.focus();
+        await ed.press("ControlOrMeta+a");
+        await ed.press("Backspace");
+        if(displayText(await ed.innerText())||await ed.locator("[contenteditable=false]").count())fail("抖音正文未清空");
+      }
+      await typeRichText(page,ed,t.body,names,xhs);
+      if(!xhs)await ed.locator("[contenteditable=false]:visible").nth(names.length-1).waitFor();
+    }
+    if(xhs){
+      const bound=await ed.locator("a.tiptap-topic[data-topic]").evaluateAll(nodes=>nodes.map(e=>{
+        const {id,name}=JSON.parse(e.dataset.topic);
+        return id&&name;
+      }));
+      if(names.some(n=>!bound.includes(n))||displayText(await readText(ed))!==displayText(t.body))
+        fail("话题链接或正文未回读一致，保留编辑页核对");
+      return {bound};
     }
     const labels=await ed.evaluate(editor=>[...editor.querySelectorAll("[contenteditable=false]")].filter(e=>
       e.closest("[contenteditable=true]")===editor && e.getClientRects().length &&
@@ -174,28 +135,23 @@ export async function topics(page,cfg,t,spec,verifyOnly=false) {
       !e.closest('[role=listbox],[role=option],[class*=suggest i],[class*=recommend i]')).map(e=>e.innerText));
     const bound=labels.map(displayText).filter(s=>s.startsWith("#"));
     if(bound.length!==names.length || names.some(n=>!bound.includes("#"+n)))
-      throw Error("未核实抖音正文中唯一且完整的已绑定话题");
+      fail("未核实抖音正文中唯一且完整的已绑定话题");
     return {bound:names};
   }
-  if(!spec?.tokens || !Array.isArray(spec.tokens) || spec.tokens.length!==names.length)
-    throw Error("按清单为各个成品话题链接或标签芯片指定定位");
-  if(!verifyOnly && t.platform==="bilibili") {
-    for(const [i,name] of names.entries()) {
-      if(await find(page,cfg,spec.tokens[i]).catch(()=>null)) continue;
-      const input=await find(page,cfg,spec.input);
-      await input.fill(name);await input.press("Enter");
-    }
+  if(t.platform!=="bilibili"||names.length!==t.topics.length)fail("请逐项列明独立标签，不能重复");
+  if(!verifyOnly)for(const text of names){
+    if(await find(page,cfg,{text}).catch(()=>null))continue;
+    const input=await find(page,cfg,{css:'input[placeholder*="回车键Enter创建标签"]'});
+    await input.fill(text);await input.press("Enter");
   }
-  for(const [i,name] of names.entries()){
-    const token=spec.tokens[i];
-    const located=token.css?page.locator(token.css):page.getByText(token.text,{exact:true});
-    await located.filter({visible:true}).first().waitFor();
-    const node=await find(page,cfg,token);
+  for(const name of names){
+    await visibleText(page,name).first().waitFor();
+    const node=await find(page,cfg,{text:name});
     const label=(await node.innerText()).trim().replace(/^#/,"").trim();
-    const structured=await node.evaluate((e,platform)=> !(platform==="bilibili" && e.closest('.ql-editor,[contenteditable=true]')) && !e.matches('[contenteditable=true],textarea,input') &&
+    const structured=await node.evaluate(e=>!e.closest('.ql-editor,[contenteditable=true]') && !e.matches('[contenteditable=true],textarea,input') &&
       !!e.closest('a,[contenteditable=false],[data-topic-id],[data-entity-type],[class*=tag i],[class*=chip i],[class*=mention i],[class*=topic i]') &&
-      !e.closest('[role=listbox],[role=option],[class*=suggest i],[class*=recommend i]'), t.platform);
-    if(label!==name || !structured)throw Error("未核实绑定后的话题或标签："+name);
+      !e.closest('[role=listbox],[role=option],[class*=suggest i],[class*=recommend i]'));
+    if(label!==name || !structured)fail("未核实绑定后的话题或标签："+name);
   }
   return {bound:names};
 }

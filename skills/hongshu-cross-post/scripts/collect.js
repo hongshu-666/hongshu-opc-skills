@@ -1,43 +1,26 @@
-import {home,launch} from "./runtime.js";
-import {verifyPhotoHome} from "./photo-worker.js";
-import {config,normalizedDate} from "./platforms.js";
-import {mpHome} from "./photo-entry.js";
-import {read} from "./control.js";
-import path from "node:path";
-
-export const norm=s=>String(s??"").replace(/[\s\u200b]+/g," ").trim();
-export const cst=(ms=Date.now())=>new Date(ms+28800000).toISOString().slice(0,16).replace("T"," ");
+import {fail,check} from "./control.js";
+import {owned,visible,appears,goto,exactText,visibleText} from "./page.js";
+import {withBrowser} from "./runtime.js";
+import {config,normalizedDate,validMinute,cst,norm,minute,native,mpHome} from "./platforms.js";
+export {cst,norm,minute,native};
 function count(v){
   const s=norm(v).replace(/,/g,""),wan=s.match(/^(\d+)(?:\.(\d{1,4}))?[万w]$/i);
   const n=wan?Number(wan[1]+(wan[2]||"").padEnd(4,"0")):/^\d+$/.test(s)?Number(s):null;
   return Number.isSafeInteger(n)?n:null;
 }
-export function minute(v){
-  if(/^\d{10}(?:\d{3})?$/.test(v))return cst(+v*(v<1e12?1000:1));
-  const m=normalizedDate(norm(v)).match(/(20\d\d-\d\d-\d\d)(?: ([01]?\d|2[0-3]):([0-5]\d))?/);
-  return m?.[2]?m[1]+" "+m[2].padStart(2,"0")+":"+m[3]:m?.[1]||"";
+export async function verifiedPage(ctx,k,expected,keep=true){
+  const {verify}=await import("./account.js");
+  return verify(ctx,k,expected?{value:expected}:undefined,{keep,photo:true,strict:true});
 }
-export const native=(k,id)=>typeof id==="string"&&(k==="douyin"?/^[1-9]\d{15,21}$/.test(id):k==="xhs"&&/^[a-f0-9]{24}$/.test(id));
-const goto=(p,url)=>p.goto(url,{waitUntil:"domcontentloaded"});
-export async function verifiedPage(ctx,k,expected){
-  const saved=await read(path.join(home,"accounts",k+".json"));
-  if(!saved?.display||expected&&expected!==saved.display)throw Error(k+" 账号与登记不符");
-  const s={},account=await verifyPhotoHome(ctx,{platform:k,account:{value:saved.display}},s,{readOnly:true});
-  if(k!=="mp"){
-    const re=k==="xhs"?/^小红书账号[:：]\s*\S+$/:/^抖音号[:：]\s*\S+$/;
-    const ids=await s.home.getByText(re).filter({visible:true}).allInnerTexts();
-    if(ids.length!==1 || ids[0].trim()!==account)throw Error("本人账号栏不唯一");
-  }
-  return {page:s.home,account};
-}
-// Read only responses initiated by the platform's own list. Never retain a raw payload.
+// 只读站内列表响应，不留原包。
+const parseDy=text=>JSON.parse(text.replace(/("(?:aweme_id|item_id|id)"\s*:\s*)(\d+)(?=\s*[,}])/g,'$1"$2"'));
 export function dyPage(text){
-  const j=JSON.parse(text.replace(/("(?:aweme_id|item_id|id)"\s*:\s*)(\d+)(?=\s*[,}])/g,'$1"$2"'));
-  if(j.success===false||j.status_code!==0||!Array.isArray(j.aweme_list)||!Number.isSafeInteger(j.total))throw Error("抖音作品列表不可用");
+  const j=typeof text==="string"?parseDy(text):text;
+  if(j.success===false||j.status_code!==0||!Array.isArray(j.aweme_list)||!Number.isSafeInteger(j.total))fail("抖音作品列表不可用");
   const metrics=new Map((j.items||[]).map(m=>[m.id,m.metrics]));
   const rows=j.aweme_list.map(a=>{
     const id=a.aweme_id,s=a.status||{},m=metrics.get(id)||{},time=minute(a.create_time);
-    // item_id may already be rounded by the site. Join only on exact aweme_id strings.
+    // item_id 可能已取整，只按精确 aweme_id 关联。
     const caption=norm(a.desc),title=norm(a.item_title);
     const pin=[a.is_pinned,a.is_top],pinned=pin.every(x=>[true,false,1,0,undefined].includes(x))?pin.some(Boolean):null;
     const state=s.is_delete?"deleted":time>cst()||minute(a.schedule_time)>cst()?"scheduled":
@@ -48,10 +31,10 @@ export function dyPage(text){
   return {rows,total:j.total,last:j.has_more===0||j.has_more===false,cursor:j.max_cursor};
 }
 function xhsPage(j,failed){
-  if(j.success===false||j.code!==0||!Array.isArray(j.data?.notes))throw Error("小红书列表不可用");
+  if(j.success===false||j.code!==0||!Array.isArray(j.data?.notes))fail("小红书列表不可用");
   const {page,notes}=j.data;
   const rows=notes.map(n=>{
-    if(n.note_id&&n.note_id!==n.id)throw Error("笔记编号冲突");
+    if(n.note_id&&n.note_id!==n.id)fail("笔记编号冲突");
     const time=minute(n.time)||minute(n.visible_time);
     const state=n.permission_code!==0?"protected":time>cst()||minute(n.schedule_post_time)>cst()?"scheduled":
       failed?"failed":n.tab_status===1?"published":"protected";
@@ -61,30 +44,60 @@ function xhsPage(j,failed){
   });
   return {rows,page,last:page===-1};
 }
+// 创建可早于发表，疑似未来时段必核。
+function bookingMinute(item,dy,state){
+  const value=dy?item.schedule_time:item.schedule_post_time;
+  function stamp(v){
+    if(v==null||v===0||v==="0")return "";
+    if(!["string","number"].includes(typeof v)||!/^(?:\d{10}(?:\d{3})?|20\d\d-\d\d-\d\d \d\d:\d\d(?::00)?)$/.test(v))fail("后台时间格式不明");
+    const at=minute(v);
+    check(validMinute(at),"后台时间无效");
+    return at;
+  }
+  const created=stamp(dy?item.create_time:item.time),visible=dy?"":stamp(item.visible_time),scheduled=stamp(value);
+  const now=cst(),timed=dy?stamp(item.timer?.public_time):"",at=scheduled||timed||visible||created;
+  if(!created&&!visible)fail("排期状态不明");
+  if(dy&&item.timer!==undefined&&(!timed||timed!==at||item.timer.status!==(timed>now?0:1))||
+    [created,visible].some(t=>t>now&&t!==at)||!dy&&at>now&&
+    (item.tab_status!==1||item.permission_code!==0||!scheduled&&visible>now&&created&&created!==visible))
+    fail("后台时间或状态矛盾，请核对 "+[created,visible,scheduled,timed].filter(Boolean).join(" / "));
+  // 已过时的私密作品不需要指标佐证。未知或未来状态仍须有明确预约证据。
+  if(value==null&&!["published","scheduled"].includes(state)&&
+    !(dy&&state==="protected"&&(timed>now||at<=now&&item.status?.is_private===true)))fail("排期状态不明");
+  return at;
+}
 function scroll(dy){
   let el=document.querySelector(dy?'[class^="list-scroll-"]':".note-card");
   if(!dy)while(el&&!(el.scrollHeight>el.clientHeight&&/auto|scroll/.test(getComputedStyle(el).overflowY)))el=el.parentElement;
   el||=document.scrollingElement;
   el.scrollTop=el.scrollHeight;el.dispatchEvent(new Event("scroll",{bubbles:true}));
 }
-export async function socialList(p,k,{failed=false,target}={}){
+export async function socialList(p,k,{failed=false,target,bookings=false}={}){
   const dy=k==="douyin",cfg=config(k),pages=[],seen=new Set(),rows=[];
   let cursor="0",total,prev,last=false;
   const listen=r=>{
     const u=new URL(r.url());
-    if(u.protocol!=="https:"||!cfg.hosts.includes(u.hostname))return;
+    if(!owned(u,cfg))return;
     if(dy?!/\/janus\/douyin\/creator\/pc\/work_list\/?$/.test(u.pathname)||u.searchParams.get("count")==="1":
       !u.pathname.endsWith("/api/galaxy/v2/creator/note/user/posted")||u.searchParams.get("tab")!==(failed?"3":"0"))return;
     pages.push(r.text().then(body=>{
-      if(!r.ok())throw Error("列表请求失败");
-      const part=dy?dyPage(body):xhsPage(JSON.parse(body),failed);
+      check(r.ok(),"列表请求失败");
+      const data=dy?parseDy(body):JSON.parse(body);
+      const part=dy?dyPage(data):xhsPage(data,failed);
+      if(bookings){
+        const raw=dy?data.aweme_list:data.data.notes;
+        if(dy&&!part.last&&(!part.cursor||![1,true].includes(data.has_more)))fail("分页无效");
+        part.rows=part.rows.map(({workId,title,caption,state},i)=>({
+          workId,key:title||caption.slice(0,40)||workId,at:bookingMinute(raw[i],dy,state)
+        }));
+      }
       return {...part,from:u.searchParams.get(dy?"max_cursor":"page")};
-    }).catch(()=>null));
+    }).catch(e=>bookings?{error:e instanceof SyntaxError?Error("后台排期响应无法解析"):e}:null));
   };
   if(failed)await goto(p,cfg.list);
   p.on("response",listen);
   try{
-    if(failed)await p.getByText(/^未通过(?:\s*\d+)?$/).filter({visible:true}).click();
+    if(failed)await visibleText(p,/^未通过(?:\s*\d+)?$/).click();
     else await goto(p,cfg.list);
     for(let i=0;i<80;i++){
       for(let n=0;n<(i?24:50)&&!pages[i];n++){
@@ -92,9 +105,11 @@ export async function socialList(p,k,{failed=false,target}={}){
         await p.waitForTimeout(200);
       }
       const part=await pages[i];
+      if(part?.error)throw part.error;
       if(!part)break;
       if(dy){
         if(part.from!==cursor||total!=null&&part.total!==total)break;
+        if(bookings&&!part.last&&String(part.cursor)===cursor)break;
         total=part.total;cursor=String(part.cursor);
       }else{
         if(part.from!==String(prev??0)||!Number.isSafeInteger(part.page)||
@@ -102,14 +117,14 @@ export async function socialList(p,k,{failed=false,target}={}){
         prev=part.page;
       }
       for(const a of part.rows){
-        if(!native(k,a.workId)||seen.has(a.workId))throw Error("作品编号缺失或重复，停止核对");
+        if(!native(k,a.workId)||seen.has(a.workId))fail("作品编号缺失或重复，停止核对");
         seen.add(a.workId);rows.push(a);
       }
-      if(part.last){last=!dy||rows.length===total;break;}
+      if(part.last){last=(!dy||rows.length===total)&&(!bookings||pages.length===i+1);break;}
       if(target&&seen.has(target))break;
       await p.waitForTimeout(250);
     }
-    if(!rows.length&&!last)throw Error(k+" 未取得有效作品列表");
+    if(!rows.length&&!last)fail(k+" 未取得有效作品列表");
     return {rows,complete:last};
   }finally{p.off("response",listen);}
 }
@@ -135,23 +150,23 @@ function mpTime(raw){
 }
 async function analysis(p,mp){
   if(mp){
-    const link=await p.getByText("内容分析",{exact:true}).locator("xpath=ancestor-or-self::a").first().getAttribute("href");
+    const link=await exactText(p,"内容分析").locator("xpath=ancestor-or-self::a").first().getAttribute("href");
     const url=new URL(link,mpHome);
-    if(url.origin!==new URL(mpHome).origin)throw Error("公众号分析入口异常");
+    check(url.origin===new URL(mpHome).origin,"公众号分析入口异常");
     await goto(p,url.href);
     await p.getByText(/已通知内容/).first().click();
   }else{
-    await p.getByText("数据看板",{exact:true}).first().click();
+    await exactText(p,"数据看板").first().click();
     await p.locator(".d-menu-item").filter({hasText:/^内容分析$/}).first().click();
-    const month=p.getByText(/^近30[日天]$/).filter({visible:true}).first();
-    if(await month.waitFor({timeout:4500}).then(()=>true,()=>false))await month.click();
-    await p.locator("table tbody tr, .d-table-tbody tr").filter({visible:true}).first().waitFor({timeout:10000});
+    const month=visibleText(p,/^近30[日天]$/).first();
+    if(await appears(month,4500))await month.click();
+    await visible(p,"table tbody tr, .d-table-tbody tr").first().waitFor({timeout:10000});
   }
   const out=[];
   let prior;
   for(let i=0;i<30;i++){
     await p.waitForTimeout(i?1600:2500);
-    const data=await p.evaluate(mp=>{
+    const {labels,rows}=await p.evaluate(mp=>{
       const headers=mp?"table.weui-desktop-table thead th":"table thead th, .d-table-thead th";
       const entries=mp?"table.weui-desktop-table tbody tr":"table tbody tr, .d-table-tbody tr";
       return {labels:[...document.querySelectorAll(headers)].map(h=>h.innerText),
@@ -160,18 +175,18 @@ async function analysis(p,mp){
           links:[...new Set([...tr.querySelectorAll("td:first-child a[href]")].map(e=>e.href))]
         }))};
     },mp);
-    const {labels,rows}=data;
     const current=JSON.stringify(rows);
     if(!rows.length||prior===current)break;
     prior=current;
     for(const {cells,links} of rows){
       const first=norm(cells[0]),metric=re=>count(cells[labels.findIndex(l=>re.test(l))]);
       const title=first.split(/(?:发表时间：|发布于\s*)?20\d\d[-/.年]\d\d?[-/.月]\d\d?/)[0].trim();
-      if(!title||!minute(first))continue;
+      const time=minute(first);
+      if(!title||!time)continue;
       const permanent=[...new Set(links.map(mpLink).filter(Boolean))];
-      out.push({title,time:minute(first),id:links[0]?.match(/\/(?:explore|discovery\/item)\/([a-f0-9]{24})\b/)?.[1],
+      out.push({title,time,id:links[0]?.match(/\/(?:explore|discovery\/item)\/([a-f0-9]{24})\b/)?.[1],
         link:permanent[0],conflict:permanent.length>1,
-        metrics:mp?{reads:metric(/阅读人数/),shares:metric(/分享人数/),follows:metric(/关注人数|新增关注|关注$/)}:
+        metrics:mp?{follows:metric(/新增关注/)}:
           {views:metric(/观看|播放|阅读/),likes:metric(/点赞/),follows:metric(/涨粉|转粉|新增关注/)}});
     }
     const next=mp?p.locator(".weui-desktop-pagination__nav a").filter({visible:true,hasText:/下一页/}).first():
@@ -182,60 +197,65 @@ async function analysis(p,mp){
   return out;
 }
 async function mpRecords(p){
-  const url=new URL(p.url());
-  if(url.origin!==new URL(mpHome).origin||!url.searchParams.get("token"))throw Error("请重新登录公众号");
+  const url=new URL(p.url()),token=url.searchParams.get("token");
+  if(url.origin!==new URL(mpHome).origin||!token)fail("请重新登录公众号");
   const rows=[];
   for(let i=0;i<35;i++){
     const u=new URL("/cgi-bin/appmsgpublish",mpHome);
-    u.search=new URLSearchParams({sub:"list",begin:i*10,count:10,token:url.searchParams.get("token"),lang:"zh_CN"});
+    u.search=new URLSearchParams({sub:"list",begin:i*10,count:10,token,lang:"zh_CN"});
     await goto(p,u.href);
     await p.locator(".publish_record_history").waitFor();
     await p.waitForTimeout(800);
-    const [size,part]=await p.locator(".publish_record_history .weui-desktop-mass__content").evaluateAll(list=>[list.length,list.flatMap(e=>
-      [...e.querySelectorAll("a.weui-desktop-mass-appmsg__title")].map(a=>({title:a.innerText,href:a.getAttribute("href"),
-        raw:e.querySelector(".weui-desktop-mass__time")?.innerText,status:e.querySelector(".weui-desktop-mass__status_text")?.innerText})))]);
+    const [size,part]=await p.locator(config("mp").broadcast).evaluateAll(list=>{
+      const title="a.weui-desktop-mass-appmsg__title";
+      return [list.length,list.flatMap(e=>[...e.querySelectorAll(title)].map(a=>{
+        // 从标题向上找只含这一篇的子块，整组共享指标不能分摊。
+        let box=a.parentElement;
+        while(box!==e&&box.parentElement.querySelectorAll(title).length===1)box=box.parentElement;
+        const value=q=>{
+          const nodes=box.querySelectorAll(q);
+          return box.querySelectorAll(title).length===1&&nodes.length===1?nodes[0].innerText:null;
+        };
+        return {title:a.innerText,href:a.getAttribute("href"),reads:value(".appmsg-view"),likes:value(".appmsg-like"),
+          raw:e.querySelector(".weui-desktop-mass__time")?.innerText,status:e.querySelector(".weui-desktop-mass__status_text")?.innerText};
+      }))];
+    });
     for(const a of part)rows.push({title:norm(a.title),link:mpLink(a.href),time:mpTime(a.raw),media:"photo",
-      temporary:/^https:\/\/mp\.weixin\.qq\.com\/s\?/.test(a.href)&&/[?&]tempkey=[^&]+/.test(a.href),
+      metrics:{reads:count(a.reads),likes:count(a.likes)},
+      temporary:/^https?:\/\/mp\.weixin\.qq\.com\/s\?/.test(a.href)&&/[?&]tempkey=[^&]+/.test(a.href),
       state:/^(已删除|已手动删除|已被删除|已由作者删除)$/.test(norm(a.status))?"deleted":/^(已发表|已群发|群发成功|已发送群发通知)$/.test(norm(a.status))?"published":"pending_verify"});
-    if(size<10)return rows;
+    if(size<10)return {rows,complete:true};
   }
-  return rows;
+  return {rows,complete:false};
 }
-export async function collect(keys){
-  const ctx=await launch(),output=[];
-  try{
-    for(const k of keys){
-      const result={platform:k,rows:[],analysis:[],gaps:[]};
-      let page;
-      try{
-        const target=await verifiedPage(ctx,k);
-        page=target.page;result.account=target.account;
-        if(k==="mp")result.rows=await mpRecords(page);
-        else{
-          const main=await socialList(page,k);
-          result.rows=main.rows;
-          if(!main.complete)result.gaps.push("作品列表未覆盖全部页");
-          if(k==="xhs"){
-            const failed=await socialList(page,k,{failed:true}).catch(()=>null);
-            if(failed)result.rows.push(...failed.rows);
-            if(!failed?.complete)result.gaps.push("未通过列表覆盖不足");
-          }
-        }
-        if(k!=="douyin"){
-          try{
-            if(k==="mp")await goto(page,mpHome);
-            result.analysis=await analysis(page,k==="mp");
-            if(!result.analysis.length)result.gaps.push("内容分析未读到可匹配的指标");
-            result.gaps.push("内容分析仅限后台可见时间范围");
-          }catch{result.gaps.push("内容分析未核实");}
-        }
-        const confirm=await verifiedPage(ctx,k,target.account);
-        await confirm.page.close();
-      }catch(e){
-        result.rows=[];result.analysis=[];result.gaps.push(e.handoff?.status==="needs_user"?"请先登录":"账号或列表未核实");
-      }finally{await page?.close();}
-      output.push(result);
-    }
-    return output;
-  }finally{await ctx.close();}
-}
+export const collect=keys=>withBrowser(async ctx=>{
+  const output=[];
+  for(const k of keys){
+    const result={platform:k,rows:[],analysis:[],gaps:[]};
+    let page;
+    try{
+      const target=await verifiedPage(ctx,k);
+      page=target.page;result.account=target.account;
+      Object.assign(result,k==="mp"?await mpRecords(page):await socialList(page,k));
+      if(k==="xhs"){
+        const failed=await socialList(page,k,{failed:true}).catch(()=>null);
+        if(failed)result.rows.push(...failed.rows);
+        result.complete&&=!!failed?.complete;
+      }
+      if(!result.complete)result.gaps.push("作品列表未覆盖全部页");
+      if(k!=="douyin"){
+        try{
+          if(k==="mp")await goto(page,mpHome);
+          result.analysis=await analysis(page,k==="mp");
+          if(!result.analysis.length)result.gaps.push("内容分析未读到可匹配的指标");
+          result.gaps.push("内容分析仅限后台可见时间范围");
+        }catch{result.gaps.push("内容分析未核实");}
+      }
+      await verifiedPage(ctx,k,target.account,false);
+    }catch(e){
+      result.complete=false;result.rows=[];result.analysis=[];result.gaps.push(e.handoff?.status==="needs_user"?"请先登录":"账号或列表未核实");
+    }finally{await page?.close();}
+    output.push(result);
+  }
+  return output;
+});

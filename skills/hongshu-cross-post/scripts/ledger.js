@@ -1,58 +1,85 @@
 import path from "node:path";
 import {homedir} from "node:os";
-import {mkdir,readdir,readFile,writeFile,lstat,rename} from "node:fs/promises";
+import {readdir,readFile,lstat} from "node:fs/promises";
 import {randomUUID} from "node:crypto";
-import {digest} from "./material.js";
-import {home,slot} from "./runtime.js";
-import {read,save} from "./control.js";
+import {privateDir,replaceFile,createFile,absent,loadJson,home,slot} from "./runtime.js";
+import {groupSettings,registry,read,save,digest,flags,taskOf,ledger,batchFiles,fail,check} from "./control.js";
 import {withLease} from "./lease.js";
-import {groupSettings,profiles} from "./profile.js";
-import {collect,cst,norm,native} from "./collect.js";
+import {cst,norm,native,minute} from "./platforms.js";
 
 export const analytics=path.join(home,"analytics");
 const platforms={douyin:"抖音",xhs:"小红书",mp:"公众号"};
-const fields=["views","likes","reads","shares","follows"];
-const labels=["播放/观看","点赞","阅读人数","分享人数","新增关注"];
+const fields=["views","likes","reads","follows"];
+export const age=a=>(Date.parse(cst().slice(0,10))-Date.parse(a.time.slice(0,10)))/86400000;
+export const values=a=>[a.metrics[a.platform==="mp"?"reads":"views"],a.metrics.likes,a.metrics.follows];
+export function totals(rows){
+  const live=rows.filter(a=>a.state==="published"&&a.lifecycle!=="pending_delete");
+  return [live.length,...[0,1,2].map(i=>live.reduce((sum,a)=>{
+    const n=values(a)[i];
+    return n==null?sum:(sum??0)+n;
+  },live.length?null:0))];
+}
+const marked=a=>["watch","pending_delete"].includes(a.lifecycle);
 const key=a=>JSON.stringify([a.platform,a.account,a.workId||a.link]);
-const group=(list,fn)=>list.reduce((m,r)=>{const k=fn(r);if(!m.has(k))m.set(k,[]);m.get(k).push(r);return m;},new Map());
+function group(list,fn){
+  const rows=new Map();
+  for(const r of list){
+    const k=fn(r);
+    if(!rows.has(k))rows.set(k,[]);
+    rows.get(k).push(r);
+  }
+  return rows;
+}
 const named=a=>JSON.stringify([a.title,a.time.slice(0,10)]);
 function joinMetrics(row,rows,analysis){
   const mp=row.platform==="mp",id=mp?row.link:row.workId;
-  const same=analysis.filter(a=>named(a)===named(row));
+  const same=a=>named(a)===named(row);
   const linked=analysis.filter(a=>mp?a.link===id:a.id===id);
-  const match=linked.length?linked:same;
+  const match=linked.length?linked:analysis.filter(same);
   if(!match.length)return {};
   const src=match[0],other=mp?src.link:src.id;
-  if(match.length!==1||src.conflict||other&&other!==id||named(src)!==named(row)||
-     !other&&(rows.filter(a=>named(a)===named(row)).length!==1||!mp&&src.time!==row.time))
+  if(match.length!==1||src.conflict||other&&other!==id||!same(src)&&!(mp&&other===id&&src.time.slice(0,10)===row.time.slice(0,10))||
+     !other&&(rows.filter(same).length!==1||!mp&&src.time!==row.time))
     return {pending:true};
   return {metrics:src.metrics};
 }
-export function reconcile(old,runs,id,media="both",names=[]){
+export function reconcile(old,runs,id,media="both",names=[],rules={}){
   const previous=new Map((old?.rows||[]).map(a=>[key(a),a])),pending=[],gaps=[];
-  for(const {platform:k,account,rows,analysis=[],gaps:issues=[]} of runs){
+  check(previous.size===(old?.rows.length||0),"台账身份重复，待核实");
+  const changes=[];
+  for(const {platform:k,account,rows,analysis=[],complete,gaps:issues=[]} of runs){
     gaps.push(...issues.map(s=>platforms[k]+" · "+s));
     const mp=k==="mp",byId=group(rows,a=>mp?a.link:a.workId);
     let unlinked=0;
     for(const raw of rows){
-      if(media!=="both"&&raw.media!==media)continue;
-      const a={...raw,platform:k,account,seen:id},reason=msg=>pending.push({platform:k,account,title:a.title,time:a.time,state:"pending_verify",reason:msg});
+      const a={...raw,platform:k,account,seen:id},reason=msg=>pending.push({platform:k,account,media:a.media,title:a.title,time:a.time,state:"pending_verify",reason:msg});
       if(!a.time||!account||a.media==="unknown"||a.state==="pending_verify"){reason(a.media==="unknown"?"体裁未核实":"时间或状态不明");continue;}
       let identity=mp?a.link:a.workId;
-      const same=b=>b.platform===k&&b.account===account&&b.title===a.title&&b.time===a.time;
-      const matches=[...previous.values()].filter(b=>same(b)||mp&&b.platform===k&&b.account===account&&named(b)===named(a)&&
-        (a.time.length===10||b.time.length===10));
       if(mp&&a.state==="deleted"&&!identity){
+        const same=b=>named(a)===named(b),namedRows=rows.filter(same);
+        // 本轮已由唯一永久链接确认在架的同名稿，不能拿来核销临时链接旧稿。
+        const matches=[...previous.values()].filter(b=>b.platform===k&&b.account===account&&same(b)&&
+          (a.time===b.time||a.time.length===10||b.time.length===10)&&
+          !(byId.get(b.link)?.length===1&&namedRows.some(r=>r.link===b.link&&r.state==="published")));
         if(!matches.length){unlinked++;continue;}
-        if(a.temporary&&matches.length===1&&rows.filter(x=>named(x)===named(a)).length===1&&
-          !analysis.some(b=>named(b)===named(a)&&b.link&&b.link!==matches[0].link))identity=a.link=matches[0].link;
+        if(a.temporary&&matches.length===1&&!byId.has(matches[0].link)&&namedRows.length===1&&
+          !analysis.some(b=>same(b)&&b.link&&b.link!==matches[0].link))identity=a.link=matches[0].link;
       }
-      if((mp?!identity:!native(k,identity))||byId.get(identity)?.length>1||mp&&matches.some(b=>b.link!==identity)){reason("编号或链接缺失、冲突");continue;}
-      if(mp&&rows.filter(b=>named(a)===named(b)&&b.time===a.time).length>1){reason("同名同时间存在多条发表记录");continue;}
+      if((mp?!identity:!native(k,identity))||byId.get(identity)?.length>1){reason("编号或链接缺失、冲突");continue;}
       const before=previous.get(key(a));
       if(mp&&before&&a.time.length===10&&before.time.startsWith(a.time))a.time=before.time;
-      if(before&&(before.time!==a.time&&before.state!=="scheduled"||before.title!==a.title&&(mp||before.time!==a.time)||before.media!==a.media||before.state==="deleted"&&a.state!=="deleted")){
+      if(before&&(before.time!==a.time&&(mp||before.state!=="scheduled"||before.title!==a.title)||before.media!==a.media||before.state==="deleted"&&a.state!=="deleted")){
         reason("同编号内容、时间或状态冲突");continue;
+      }
+      a.lifecycle=before?.lifecycle??null;
+      if(a.state==="deleted"){
+        if(!before)continue;
+        if(before.state==="deleted"){
+          if(mp)previous.set(key(a),{...before,seen:id,lifecycle:null});
+          continue;
+        }
+        if(!mp){reason("删除状态待核实");continue;}
+        a.lifecycle=null;changes.push(key(a));
       }
       if(k==="douyin"&&!a.title&&a.caption){
         if(before?.localTitle)a.localTitle=before.localTitle;
@@ -63,120 +90,140 @@ export function reconcile(old,runs,id,media="both",names=[]){
       const match=k==="douyin"||a.state!=="published"?{}:joinMetrics(a,rows,analysis);
       if(match.pending){reason("内容分析同名或链接冲突");if(mp)continue;}
       const latest={...a.metrics};
-      for(const [field,v] of Object.entries(match.metrics||{}))if(v!=null&&latest[field]==null)latest[field]=v;
-      const known=mp?["reads","shares","follows"]:["views","likes","follows"];
+      for(const [field,v] of Object.entries(match.metrics||{}))if(v!=null)latest[field]??=v;
+      const known=mp?["reads","likes","follows"]:["views","likes","follows"];
       a.missing=known.filter(f=>latest[f]==null);
       a.metrics=Object.fromEntries(known.map(f=>[f,latest[f]??before?.metrics[f]??null]));
       previous.set(key(a),a);
+    }
+    // 全量覆盖才能按编号消失核销，公众号必须有明确删除记录。
+    if(!mp&&complete&&rows.every(a=>native(k,a.workId))&&byId.size===rows.length)for(const a of previous.values()){
+      if(a.account===account&&a.platform===k&&marked(a)&&native(k,a.workId)&&!byId.has(a.workId)&&
+        !(a.time.slice(0,7)<rules.startMonth)){
+        changes.push(key(a));
+        previous.set(key(a),{...a,state:"deleted",lifecycle:null,seen:id});
+      }
     }
     if(unlinked)gaps.push("公众号历史已删除且无本机对应项 "+unlinked+" 条，未入账");
   }
   const rows=[...previous.values()].sort((a,b)=>b.time.localeCompare(a.time));
   const missed=rows.filter(a=>a.seen!==id).length;
   if(missed)gaps.push("本次未更新 "+missed+" 条，保留上次值");
-  return {slot,id,observedAt:cst(),media,rows,pending,gaps};
+  return {slot,id,observedAt:cst(),media:"both",rows,pending,gaps,changes};
 }
 async function localNames(){
+  const times=new Map((await ledger()).filter(a=>a.platform==="douyin"&&a.media==="photo"&&a.state==="receipt"&&
+    !a.scheduleAt&&a.approval&&a.time).map(a=>[a.approval,[a.account,minute(a.time)]]));
   const dir=path.join(home,"batches"),result=[];
-  for(const sub of await readdir(dir).catch(e=>{if(e.code==="ENOENT")return [];throw e;})){
+  for(const sub of await readdir(dir).catch(absent)||[]){
     if(!/^[0-9a-f]{24}$/.test(sub))continue;
-    const plan=await read(path.join(dir,sub,"plan.json")).catch(()=>null);
+    const plan=await read(batchFiles(sub).plan).catch(()=>null);
     for(const a of plan?.rows||[]){
-      const x=a.execution?.tasks?.[0];
-      if(a.platform==="douyin"&&a.at&&a.type==="photo"&&!x?.t.includeTitle&&x?.assets.title)
-        result.push({time:a.at,account:a.account,title:norm(x.assets.title),prefix:norm(x.assets.body).slice(0,60)});
+      if(a.platform!=="douyin"||a.type!=="photo")continue;
+      const x=taskOf(a),receipt=times.get(x.approval),time=a.at||(receipt?.[0]===a.account&&receipt[1]);
+      if(time&&!x.t?.includeTitle&&x.assets?.title)
+        result.push({time,account:a.account,title:norm(x.assets.title),prefix:norm(x.assets.body).slice(0,60)});
     }
   }
   return result;
 }
-const title=a=>a.title||a.localTitle||a.caption?.slice(0,36)||"（无标题）";
+export const title=a=>a.title||a.localTitle||a.caption?.slice(0,36)||"（无标题）";
 const escape=s=>String(s??"").replace(/[\r\n|<>&\[\]`\\]/g,c=>"&#"+c.charCodeAt(0)+";");
-const state={published:"已发布",scheduled:"预约",failed:"未通过",deleted:"已删除",protected:"保护或待核实"};
+export const status=a=>({watch:"待观察",pending_delete:"待删"}[a.lifecycle]||
+  {published:"已发布",scheduled:"预约",failed:"未通过",deleted:"已删除",protected:"保护或待核实"}[a.state]);
 export function render(data){
-  const lines=["# 发布数据记录","","采集时间（北京时间） "+data.observedAt+" · "+data.id,"","## 覆盖与缺口",...data.gaps.map(g=>"- "+escape(g)),
-    "空白表示未知。缺失列若保留上次值会标注，累计指标只取最新可核实值。",""];
+  const lines=["# 发布数据记录",data.observedAt+" · 北京时间","缺失保留前值或留空，汇总只加已知值。",...data.gaps];
   for(const [name,rows] of group(data.rows,a=>platforms[a.platform]+" · "+a.time.slice(0,7)+" · "+escape(a.account))){
-    const posts=rows.filter(a=>a.state==="published"),totals=fields.map((f,i)=>{
-      const valid=posts.filter(a=>a.metrics[f]!=null&&a.seen===data.id&&!a.missing?.includes(f));
-      return valid.length?labels[i]+" "+valid.reduce((n,a)=>n+a.metrics[f],0)+"（"+valid.length+" 篇）":"";
-    }).filter(Boolean);
-    lines.push("## "+name,"","已发布 "+posts.length+" 篇 · "+totals.join(" · "),"","|时间|体裁|标题|状态|"+labels.join("|")+"|缺口|编号或链接|","|---|---|---|---|---|---|---|---|---|---|---|");
-    for(const a of rows)lines.push("|"+[a.time,a.media==="video"?"视频":"图文",title(a),state[a.state],...fields.map(f=>a.metrics[f]),
-      a.seen!==data.id?"本轮未覆盖":a.missing?.map(f=>labels[fields.indexOf(f)]).join("、"),a.workId||a.link].map(escape).join("|")+"|");
-    lines.push("");
+    lines.push("","## "+name,"在架 / 播放或阅读 / 点赞 / 转粉　"+totals(rows).join(" / "),"",
+      "|日期|作品|播放／阅读|点赞|转粉|状态|缺口|编号或链接|","|---|---|---|---|---|---|---|---|");
+    for(const a of rows)lines.push("|"+[a.time,title(a),...values(a),status(a),
+      a.seen!==data.id?"未刷新":a.missing?.join(" "),a.workId||a.link].map(escape).join("|")+"|");
   }
-  lines.push("## 待核实",...data.pending.map(a=>"- "+[platforms[a.platform],a.time,a.title,a.reason].map(escape).join(" · ")));
+  lines.push("","## 待核实",...data.pending.map(a=>"- "+[a.platform,a.time,a.title,a.reason].map(escape).join(" · ")));
   return lines.join("\n")+"\n";
 }
-export function validateOutput(out){
+export async function validateOutput(out){
+  if(out?.format==="feishu")return (await import("./feishu.js")).validate(out);
   if(!out||typeof out!=="object"||!["md","csv","external"].includes(out.format)||Object.keys(out).some(k=>!["format","dir"].includes(k))||
-    out.dir!=null&&(typeof out.dir!=="string"||!path.isAbsolute(out.dir)))throw Error("数据去向需指定 md、csv 或 external，可选绝对目录 dir");
+    out.dir!=null&&(typeof out.dir!=="string"||!path.isAbsolute(out.dir)))fail("数据去向需指定 md、csv 或 external，可选绝对目录 dir");
 }
 function csv(data){
-  const rows=[["platform","account","workId","link","time","media","title","state",...fields,"observed","missing"]];
-  for(const a of data.rows)rows.push([a.platform,a.account,a.workId,a.link,a.time,a.media,title(a),a.state,...fields.map(f=>a.metrics[f]),a.seen===data.id,a.missing?.join(" ")]);
+  const rows=[["platform","account","workId","link","time","media","title","state","lifecycle",...fields,"observed","missing"]];
+  for(const a of data.rows)rows.push([a.platform,a.account,a.workId,a.link,a.time,a.media,title(a),a.state,a.lifecycle,...fields.map(f=>a.metrics[f]),a.seen===data.id,a.missing?.join(" ")]);
   return "\ufeff"+rows.map(row=>row.map(v=>{
     const s=String(v??"");return '"'+(/^\s*[=+@-]|^\d{15,}$/.test(s)?"'":"")+s.replaceAll('"','""')+'"';
   }).join(",")).join("\r\n")+"\r\n";
 }
-async function atomic(file,text){
-  const temp=file+"."+randomUUID()+".tmp";
-  await writeFile(temp,text,{flag:"wx",mode:0o600});await rename(temp,file);
-}
+const atomic=(file,text)=>replaceFile(file,tmp=>createFile(tmp,text));
 export async function writeLedger(data,dir=analytics){
   await atomic(path.join(dir,"ledger.json"),JSON.stringify(data)+"\n");
 }
 export async function output(data,out,name,dir=analytics){
-  validateOutput(out);
   const folder=out.dir||(out.format==="external"?path.join(dir,"export"):path.join(homedir(),"Desktop"));
   const stem=path.join(folder,"发布数据记录"+(name?"-"+name:""));
-  await mkdir(folder,{recursive:true,mode:0o700});
-  const files=[];
+  await privateDir(folder);
+  const files=[],registry=path.join(dir,"exports.json");
   for(const ext of out.format==="external"?["csv","json"]:[out.format]){
-    const file=stem+"."+ext,prior=await read(path.join(dir,"exports.json"))||{};
-    const info=await lstat(file).catch(e=>{if(e.code!=="ENOENT")throw e;});
+    const file=stem+"."+ext,prior=await read(registry)||{};
+    const info=await lstat(file).catch(absent);
     const text=ext==="md"?render(data):ext==="csv"?csv(data):JSON.stringify(data)+"\n";
     if(info){
-      if(!info.isFile()||prior[file]!==digest(await readFile(file,"utf8")))throw Error("同名文件未登记或已修改，请指定其他目录");
+      if(!info.isFile()||prior[file]!==digest(await readFile(file,"utf8")))fail("同名文件未登记或已修改，请指定其他目录");
       await atomic(file,text);
-    }else await writeFile(file,text,{flag:"wx",mode:0o600});
-    await save(path.join(dir,"exports.json"),{...prior,[file]:digest(text)});files.push(file);
+    }else await createFile(file,text);
+    await save(registry,{...prior,[file]:digest(text)});files.push(file);
   }
   return files;
 }
-export function flags(args,names){
-  const out={};
-  for(let i=0;i<args.length;i+=2){
-    const k=args[i].slice(2),v=args[i+1];
-    if(!args[i].startsWith("--")||!names.includes(k)||Object.hasOwn(out,k)||!v||v.startsWith("--"))throw Error("参数缺失、重复或不支持 "+args[i]);
-    out[k]=v;
-  }
-  return out;
-}
 export async function stats([op,...args],dir=analytics){
   const opts=flags(args,["platform","media","output"]),g=await groupSettings();
-  const out=opts.output==="desktop"?{format:"md"}:opts.output?JSON.parse(await readFile(opts.output,"utf8")):g.output;
-  if(!["collect","export"].includes(op))throw Error("stats collect | export");
+  if(g.management==="external")fail("本组数据由外部流程管理，未运行内置统计");
+  check(["collect","export"].includes(op),"stats collect | export");
+  const out=opts.output&&opts.output!=="desktop"?await loadJson(opts.output):opts.output?{format:"md"}:g.output;
   if(!out)return {needs_destination:true,message:"想把数据记在哪里？未指定时用桌面 Markdown 台账。"};
-  validateOutput(out);
-  const configured=g.platforms?.filter(k=>Object.hasOwn(platforms,k));
+  await validateOutput(out);
+  const cloud=out.format==="feishu";
+  check(!cloud||!opts.output,"请先用 config set 确认飞书目标");
+  const configured=cloud?Object.keys(out.targets):g.platforms?.filter(k=>Object.hasOwn(platforms,k));
   const keys=opts.platform?.split(",")||(configured?.length?configured:Object.keys(platforms));
-  const media=opts.media||g.media||"both";
-  if(!keys.length||keys.some(k=>!Object.hasOwn(platforms,k))||!["both","video","photo"].includes(media))throw Error("数据仅支持 douyin,xhs,mp 和 both、photo、video");
+  const scope=g.stats?.media||g.media||"both",media=opts.media||scope;
+  check(!cloud||media===scope,"飞书体裁与配置不符，请单独导出本地");
+  if(!keys.length||keys.some(k=>!Object.hasOwn(platforms,k))||!["both","video","photo"].includes(media))fail("数据仅支持 douyin,xhs,mp 和 both、photo、video");
   return withLease("profile",async()=>{
+    const {savedRules,qualified,autoList}=await import("./clean.js"),rules=savedRules(g);
     let data=await read(path.join(dir,"ledger.json"));
+    if(data)check(data.slot===slot,"台账归属不符");
     if(op==="collect"){
       const id=randomUUID();
-      await mkdir(path.join(dir,"snapshots"),{recursive:true,mode:0o700});
+      await privateDir(path.join(dir,"snapshots"));
       await save(path.join(dir,"current.json"),{id});
-      const runs=await collect([...new Set(keys)]);
-      data=reconcile(data,runs,id,media,keys.includes("douyin")?await localNames():[]);
+      const runs=await (await import("./collect.js")).collect([...new Set(keys)]);
+      data=reconcile(data,runs,id,media,keys.includes("douyin")?await localNames():[],rules);
+      data.covered=runs.filter(r=>r.account&&r.complete).map(r=>r.platform);
+      for(const a of data.rows)if(a.seen===id&&a.lifecycle&&qualified(a,rules)){
+        a.lifecycle=null;data.changes.push(key(a));
+      }
       await save(path.join(dir,"snapshots",id+".json"),data,{exclusive:true});
       await writeLedger(data,dir);
     }
-    if(!data||data.slot!==slot)throw Error("本组尚无台账");
-    const files=await output(data,out,Object.keys(await profiles(["list"])).length>1?g.name:"",dir);
-    return {id:data.id,slot,media:data.media,files,gaps:data.gaps,pending:data.pending.length,
-      counts:Object.fromEntries([...group(data.rows.filter(a=>a.seen===data.id),a=>[a.platform,a.media,a.state].join("-"))].map(([k,v])=>[k,v.length]))};
+    if(!data||data.slot!==slot)fail("本组尚无台账");
+    if(cloud)check((await read(path.join(dir,"current.json")))?.id===data.id,"请先完成本组采集");
+    const included=a=>keys.includes(a.platform)&&(media==="both"||a.media===media)&&
+      !(a.time.slice(0,7)<g.startMonth)&&age(a)>=(g.stats?.minAgeDays??0);
+    const rows=data.rows.filter(included);
+    const view={slot,id:data.id,observedAt:data.observedAt,media,rows,gaps:data.gaps,
+      pending:data.pending.filter(a=>keys.includes(a.platform)&&(!a.time||!a.media||included(a)))};
+    const active=keys.filter(k=>data.covered?.includes(k));
+    const summary=Object.fromEntries([...group(rows,a=>a.platform)].map(([k,list])=>[k,totals(list)]));
+    const candidates=op==="collect"&&rules.autoListOnStats?autoList(data,active,rules):undefined;
+    const recent=rows.filter(a=>a.seen===data.id&&!a.lifecycle&&age(a)<=7&&qualified(a,rules));
+    const groups=await registry();
+    if(cloud)check(active.length&&keys.every(k=>active.includes(k))&&digest(groups[slot].output)===digest(out)&&
+      groups[slot].management!=="external","目标已变更或覆盖不足，已保留本机台账，飞书未同步");
+    const files=cloud?await (await import("./feishu.js")).sync(out,view,active,groups[slot].accounts,g.startMonth):
+      await output(view,out,Object.keys(groups).length>1?g.name:"",dir);
+    return {id:data.id,slot,media,files,gaps:data.gaps,pending:data.pending.length,summary,candidates,changes:op==="collect"?
+      data.rows.filter(a=>data.changes.includes(key(a))).map(a=>({platform:a.platform,id:a.workId||a.link,status:status(a)})):[],recent,
+      counts:Object.fromEntries([...group(rows.filter(a=>a.seen===data.id),a=>[a.platform,a.media,a.state].join("-"))].map(([k,v])=>[k,v.length]))};
   });
 }

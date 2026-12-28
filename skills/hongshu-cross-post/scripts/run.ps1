@@ -9,9 +9,9 @@ $systemNode = Get-Command node.exe -ErrorAction SilentlyContinue
 if ($systemNode) { $candidates += $systemNode.Source }
 foreach ($nodePath in $candidates) {
   if (Test-Path -LiteralPath $nodePath -PathType Leaf) {
-    & $nodePath -e 'process.exit(parseInt(process.versions.node)>=20 && require("node:fs").existsSync(require("node:path").join(require("node:path").dirname(process.execPath),"node_modules/npm/bin/npm-cli.js")) ? 0 : 1)'
+    if ($args[0] -eq "setup" -and !(Test-Path -LiteralPath (Join-Path (Split-Path $nodePath) "node_modules/npm/bin/npm-cli.js") -PathType Leaf)) { continue }
+    & $nodePath -e 'process.exit(parseInt(process.versions.node)>=20 ? 0 : 1)'
     if ($LASTEXITCODE -eq 0) {
-      if ($args.Count -eq 2 -and $args[0] -eq "env" -and $args[1] -eq "status") { & $nodePath "$PSScriptRoot/environment.js"; exit $LASTEXITCODE }
       & $nodePath "$PSScriptRoot/publish.js" @args; exit $LASTEXITCODE }
   }
 }
@@ -20,4 +20,4 @@ if ($args.Count -gt 0 -and $args[0] -eq "env") {
   $chrome = $roots | Where-Object { $_ } | ForEach-Object { Join-Path $_ 'Google/Chrome/Application/chrome.exe' } | Where-Object {Test-Path -LiteralPath $_}
   if (!$chrome) { Write-Output 'Chrome: https://www.google.cn/chrome/' } else { Write-Output "Chrome: $chrome" }
 }
-throw "Install Node.js LTS with npm, then continue."
+throw "Install Node.js LTS (20+, npm needed for setup)."

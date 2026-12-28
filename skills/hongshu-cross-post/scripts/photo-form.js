@@ -1,21 +1,19 @@
+import {fail,check} from "./control.js";
+import {musicRequest} from "./config.js";
 import {readFile} from "node:fs/promises";
-import {topics,douyinBody} from "./editor.js";
-import {compareImages} from "./evidence.js";
+import {topics,douyinBody,xhsBody,typeRichText} from "./editor.js";
+import {compareImages,thumbnail} from "./evidence.js";
 import {originalSwitch} from "./original.js";
-import {config} from "./platforms.js";
-import {readText,displayText} from "./page.js";
+import {fitPhotoPage} from "./account.js";
+import {config,actualTitle} from "./platforms.js";
+import {editorStep,enterEditor,editorOrigin,exactButton,appears,readText,displayText,goto,exactText,waitHidden,waitAttached} from "./page.js";
 
 const fields={
   douyin:{title:'input[placeholder="添加作品标题"]',body:douyinBody,thumb:'[class^="img-"] > img',file:'input[multiple][type=file][accept*="image/png"]'},
-  xhs:{title:'input[placeholder*="填写标题"]',body:'.tiptap[contenteditable=true]',thumb:'.format-img .img.preview',file:'input.upload-input[multiple][type=file]'},
+  xhs:{title:'input[placeholder*="填写标题"]',body:xhsBody,thumb:'.format-img .img.preview',file:'input.upload-input[multiple][type=file]'},
   mp:{title:'.title-editor__input .ProseMirror',body:'.share-text__input .ProseMirror',thumb:'.image-selector__bottom-list-item',file:'.js_upload_btn_container input[type=file][multiple][accept*="image/bmp"]'}
 };
-export function actualTitle(t,m){return t.platform==="douyin"?(t.includeTitle?m.title:""):m.title;}
 const coreLines=s=>String(s).replace(/[\u200b\ufeff]/g,"").split(/\r?\n/).map(displayText).filter(Boolean);
-async function typeParagraphs(p,ed,text){
-  await ed.fill("");await ed.focus();
-  for(const [i,line] of text.split("\n").entries()){if(i)await ed.press("Enter");if(line)await p.keyboard.insertText(line);}
-}
 function mpImages({selector,count,diagnose}){
   const visible=e=>{
     const rect=e.getBoundingClientRect(),style=getComputedStyle(e);
@@ -35,49 +33,47 @@ function mpImages({selector,count,diagnose}){
 export async function checkImages(p,k,m,stage="上传后核对"){
   const selector=fields[k].thumb,nodes=p.locator(selector),count=m.photos.length;
   try{
-    await nodes.nth(count-1).waitFor({state:"attached",timeout:40000});
-    if(await nodes.count()!==count)throw Error("页面图片张数与清单不同");
+    await waitAttached(nodes.nth(count-1),40000);
+    check(await nodes.count()===count,"页面图片张数与清单不同");
     if(k==="mp")await p.waitForFunction(mpImages,{selector,count},{polling:500,timeout:60000});
   }catch(e){
     if(k!=="mp" || e.name!=="TimeoutError")throw e;
     const s=await p.evaluate(mpImages,{selector,count,diagnose:true}).catch(()=>null);
-    throw Error("公众号图文 · "+stage+"超时，已就绪 "+(s?.ready??"未知")+"/"+count+"，封面"+(s?.cover??"未知")+"，可见加载提示"+(!s?"未知":s.loading?"有":"无")+(stage==="草稿重开核对"?"，已点击保存，仅可续查":"，尚未点击保存"));
+    fail("公众号图文 · "+stage+"超时，已就绪 "+(s?.ready??"未知")+"/"+count+"，封面"+(s?.cover??"未知")+"，可见加载提示"+(!s?"未知":s.loading?"有":"无")+(stage==="草稿重开核对"?"，已点击保存，仅可续查":"，尚未点击保存"));
   }
   const uris=await nodes.evaluateAll(es=>es.map(e=>e.currentSrc||e.src||getComputedStyle(e).backgroundImage.match(/^url\(["']?(.+?)["']?\)$/)?.[1]));
   const thumbs=[],crops=[];
-  for(const uri of uris){
-    if(!uri)throw Error("有一张预览未生成");
-    let bytes;const index=thumbs.length;let crop=null;
-    if(/^(blob:|data:image\/)/.test(uri)){
-      bytes=await p.evaluate(async u=>{const b=await (await fetch(u)).blob();return await new Promise((ok,fail)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(",")[1]);r.onerror=fail;r.readAsDataURL(b);});},uri);
-    }else{
-      const u=new URL(uri,p.url());
-      if(u.protocol!=="https:")throw Error("预览图地址无效");
-      const r=await p.request.get(u.href,{timeout:15000}).catch(()=>null);
-      if(r?.ok()&&/^image\//.test(r.headers()["content-type"]||""))bytes=(await r.body()).toString("base64");
-      else{
-        const n=nodes.nth(index);await n.scrollIntoViewIfNeeded();
-        const b=await n.boundingBox();crop={width:b.width,height:b.height};
-        bytes=(await n.screenshot({scale:"css",animations:"disabled"})).toString("base64");
-      }
+  for(const [index,uri] of uris.entries()){
+    check(uri,"有一张预览未生成");
+    const node=nodes.nth(index);
+    let bytes=await thumbnail(p,node,uri),crop=null;
+    if(!bytes){
+      await node.scrollIntoViewIfNeeded();
+      const {width,height}=await node.boundingBox();
+      crop={width,height};
+      bytes=(await node.screenshot({scale:"css",animations:"disabled"})).toString("base64");
     }
     thumbs.push(bytes);crops.push(crop);
   }
-  const originals=await Promise.all(m.photos.map(async f=>(await readFile(f.file)).toString("base64")));
+  const originals=await Promise.all(m.photos.map(f=>readFile(f.file,"base64")));
   const scores=await p.evaluate(compareImages,{mode:"batch",originals,thumbs,crops});
-  if(scores.some((r,i)=>r[i]>.12||r.some((s,j)=>i!==j&&m.photos[i].sha256!==m.photos[j].sha256&&s<=r[i])))throw Error("官网预览与原图逐页比对失败："+JSON.stringify(scores.map(r=>r.map(s=>+s.toFixed(3)))));
+  if(scores.some((r,i)=>r[i]>.12||r.some((s,j)=>i!==j&&m.photos[i].sha256!==m.photos[j].sha256&&s<=r[i])))fail("官网预览与原图逐页比对失败："+JSON.stringify(scores.map(r=>r.map(s=>+s.toFixed(3)))));
   return {count:scores.length,distances:scores.map((r,i)=>+r[i].toFixed(4))};
 }
-function musicRequest(value) {
-  if (value == null || value === "") return null;
-  const spec = typeof value === "string" ? {title:value} : value;
-  if (typeof spec.title !== "string" || !spec.title.trim()) throw Error("请填写要使用的歌名");
-  const {duration, artist, source="search"} = spec;
-  if (!["search","favorites"].includes(source) ||
-      (duration != null && (typeof duration !== "string" || !/^\d{2}:[0-5]\d$/.test(duration))) ||
-      (artist != null && (typeof artist !== "string" || !artist.trim())))
-    throw Error("请核对配乐来源、歌手与 mm:ss 格式的时长");
-  return {title:spec.title.trim(), source, duration, artist:artist?.trim()};
+export function chooseMusic(rows,m,complete){
+  if(!complete&&(!m.artist||!m.duration))fail("音乐列表不完整，无法确认唯一版本");
+  const named=rows.filter(r=>r.title===m.title);
+  if(named.some(r=>!r.artist||!/^\d\d:[0-5]\d$/.test(r.duration)))fail("配乐作者或时长无法核实");
+  const candidates=named.filter(r=>(!m.artist||r.artist===m.artist)&&!m.exclude.includes(r.duration));
+  if(!m.artist&&new Set(candidates.map(r=>r.artist)).size>1)fail("同名音乐作者不唯一");
+  for(const d of m.duration?[m.duration,...m.fallback]:[null]){
+    const hits=candidates.filter(r=>!d||r.duration===d);
+    if(hits.length>1)fail("音乐版本不唯一");
+    if(hits.length===1)return hits[0];
+    check(complete,"当前音乐列表不完整，不能判定版本缺失");
+  }
+  if(m.onMissing==="silent")return null;
+  fail("当前来源没有允许的配乐版本，请核对");
 }
 function musicField(p) {
   return p.locator('[class^="content-child-"]').filter({
@@ -85,103 +81,180 @@ function musicField(p) {
   });
 }
 function declarationField(p) {
-  return p.locator("section").filter({has:p.getByText("自主声明",{exact:true})}).locator('[class^="selectBox-"]');
+  return p.locator("section").filter({has:exactText(p,"自主声明")}).locator('[class^="selectBox-"]');
 }
-export async function photoStep(name, action, prefix="抖音图文") {
-  try { return await action(); }
-  catch (error) { throw new Error(`${prefix} · ${name}：${error.message}`, {cause:error}); }
-}
-async function selectMusic(p,request) {
+export async function selectMusic(p,request) {
   const field=musicField(p);
   await field.locator('span[class^="action-"]').click();
-  const sheet=p.locator(".semi-sidesheet:visible").filter({has:p.getByPlaceholder("搜索音乐",{exact:true})});
-  if(request.source==="favorites"){
-    const tab=sheet.getByRole("tab",{name:"收藏",exact:true});
-    await tab.click();
-    if(await tab.getAttribute("aria-selected")!=="true")throw Error("音乐收藏页签未选中");
+  const box=p.getByPlaceholder("搜索音乐",{exact:true});
+  const sheet=p.locator(".semi-sidesheet:visible").filter({has:box});
+  const favorites=request.source==="favorites";
+  const tab=sheet.getByRole("tab",{name:"收藏",exact:true}),search=sheet.locator(box);
+  const control=favorites?tab:search;
+  const container='[class^="music-collection-container-"]',card='[class^="card-wrapper-"]';
+  const last=/^(?:没有更多了?|已加载全部|暂无音乐|暂无搜索结果|已到底了?)$/;
+  if(favorites){
+    if(await tab.getAttribute("aria-selected")!=="true")await tab.click();
   }else{
-    const search=sheet.getByPlaceholder("搜索音乐",{exact:true});
-    await search.fill(request.title);
-    await search.press("Enter");
-    await sheet.getByRole("tab",{name:"收藏",exact:true}).waitFor({state:"hidden"});
+    await search.fill(request.title);await search.press("Enter");
+    await waitHidden(tab,6500);
   }
-  const results=sheet.locator('[class^="music-collection-container-"]:visible');
-  let rows=results.locator('[class^="card-wrapper-"]:visible').filter({has:p.locator('[class^="song-name-"]').and(p.getByText(request.title,{exact:true}))});
-  if(request.duration)rows=rows.filter({has:p.locator(".song-duration").and(p.getByText(request.duration,{exact:true}))});
-  if(request.artist)rows=rows.filter({has:p.locator(".song-author").and(p.getByText(request.artist,{exact:true}))});
-  if(!await rows.first().waitFor({timeout:6500}).then(()=>true,()=>false))
-    throw Error("当前音乐列表没有匹配的歌名、歌手与时长，请核对学员选择");
-  if(await rows.count()!==1){
-    const versions=await rows.evaluateAll(cards=>cards.slice(0,6).map(card=>
-      [".song-author",".song-duration"].map(css=>card.querySelector(css)?.textContent?.trim()).join(" ")));
-    throw Error("有多个同名版本，请按歌手和时长选择："+versions.join("、"));
+  const id=await control.getAttribute("aria-controls");
+  if(!id||!/^[A-Za-z0-9_:.-]+$/.test(id))fail("无法确认音乐来源与列表的对应关系");
+  const root='[id="'+id+'"]',panel=sheet.locator(root);
+  // 只排除面板内独立区域。
+  const nested=root+' :is(aside,[role=complementary],[role=tabpanel],[role=region],section[aria-label],[aria-label*="推荐"])';
+  const source=root+" *:not("+nested+","+nested+" *)",owned=p.locator(source);
+  const results=panel.and(sheet.locator(container)).or(panel.locator(container).and(owned)).filter({visible:true});
+  const cards=results.locator(card+":visible").and(owned);
+  const end=results.getByText(last).and(owned).filter({visible:true});
+  const busy=panel.locator('[aria-busy=true]:visible,.semi-spin-spinning:visible').and(owned);
+  async function ready(){
+    await busy.first().waitFor({state:"hidden",timeout:3500});
+    check(await control.getAttribute("aria-controls")===id&&await panel.count()===1&&await results.count()===1&&
+      await panel.getAttribute("aria-busy")!=="true"&&(favorites?await tab.getAttribute("aria-selected")==="true":
+        await search.inputValue()===request.title&&!await tab.isVisible()),"音乐来源不明确或仍在加载");
   }
-  const duration=(await rows.locator(".song-duration").innerText()).trim();
-  await rows.hover();
-  await rows.getByRole("button",{name:"使用",exact:true}).click();
-  await sheet.waitFor({state:"hidden"});
-  await field.locator('[class^="sub-desc-title-"]').and(p.getByText(request.title,{exact:true})).waitFor();
-  if((await field.locator('[class^="sub-desc-duration-"]').innerText()).trim()!==duration)
-    throw Error("官网已选音乐的时长与所选版本不同");
+  await cards.or(end).first().waitFor({timeout:6500});
+  await ready();
+  for(let i=0;i<12&&!await end.count();i++){
+    const count=await cards.count();
+    if(!count)break;
+    await cards.last().scrollIntoViewIfNeeded();
+    if(!await appears(cards.nth(count).or(end).first(),1800))break;
+  }
+  const fields={title:'[class^="song-name-"]',artist:".song-author",duration:".song-duration"};
+  const readRows=loc=>loc.evaluateAll((es,{card,source,fields})=>es.map(e=>{
+    const field=sel=>{
+      const nodes=e.querySelectorAll(sel);
+      if(nodes.length!==1||!nodes[0].matches(source)||!nodes[0].getClientRects().length||nodes[0].closest(card)!==e)throw Error("音乐卡片字段不唯一");
+      return nodes[0].innerText.trim();
+    };
+    return Object.fromEntries(Object.entries(fields).map(([key,sel])=>[key,field(sel)]));
+  }),{card,source,fields});
+  async function atEnd(){
+    if(!await end.count())return false;
+    check(await end.count()===1&&!await end.evaluate((el,card)=>!!el.closest(card),card),"音乐列表末尾归属不明");
+    return true;
+  }
+  await ready();
+  const rows=await readRows(cards),complete=await atEnd(),chosen=chooseMusic(rows,request,complete);
+  if(!chosen){
+    await sheet.locator(".semi-sidesheet-close").click();await waitHidden(sheet);
+    return {silent:true};
+  }
+  // 悬停可能重绘，只复核目标卡及其按钮。
+  const row=cards.nth(rows.indexOf(chosen));
+  await row.hover();
+  const button=await exactButton(row,"使用").elementHandle({timeout:2500});
+  await button.hover({timeout:2500});
+  await ready();
+  const [live]=await readRows(row);
+  check(live&&Object.keys(fields).every(k=>live[k]===chosen[k])&&complete===await atEnd()&&
+    await button.isEnabled()&&await row.evaluate((el,{button,card,source})=>
+      button.matches(source)&&button.closest(card)===el,{button,card,source}),"所选音乐或按钮归属改变");
+  await button.click({timeout:2500});
+  await waitHidden(sheet);
+  await field.locator('[class^="sub-desc-title-"]').and(exactText(p,chosen.title)).waitFor();
+  await verifyDouyinOptions(p,{music:request},{music:chosen});
+  return {music:chosen};
 }
 async function selectDeclaration(p,value){
   const field=declarationField(p);
   await field.scrollIntoViewIfNeeded();
   await field.click();
-  const modal=p.locator(".semi-modal:visible").filter({has:p.getByText("请选择声明类型（单选）",{exact:true})});
-  const row=modal.locator("label.semi-radio").filter({has:p.getByText(value,{exact:true})});
+  const modal=p.locator(".semi-modal:visible").filter({has:exactText(p,"请选择声明类型（单选）")});
+  const row=modal.locator("label.semi-radio").filter({has:exactText(p,value)});
   await modal.waitFor();
-  if(await row.count()!==1)throw Error("官网声明列表没有唯一匹配项："+value);
+  if(await row.count()!==1)fail("官网声明列表没有唯一匹配项："+value);
   await row.scrollIntoViewIfNeeded();
   await row.click();
-  await row.locator('input[type="radio"]:checked').waitFor({state:"attached"});
-  await modal.getByRole("button",{name:"确定",exact:true}).click();
-  await modal.waitFor({state:"hidden"});
+  await waitAttached(row.locator('input[type="radio"]:checked'));
+  await exactButton(modal,"确定").click();
+  await waitHidden(modal);
 }
-async function verifyDouyinOptions(p,t,prepared){
+export async function verifyDouyinOptions(p,t,prepared){
   const request=musicRequest(t.music),field=musicField(p);
-  const title=field.locator('[class^="sub-desc-title-"]');
+  const title=field.locator('[class^="sub-desc-title-"]'),duration=field.locator('[class^="sub-desc-duration-"]');
+  const declaration=t.declaration!=null&&declarationField(p);
   const options={};
-  if(request){
-    options.music={title:(await title.innerText()).trim(),duration:(await field.locator('[class^="sub-desc-duration-"]').innerText()).trim()};
+  if(request&&!prepared?.silent){
+    options.music={title:(await title.innerText()).trim(),duration:(await duration.innerText()).trim()};
     const expectedDuration=prepared?.music?.duration ?? request.duration;
-    if(options.music.title!==request.title || (expectedDuration && options.music.duration!==expectedDuration))
-      throw Error("编辑页已选音乐与清单不同");
-  }else if(await title.count())throw Error("本次未指定配乐，编辑页已有音乐，请核对");
+    if(options.music.title!==request.title || request.exclude.includes(options.music.duration) ||
+       request.duration&&![request.duration,...request.fallback].includes(options.music.duration)||
+       expectedDuration&&options.music.duration!==expectedDuration)
+      fail("编辑页已选音乐与清单不同");
+  }else if(await title.count()||await duration.count())fail("本次未指定配乐，编辑页已有音乐，请核对");
+  if(prepared?.silent)options.silent=true;
+  if(t.declaration===false&&await declaration.count()&&(await declaration.innerText()).trim())
+    fail("请核对编辑页是否已关闭自主声明");
   if(t.declaration){
-    options.declaration=(await declarationField(p).innerText()).trim();
-    if(options.declaration!==t.declaration)throw Error("编辑页已选自主声明与清单不同");
+    options.declaration=(await declaration.innerText()).trim();
+    check(options.declaration===t.declaration,"编辑页已选自主声明与清单不同");
   }
   return options;
 }
 
 export async function verifyCopy(p,t,m,prepared){
   const f=fields[t.platform],title=await readText(p.locator(f.title)),value=await readText(p.locator(f.body));
-  if(displayText(title)!==actualTitle(t,m))throw Error("官网标题与本次清单不同");
-  if(JSON.stringify(coreLines(value))!==JSON.stringify(coreLines(m.caption)))throw Error("官网正文或分段与清单不同："+JSON.stringify(coreLines(value).map(s=>s.length))+" / "+JSON.stringify(coreLines(m.caption).map(s=>s.length)));
-  if(t.platform!=="mp"&&m.topics.length)await topics(p,config(t.platform),{...t,topics:m.topics,body:m.caption},null,true);
-  if(t.platform==="douyin")return photoStep("回读配乐与自主声明",()=>verifyDouyinOptions(p,t,prepared));
-  if(t.platform==="xhs"&&t.original===true)return prepared?.skipped?{skipped:prepared.skipped}:photoStep("回读原创声明",()=>originalSwitch(p,t,false,true),"小红书图文");
+  check(displayText(title)===actualTitle(t,m),"官网标题与本次清单不同");
+  const actual=coreLines(value),expected=coreLines(m.caption);
+  if(JSON.stringify(actual)!==JSON.stringify(expected)){
+    const lengths=rows=>JSON.stringify(rows.map(s=>s.length));
+    fail("官网正文或分段与清单不同："+lengths(actual)+" / "+lengths(expected));
+  }
+  if(t.platform!=="mp"&&m.topics.length)await topics(p,{...t,topics:m.topics,body:m.caption},true);
+  if(t.platform==="douyin")return editorStep("回读配乐与自主声明",()=>verifyDouyinOptions(p,t,prepared));
+  if(t.platform==="xhs"&&t.original===false)
+    await originalSwitch(p,t,false,true);
+  if(t.platform==="xhs"&&t.original===true)return prepared?.skipped?{skipped:prepared.skipped}:editorStep("回读原创声明",()=>originalSwitch(p,t,false,true),"小红书图文");
 }
-export async function preparePhoto(p,t,m){
-  const k=t.platform,f=fields[k];
-  if(k==="mp"){await p.waitForLoadState("load",{timeout:15000}).catch(()=>{});await p.locator(f.title).waitFor();await p.waitForTimeout(1000);}
+export async function entry(p,k){
+  if(k!=="mp")await goto(p,config(k).edit);
+  const label=k==="mp"?"贴图":k==="douyin"?"发布图文":"上传图文";
+  const candidates=exactText(p,label);await waitAttached(candidates.first(),15000);
+  const hit=async node=>node.evaluate(e=>{
+    const b=e.getBoundingClientRect(), h=document.elementFromPoint(b.x+b.width/2,b.y+b.height/2);
+    return h&&(e===h||e.contains(h));
+  });
+  let chosen;
+  if(k==="mp"){
+    // 等入口显示再滚动。
+    const tiles=candidates.filter({visible:true});
+    await tiles.first().waitFor({timeout:15000});
+    check(await tiles.count()===1,"公众号首页贴图入口不唯一");
+    chosen=tiles.first();
+    await chosen.scrollIntoViewIfNeeded();
+  }else for(const node of await candidates.all())if(await hit(node)){chosen=node;break;}
+  if(!chosen)fail("未找到可点击的"+label+"入口");
+  if(k==="mp"){
+    const editor=await enterEditor(p,chosen,4000);
+    if(editor!==p){p=editor;await fitPhotoPage(p,k);}
+    await p.waitForLoadState("domcontentloaded");
+  }else await chosen.click();
+  editorOrigin(p,k);
+  return p;
+}
+export async function prepare(p,t,m){
+  const k=t.platform,f=fields[k],title=p.locator(f.title);
+  if(k==="mp"){await p.waitForLoadState("load",{timeout:15000}).catch(()=>{});await title.waitFor();await p.waitForTimeout(1000);}
   await p.locator(f.file).setInputFiles(m.photos.map(f=>f.file));
-  await p.locator(f.title).waitFor();
+  await title.waitFor();
   if(k==="xhs"){
-    const guide=p.locator(".feature-guide:visible").getByText("我知道了",{exact:true});
+    const guide=exactText(p.locator(".feature-guide:visible"),"我知道了");
     if(await guide.isVisible())await guide.click();
   }
   const imageCheck=await checkImages(p,k,m);
-  const title=p.locator(f.title),ed=p.locator(f.body);
+  const ed=p.locator(f.body);
   if(k!=="douyin"||t.includeTitle)await title.fill(actualTitle(t,m));
-  if(k==="mp"||!m.topics.length)await typeParagraphs(p,ed,m.caption);
-  else await topics(p,config(k),{...t,topics:m.topics,body:m.caption});
-  const orig=k==="xhs"&&t.original===true?await photoStep("原创声明",()=>originalSwitch(p,t,true,true),"小红书图文"):null;
+  if(k==="mp"||!m.topics.length){await ed.fill("");await ed.focus();await typeRichText(p,ed,m.caption);}
+  else await topics(p,{...t,topics:m.topics,body:m.caption});
+  let orig=k==="xhs"&&t.original!==undefined?await editorStep("原创声明",()=>originalSwitch(p,t,true,true),"小红书图文"):null;
   if(k==="douyin"){
     const request=musicRequest(t.music);
-    if(request)await photoStep("选择音乐",()=>selectMusic(p,request));
-    if(t.declaration)await photoStep("选择自主声明",()=>selectDeclaration(p,t.declaration));
+    if(request)orig=await editorStep("选择音乐",()=>selectMusic(p,request));
+    if(t.declaration)await editorStep("选择自主声明",()=>selectDeclaration(p,t.declaration));
   }
   const options=await verifyCopy(p,t,m,orig);
   return {...imageCheck,...options};
