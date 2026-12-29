@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
     acquisition_failure, download_source, media_commands, prepare_result, run_media_cli, run, fetch_side_visual, work_identity,
     USER_AGENT, EnvironmentBlocked, _next_acquisition_route, acquisition,
-    clean_topic_title, default_work_root,
+    clean_topic_title, default_work_root, discard_side,
     executable, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, probe_media,
     read_json, record_manifest, retarget_prepared, safe_error, prepare_transcript, write_draft, write_json,
@@ -37,6 +37,7 @@ def fetch_visual(path, folder, binding, probe, source=None):
         origin, f = row.split("\t")
         f = Path(f)
         if work_identity(origin) != work_identity(url):
+            discard_side(folder, stem, f)
             raise ValueError("旁路流与本篇不符")
         return f, False
     return fetch_side_visual(path, folder, binding, probe, data, download)

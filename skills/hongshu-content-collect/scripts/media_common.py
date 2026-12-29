@@ -28,6 +28,9 @@ from zoneinfo import ZoneInfo
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
 PLATFORM_REFERERS = {"douyin": "https://www.douyin.com/", "xiaohongshu": "https://www.xiaohongshu.com/", "bilibili": "https://www.bilibili.com/"}
+VISUAL_FILE = r"visual/[0-9a-f]{12}(?:-\d+\.jpg|\.(?:mp4|mkv|webm))"
+FRESH_FILE = r"visual/fresh-[0-9A-Za-z._-]+\.json"
+B_PAYLOAD = r"browser-media\.json"
 PLATFORM_ORIGINS = {k: v.rstrip("/") for k, v in PLATFORM_REFERERS.items()}
 # Optional rules come from the installed skill tree, never from a job input or the user's environment.
 NOTE_PLATFORMS = tuple(
@@ -1393,6 +1396,12 @@ def side_count(side):
     return side.get("count", 1) if side else 0
 
 
+def discard_side(folder, stem, f):
+    with suppress(OSError):
+        if f and f.parent == folder and f.stem == stem and not f.is_symlink() and f.resolve() == f and f.is_file() and f.stat().st_nlink == 1:
+            f.unlink(missing_ok=True)
+
+
 def fetch_side_visual(path, folder, binding, probe, data, download, *, refresh=False):
     duration = float(data.get("duration") or 0)
     if not 0 < duration < float("inf") or read_json(path) != data or visual_binding(data) != binding:
@@ -1406,7 +1415,7 @@ def fetch_side_visual(path, folder, binding, probe, data, download, *, refresh=F
     folder.mkdir(exist_ok=True)
     budget["visual"] = dict(outcome="pending", count=side_count(side)+1)
     write_json(path, data)
-    stem, pending = os.urandom(6).hex(), _sha256(path)
+    stem, pending, f = os.urandom(6).hex(), _sha256(path), None
     try:
         f, strict = download(folder, stem)
         if f.parent != folder or f.resolve()!=f or f.stem!=stem or f.suffix not in (".mp4",".webm",".mkv") or f.stat().st_nlink != 1:
@@ -1417,6 +1426,7 @@ def fetch_side_visual(path, folder, binding, probe, data, download, *, refresh=F
         rel = "visual/"+f.name
         data["visual"] = dict(binding=binding,stream=rel,media_sig=media_signature(f),files={rel:_sha256(f)},status="pending_review")
     except Exception as exc:
+        discard_side(folder, stem, f)
         if isinstance(exc, (EnvironmentBlocked, OSError)) or is_environment_error(exc):
             if side:
                 budget["visual"] = side
@@ -1628,6 +1638,8 @@ def fetch_verified_media(urls: str | list[str], platform: str, output: Path, sta
                 part.replace(output)
             except PermissionError:
                 shutil.copyfile(part, output)
+                with suppress(OSError):
+                    part.unlink(missing_ok=True)
             if state_path is not None:
                 acquisition(state_path, "finish", outcome="success", media=output, fetched=True, info=read_json(info_json) if info_json else None)
             return {"status": "downloaded", "media": str(output), "url_used": candidate, "bytes": output.stat().st_size, "duration": probed["duration"], "streams": probed["streams"]}
@@ -1746,6 +1758,14 @@ def checked_draft(data: dict) -> str | None:
     return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n") if raw is not None else None
 
 
+def inherit_wav(work, data, quality):
+    sig = (data.get("draft_quality") or {}).get("speaker_wav_sig")
+    wav = work / "audio.wav"
+    if (sig and wav.is_file() and not wav.is_symlink() and data.get("media_sig")
+            and recorded_media_evidence(data)[0] == data["media_sig"] and media_signature(wav) == sig):
+        quality["speaker_wav_sig"] = sig
+
+
 def reassess_repetition(manifest, prior, output, **fields):
     previous = prior.get("draft_quality") or {}
     issues, digest = previous.get("issues"), previous.get("draft_sha256")
@@ -1754,6 +1774,7 @@ def reassess_repetition(manifest, prior, output, **fields):
             raise ValueError("缓存媒体已变动，不能复用原底稿")
         quality = inspect_draft_quality(checked_draft(prior), prior.get("duration"))
         if quality["usable"]:
+            inherit_wav(manifest.parent, prior, quality)
             return record_manifest(manifest, prior, status="prepared", draft_quality=dict(quality, draft_sha256=digest),
                                    output_dir=str(output), **fields)
     return prior
@@ -2578,6 +2599,10 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
                 counts[state if state in counts else "failed"] += 1
                 issues["unfinished"].append(item)
                 continue
+            budget = data.get("acquisition") or {}
+            if (any(a.get("outcome") == "pending" for a in [*(budget.get("attempts") or []), budget.get("visual") or {}])
+                    or any(r.get("status") == "started" and r.get("media_sig") == data.get("media_sig") for r in data.get("excerpt_retries") or [])):
+                issues["in_progress"].append(item)
             quality = data.get("draft_quality") or {}
             if quality.get("usable") is False:
                 issues["draft_quality"].append(item)
@@ -2634,7 +2659,7 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
             if keys:
                 issues[name] = sorted(keys)
     hold = defaultdict(list)
-    for reason in ("unfinished", "invalid", "sha256", "platform", "draft_sha256", "draft_quality", "doubtful", "uncovered", "low_text_ratio", "visual", "audio_retention"):
+    for reason in ("unfinished", "in_progress", "invalid", "sha256", "platform", "draft_sha256", "draft_quality", "doubtful", "uncovered", "low_text_ratio", "visual", "audio_retention"):
         for entry in issues.get(reason, []):
             hold[entry if isinstance(entry, str) else entry["manifest"]].append(reason)
     passed = lambda name: counts["saved"] - len(issues.get(name, []))
@@ -2666,20 +2691,26 @@ def _trash(path):
         raise OSError(f"未移入废纸篓：{path}")
 
 
+def artifact_hash(work, rel, pattern):
+    f = work / rel
+    with suppress(OSError, RuntimeError):
+        if (re.fullmatch(pattern, rel) and f.resolve() == f and not f.parent.is_symlink()
+                and not f.is_symlink() and f.is_file() and f.stat().st_nlink == 1):
+            return _sha256(f)
+
+
 def _cleanup_files(work, data):
-    v = data.get("visual") or {}
-    for rel, digest in v.get("files", {}).items():
-        if not re.fullmatch(r"visual/[0-9a-f]{12}(?:-\d+\.jpg|\.(?:mp4|mkv|webm))", rel):
-            continue
+    v, media = data.get("visual") or {}, Path(data.get("media") or "")
+    current = v.get("files") or {}
+    for rel, digest in ((data.get("cleanup_artifacts") or {}) | current).items():
         f = work / rel
-        if (f.is_symlink() or f.parent.is_symlink() or f.resolve() != f or not f.is_file() or f.stat().st_nlink != 1 or _sha256(f) != digest
-                or f == Path(data.get("media") or "").resolve()
-                or (rel not in v.get("pages", {}) if rel.endswith(".jpg") else rel != v.get("stream") or media_signature(f) != v.get("media_sig"))):
+        pattern = VISUAL_FILE if rel in current else f"{VISUAL_FILE}|{FRESH_FILE}|{B_PAYLOAD}"
+        if (not digest or artifact_hash(work, rel, pattern) != digest or f == media.resolve()
+                or rel in current and (rel not in v.get("pages", {}) if rel.endswith(".jpg") else rel != v.get("stream") or media_signature(f) != v.get("media_sig"))):
             continue
         yield f
     last = ((data.get("acquisition") or {}).get("attempts") or [{}])[-1]
     sig = last.get("download_sig") if last.get("outcome") == "success" else None
-    media = Path(data.get("media") or "")
     if data.get("media_sig") and data["media_sig"] != sig:
         sig = None
     wav = work / "audio.wav"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 from contextlib import suppress
 import json
 import math
@@ -15,7 +16,8 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
-    _env_first, fetch_side_visual, side_count, media_commands, prepare_result, run_media_cli,
+    _env_first, fetch_side_visual, side_count, media_commands, prepare_result, run_media_cli, inherit_wav,
+    artifact_hash, FRESH_FILE, B_PAYLOAD,
     acquisition, cancel_pending_acquisition, checked_draft, clean_douyin_author, clean_topic_title, diarize_existing,
     DirectMediaForbidden, EnvironmentBlocked, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, normalize_published_date,
@@ -68,13 +70,21 @@ def video_candidates(info, iid, player=None):
     return [u for u in dict.fromkeys(urls) if _full_cdn(u, iid) and "/media-audio" not in urlsplit(u).path]
 
 
+def register_consumed(path, data, source, digest, pattern):
+    work, raw_f = path.resolve().parent, source.expanduser()
+    f = None if raw_f.is_symlink() or raw_f.parent.is_symlink() else raw_f.resolve()
+    rel = f.relative_to(work).as_posix() if f and f.is_relative_to(work) else ""
+    if artifact_hash(work, rel, pattern) == digest and read_json(path) == data:
+        record_manifest(path, data, cleanup_artifacts=(data.get("cleanup_artifacts") or {}) | {rel: digest})
+
+
 def fetch_visual(path, folder, binding, probe, source):
     data = read_json(path)
     iid, duration = binding["identity"][1], float(data.get("duration") or 0)
     if not 0 < duration < math.inf:
         raise ValueError("任务、画面身份或时长不符")
     if source:
-        src = read_json(source)
+        src = json.loads(raw := source.expanduser().read_bytes())
         missing_duration = src.get("duration") is None
         if work_identity(src["url"]) != ("douyin", iid) or (not missing_duration and
                 not abs(float(src["duration"]) - duration) <= 0.6):
@@ -93,11 +103,16 @@ def fetch_visual(path, folder, binding, probe, source):
         dest = folder / (stem + ".mp4")
         result = fetch_verified_media(urls, "douyin", dest, expected_duration=duration, attributed_urls=attr)
         return dest, result["url_used"] not in attr
-    return fetch_side_visual(path, folder, binding, probe, data, download, refresh=bool(source))
+    fetched = fetch_side_visual(path, folder, binding, probe, data, download, refresh=bool(source))
+    if source and fetched:
+        register_consumed(path, data, source, hashlib.sha256(raw).hexdigest(), FRESH_FILE)
+    return fetched
 
 
 def import_media(payload_path: Path, output: Path) -> dict[str, Any]:
-    data = read_json(payload_path)
+    data = json.loads(raw := payload_path.expanduser().read_bytes())
+    digest = hashlib.sha256(raw).hexdigest()
+    del raw
     output = output.expanduser().resolve()
     mfile = output.parent / "manifest.json"
     mdata = read_json(mfile) if mfile.is_file() else {}
@@ -159,7 +174,9 @@ def import_media(payload_path: Path, output: Path) -> dict[str, Any]:
                 acquisition(mfile, "finish", outcome="failed", detail=safe_error(exc))
         raise
     if pending:
-        acquisition(mfile, "finish", outcome="success", media=output)
+        saved = acquisition(mfile, "finish", outcome="success", media=output)
+        if dynamic:
+            register_consumed(mfile, saved, payload_path, digest, B_PAYLOAD)
     return {"status": "imported", "media": str(output), "bytes": len(body), "duration": probed["duration"], "streams": probed["streams"]}
 
 
@@ -355,6 +372,7 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
             if not check_images and prior.get("status") == "prepared" and draft is not None:
                 duration = None if prior.get("content_type") in ("图文", "纯文字") else prior.get("duration")
                 quality = inspect_draft_quality(draft, duration)
+                inherit_wav(work, prior, quality)
                 if "draft_sha256" in previous_quality:
                     quality["draft_sha256"] = previous_quality["draft_sha256"]
                 if not quality["usable"]:
@@ -517,14 +535,12 @@ def recover(manifest: Path) -> dict[str, Any]:
         raise RuntimeError("本篇整篇恢复已用过一次，停止，不换模型或重新下载")
 
     def result_stamp():
-        def stamp(p):
-            try:
+        stamps = {}
+        for p in (asr, asr.with_suffix(".json.partial")):
+            with suppress(FileNotFoundError):
                 s = p.stat()
-            except FileNotFoundError:
-                return None
-            return s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
-
-        return stamp(asr), stamp(asr.with_suffix(".json.partial"))
+                stamps[p] = s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+        return stamps
 
     original_asr = asr.read_bytes()
     (work / "asr-invalid.json").write_bytes(original_asr)
@@ -540,20 +556,18 @@ def recover(manifest: Path) -> dict[str, Any]:
             r"|(?:sandbox|exec|spawn|dlopen)[^\n]*(?:Operation not permitted|Permission denied)", detail, re.I,
         )
         if is_environment_error(exc) and (startup_error or isinstance(exc, PermissionError)):
-            try:
+            with suppress(OSError):  # Keep the reservation if the old files cannot be confirmed or restored.
                 if result_stamp() == before and asr.read_bytes() == original_asr:
                     manifest.write_bytes(original_manifest)
-            except OSError:
-                pass  # Keep the reservation when the old files cannot be confirmed or restored.
         raise
     rows = read_json(work / "speakers.json") if (work / "speakers.json").is_file() else None
     body, spk = merge_transcript(read_json(asr_path), rows, data.get("duration"))
     draft = work / "draft.txt"
     quality = write_draft(draft, body, data.get("duration"))
+    inherit_wav(work, data, quality)
     data.update(draft=str(draft), draft_quality=quality, speaker_count=spk, status="prepared" if quality["usable"] else "invalid_draft")
     data.setdefault("timings", {})["recovery"] = round(time.perf_counter() - started, 3)
-    write_json(manifest, data)
-    return data
+    return record_manifest(manifest, data)
 
 
 def finalize(manifest_path: Path, reviewed_path: Path, output_dir: Path | None = None, title_override: str | None = None, published_override: str | None = None, tags_override: list[str] | None = None, verified_silence: bool = False) -> dict[str, Any]:

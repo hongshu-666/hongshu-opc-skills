@@ -46,9 +46,19 @@ def targets(args, t, hits):
         raise ValueError("请选择轨内至多 60 秒的 --window 起秒 止秒")
     return sorted({a+i*.5 for a,b in windows for i in range(math.ceil((b-a)*2))}), False
 
-def render(media, track, pts, native, detail, folder, tmp, overlay):
-    wide = (track["width"] > track["height"]) != bool(track["rotation"] % 180)
+def render(media, track, pts, native, detail, folder, tmp, overlay, crop=None):
+    axes = ("height", "width") if track["rotation"] % 180 else ("width", "height")
+    width, height = (track[k] for k in axes)
+    wide = width > height
     scale = "" if detail else f"scale={640 if wide else 360}:-2:flags=lanczos,setsar=1,"
+    if crop:
+        x, y, w, h = (p * n // 2000 * 2 for p, n in zip(crop, (width, height, width, height)))
+        if min(w, h) < 16:
+            raise ValueError("裁剪框宽高均须至少 16 像素")
+        scale = f"crop={w}:{h}:{x}:{y},"
+        if min(w, h) < 1000:
+            edge = min(2400, 2 * max(w, h))
+            scale += f"scale={edge if w >= h else -2}:{edge if h > w else -2}:flags=lanczos,"
     stamp = r"pad=iw:ih+32:0:0,drawtext=text='%{pts\:hms}':fontsize=20:fontcolor=yellow:x=8:y=h-26," if overlay else ""
     groups, times = [], {}
     for p in pts:
@@ -81,6 +91,10 @@ def render(media, track, pts, native, detail, folder, tmp, overlay):
     return pages
 
 def main(args):
+    if args.crop:
+        x, y, w, h = args.crop
+        if args.mode != "detail" or not (0 <= x < x+w <= 1000 and 0 <= y < y+h <= 1000):
+            raise ValueError("--crop 仅限 detail，须在千分比画幅内指定正宽高")
     if args.source and not args.fetch:
         raise ValueError("--source 仅配合 --fetch 使用")
     raw = args.manifest.expanduser()
@@ -107,8 +121,13 @@ def main(args):
         return dict(status="plan", stale_visual=stale, suggested=mc.visual_plan_hint(data, hits),
                     windows=hits[:3], remaining=hits[3:])
     if stale:
-        stream = v.get("stream") if dict(old, draft_sha256=binding["draft_sha256"]) == binding else None
-        v = dict(stream=stream, media_sig=v["media_sig"], files={stream:v["files"][stream]}) if stream and (work/stream).is_file() else {}
+        files = v.get("files", {}) if dict(old, draft_sha256=binding["draft_sha256"]) == binding else {}
+        stream = v.get("stream") if files else None
+        retired = {p:h for p,h in files.items() if p != stream and h and mc.artifact_hash(work,p,mc.VISUAL_FILE) == h}
+        v = dict(stream=stream, media_sig=v["media_sig"], files={stream:files[stream]}) if stream and (work/stream).is_file() else {}
+    if args.crop and not any(p not in v.get("crops", {}) and mc.artifact_hash(work, p, mc.VISUAL_FILE) == v["files"][p]
+                             for p in v.get("pages", {}) if p.endswith(".jpg") and v.get("files", {}).get(p)):
+        raise ValueError("请先抽取并查看本篇全画幅页，再局部放大")
     if mode == "review":
         read = dict(v.get("read", {}))
         for rel in args.read or []:
@@ -150,9 +169,10 @@ def main(args):
         if not track:
             message = "抽帧时加 --fetch" if available else "本篇无法补取，请保留现场"
             if needs_source:
-                message = "请用 browser_collect.js media 取本篇最新凭证，再用 --fetch --source <凭证>"
+                message = "请用 browser_collect.js media 取本篇最新凭证存至 visual/fresh-media.json，再用 --fetch --source <凭证>"
             return dict(stale_visual=stale, status="no_video" if media.is_file() or data.get("subtitle_source") else "missing_media",
-                        track=None, can_fetch=available, needs_source=needs_source, message=message)
+                        track=None, can_fetch=available, needs_source=needs_source, message=message,
+                        **({"suggested_source": str(folder/"fresh-media.json")} if needs_source else {}))
     if mode=="probe":
         return dict(stale_visual=stale, status="video", track=track)
     n = sum(h["start"] < track["duration"] for h in hits[:n])
@@ -163,14 +183,18 @@ def main(args):
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         overlay = True
         try:
-            pages = render(media,track,points,native,mode=="detail",folder,Path(tmp),True)
+            pages = render(media,track,points,native,mode=="detail",folder,Path(tmp),True,args.crop)
         except subprocess.CalledProcessError as exc:
             if not re.search("drawtext|font",exc.stderr,re.I):
                 raise
             overlay = False
-            pages = render(media,track,points,native,mode=="detail",folder,Path(tmp),False)
+            pages = render(media,track,points,native,mode=="detail",folder,Path(tmp),False,args.crop)
     if mc.read_json(path)!=data or mc.visual_binding(data)!=binding:
         raise ValueError("任务已变化，停止登记")
+    if stale and retired:
+        data.setdefault("cleanup_artifacts", {}).update(retired)
+    if args.crop:
+        v.setdefault("crops", {}).update(dict.fromkeys(pages, args.crop))
     v.setdefault("files",{}).update({p:mc._sha256(work/p) for p in pages})
     v.setdefault("pages",{}).update(pages)
     v.update(binding=binding, status="generated", track=track, trigger=mode, timestamp_overlay=overlay, timebase="ms from video start")
@@ -184,7 +208,7 @@ if __name__=="__main__":
     cli.add_argument("--manifest",required=True,type=Path)
     cli.add_argument("--source",type=Path)
     cli.add_argument("--fetch",action="store_true")
-    for flag,typ,n in [("--at",float,"+"),("--window",float,2),("--read",str,"+")]:
+    for flag,typ,n in [("--at",float,"+"),("--window",float,2),("--read",str,"+"),("--crop",int,4)]:
         cli.add_argument(flag,type=typ,nargs=n)
     try:
         print(json.dumps(main(cli.parse_args()),ensure_ascii=False))

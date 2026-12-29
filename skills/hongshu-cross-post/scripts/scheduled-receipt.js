@@ -121,7 +121,7 @@ export async function locate(p,t,record,requireKey=false) {
   return hits[0];
 }
 async function searchNew(p,t,record) {
-  const waitForBooking=t.platform==="xhs";
+  const waitForBooking=social(t.platform);
   const end=Date.now()+45000;
   do{
     await listing(p,t);
