@@ -1,5 +1,4 @@
-import {fail} from "./control.js";
-import {bookingTime} from "./platforms.js";
+import {fail,bookingTime} from "./control.js";
 import {visible,exactText,visibleText,waitHidden} from "./page.js";
 export {bookingTime};
 const exact = value => new RegExp("^\\s*" + value + "(?:\\s*[时分])?\\s*$");

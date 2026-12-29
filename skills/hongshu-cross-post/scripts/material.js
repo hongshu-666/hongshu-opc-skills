@@ -1,10 +1,9 @@
-import path from "node:path";
-import { readdir, readFile, open, realpath, stat } from "node:fs/promises";
+import {hashBytes,absent,digest,check,fail,platforms,
+  dirname,basename,isAbsolute,join,parse,readdir,readFile,realpath,stat} from "./control.js";
+import {open} from "node:fs/promises";
 import { createReadStream } from "node:fs";
-import { createHash } from "node:crypto";
+import {createHash} from "node:crypto";
 
-import {hashBytes,absent} from "./runtime.js";
-import {digest,check,fail} from "./control.js";
 import {validateChoices} from "./config.js";
 export {digest};
 
@@ -67,38 +66,34 @@ async function asset(raw,folder,name){
   check(st.isFile()&&st.size,"无效或空文件 "+raw);
   let sha256;
   if(folder){
-    check(path.dirname(file)===folder,"正式图不在选定素材目录 "+name);
+    check(dirname(file)===folder,"正式图不在选定素材目录 "+name);
     check(st.size<=10000000,"单张图片超过 10 MB "+name);
     const data=await readFile(file);
     check(format(data)&&data.length===st.size,"图片格式或大小异常 "+name);
     sha256=hashBytes(data);
   }else sha256=await sourceHash(file);
-  return {file,name:name??path.basename(file),bytes:st.size,sha256};
-}
-const coverRoles={douyin:["portrait","landscape"],xhs:["portrait"],channels:["portrait"],bilibili:["landscape","wide"]};
-export function platformAssets(assets,k){
-  return Object.fromEntries(Object.entries(assets).filter(([role])=>role==="video"||coverRoles[k].includes(role)));
+  return {file,name:name??basename(file),bytes:st.size,sha256};
 }
 async function videoMaterial(job,folder){
   const entries=(await readdir(folder,{withFileTypes:true})).filter(e=>e.isFile()&&!e.name.startsWith(".")).map(e=>e.name);
   const videos=entries.filter(n=>videoExt.test(n)),images=[];
   const name=job.video??(videos.length===1?videos[0]:undefined);
-  check(job.videoPath&&path.isAbsolute(job.videoPath)||videos.includes(name),"未找到选定视频文件");
-  const video=job.videoPath||path.join(folder,name);
+  check(job.videoPath&&isAbsolute(job.videoPath)||videos.includes(name),"未找到选定视频文件");
+  const video=job.videoPath||join(folder,name);
   check(videoExt.test(video),"视频格式无法识别");
   const selected={video:await asset(video)};
-  for(const n of entries.filter(n=>photoExt.test(n)))images.push({name:n,ratio:await aspect(path.join(folder,n))});
-  const roles=new Set(job.targets.flatMap(t=>coverRoles[t.platform]));
+  for(const n of entries.filter(n=>photoExt.test(n)))images.push({name:n,ratio:await aspect(join(folder,n))});
+  const roles=new Set(job.targets.flatMap(t=>platforms[t.platform].covers));
   for(const [role,ratios] of Object.entries({portrait:["9:16","3:4"],landscape:["4:3"],wide:["16:9"]})){
     if(!roles.has(role))continue;
     for(const ratio of ratios){
       const same=images.filter(i=>i.ratio===ratio&&(!job[role]||job[role]===i.name)).sort((a,b)=>a.name.length-b.name.length);
       if(!same.length)continue;
       if(same.length>1){
-        const hashes=await Promise.all(same.map(i=>sourceHash(path.join(folder,i.name))));
+        const hashes=await Promise.all(same.map(i=>sourceHash(join(folder,i.name))));
         check(new Set(hashes).size===1,role+" 封面有不同版本，请指定 "+same.map(i=>i.name).join("、"));
       }
-      selected[role]=await asset(path.join(folder,same[0].name));
+      selected[role]=await asset(join(folder,same[0].name));
       break;
     }
     check(selected[role],role+" 需要 "+ratios.join(" 或 ")+" 的原图，请核实像素尺寸");
@@ -108,7 +103,7 @@ async function videoMaterial(job,folder){
 
 function numbered(names){
   const entries=names.filter(n=>photoExt.test(n)&&!n.includes("总览")).map(name=>({
-    name,n:Number(path.parse(name).name.match(/(\d+)(?:页)?$/u)?.[1])
+    name,n:Number(parse(name).name.match(/(\d+)(?:页)?$/u)?.[1])
   }));
   if(entries.length>1 && (entries.some(e=>Number.isNaN(e.n))||new Set(entries.map(e=>e.n)).size!==entries.length))
     fail("请提供正式图片页序，文件名无法唯一排序");
@@ -119,8 +114,8 @@ function numbered(names){
 export async function readAssets(job){
   const folder=await realpath(job.folder);
   if(job.type!=="photo")return videoMaterial(job,folder);
-  const names=await readdir(folder),raw=await optional(path.join(folder,"制作记录.json"));
-  const spec=raw?JSON.parse(raw):{},txt=await optional(path.join(folder,"发布文案.txt"));
+  const names=await readdir(folder),raw=await optional(join(folder,"制作记录.json"));
+  const spec=raw?JSON.parse(raw):{},txt=await optional(join(folder,"发布文案.txt"));
   const separator=raw?"\n\n":"\n";
   const split=txt.indexOf(separator);
   const metaTitle=clean(spec.publish_title||spec.title),metaBody=clean(spec.publish_copy);
@@ -145,7 +140,7 @@ export async function readAssets(job){
   }):numbered(names);
   if(ordered.length<1||ordered.length>18||new Set(ordered).size!==ordered.length)fail("正式图需为1–18张且无重复页名");
   const photos=[];
-  for(const name of ordered)photos.push(await asset(path.join(folder,name),folder,name));
+  for(const name of ordered)photos.push(await asset(join(folder,name),folder,name));
   return {title,body,caption,topics,photos,signature:digest(photos.map(p=>p.sha256))};
 }
 

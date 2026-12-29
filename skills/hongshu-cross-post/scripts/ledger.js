@@ -1,21 +1,18 @@
-import path from "node:path";
+import {privateDir,replaceFile,createFile,absent,loadJson,home,slot,groupSettings,registry,read,save,
+  replace,digest,flags,taskOf,ledger,batchFiles,fail,check,withProfile,cst,norm,native,minute,platforms,
+  config,social,validMedia,join,isAbsolute,readdir,readFile,lstat,randomUUID} from "./control.js";
 import {homedir} from "node:os";
-import {readdir,readFile,lstat} from "node:fs/promises";
-import {randomUUID} from "node:crypto";
-import {privateDir,replaceFile,createFile,absent,loadJson,home,slot} from "./runtime.js";
-import {groupSettings,registry,read,save,digest,flags,taskOf,ledger,batchFiles,fail,check} from "./control.js";
-import {withLease} from "./lease.js";
-import {cst,norm,native,minute,platforms,config} from "./platforms.js";
 
-export const analytics=path.join(home,"analytics");
+export const analytics=join(home,"analytics");
 const original=["douyin","xhs","mp"];
 const fields=["views","likes","reads","follows"];
 export const age=a=>(Date.parse(cst().slice(0,10))-Date.parse(a.time.slice(0,10)))/86400000;
-export const values=a=>[a.metrics[a.platform==="mp"?"reads":"views"],a.metrics.likes,a.metrics.follows];
+const columns=k=>[k==="mp"?"reads":"views","likes","follows"];
+export const values=a=>columns(a.platform).map(f=>a.metrics[f]);
 export function totals(rows){
-  const live=rows.filter(a=>a.state==="published"&&a.lifecycle!=="pending_delete");
+  const live=rows.filter(a=>a.state==="published"&&a.lifecycle!=="pending_delete").map(values);
   return [live.length,...[0,1,2].map(i=>live.reduce((sum,a)=>{
-    const n=values(a)[i];
+    const n=a[i];
     return n==null?sum:(sum??0)+n;
   },live.length?null:0))];
 }
@@ -45,9 +42,18 @@ function joinMetrics(row,rows,analysis){
   return {metrics:src.metrics};
 }
 export function reconcile(old,runs,id,media="both",names=[],rules={}){
-  const previous=new Map((old?.rows||[]).map(a=>[key(a),a])),pending=[],gaps=[];
+  const previous=new Map(),pending=[],gaps=[];
+  for(const a of old?.rows||[]){
+    // 旧台账只在原采集批次和时间均可核对时补入有效观测，跳过平台也不丢失该时间。
+    if(a.observations||a.seen!==old.id||!old.observedAt||a.state!=="published"){previous.set(key(a),a);continue;}
+    const observations={};
+    for(const [k,value] of Object.entries(a.metrics))if(value!=null&&!a.missing?.includes(k))
+      observations[k]={at:old.observedAt,value};
+    previous.set(key(a),{...a,observations});
+  }
   check(previous.size===(old?.rows.length||0),"台账身份重复，待核实");
-  const changes=[];
+  const changes=[],observedAt=cst(),selected=runs.map(r=>r.platform);
+  const current=a=>!a.time||!(a.time.slice(0,7)<rules.startMonth);
   for(const {platform:k,account,rows,analysis=[],complete,managementComplete,gaps:issues=[]} of runs){
     gaps.push(...issues.map(s=>config(k).label+" · "+s));
     const mp=k==="mp",byId=group(rows,a=>mp?a.link:a.workId);
@@ -73,6 +79,7 @@ export function reconcile(old,runs,id,media="both",names=[],rules={}){
         reason("同编号内容、时间或状态冲突");continue;
       }
       a.lifecycle=before?.lifecycle??null;
+      if(before?.watchBase)a.watchBase=before.watchBase;
       if(a.state==="deleted"){
         if(!before)continue;
         if(before.state==="deleted"){
@@ -80,7 +87,7 @@ export function reconcile(old,runs,id,media="both",names=[],rules={}){
           continue;
         }
         if(!mp){reason("删除状态待核实");continue;}
-        a.lifecycle=null;changes.push(key(a));
+        a.lifecycle=null;delete a.watchBase;changes.push(key(a));
       }
       if(k==="douyin"&&!a.title&&a.caption){
         if(before?.localTitle)a.localTitle=before.localTitle;
@@ -90,38 +97,50 @@ export function reconcile(old,runs,id,media="both",names=[],rules={}){
       }
       const match=(mp||k==="xhs")&&a.state==="published"?joinMetrics(a,rows,analysis):{};
       if(match.pending){reason("内容分析同名或链接冲突");if(mp)continue;}
-      const latest={...a.metrics};
-      for(const [field,v] of Object.entries(match.metrics||{}))if(v!=null)latest[field]??=v;
-      const known=mp?["reads","likes","follows"]:["views","likes","follows"];
-      a.missing=known.filter(f=>latest[f]==null);
-      a.metrics=Object.fromEntries(known.map(f=>[f,latest[f]??before?.metrics[f]??null]));
+      // 缺失指标单独保留前值和观测时间，仅发布态实测才推进双快照。
+      const rawMetrics=a.metrics;
+      a.metrics={};
+      a.missing=[];
+      a.previous={...before?.previous};
+      a.observations={...before?.observations};
+      for(const f of columns(k)){
+        const value=rawMetrics?.[f]??match.metrics?.[f];
+        a.metrics[f]=value??before?.metrics[f]??null;
+        if(value==null)a.missing.push(f);
+        else if(a.state==="published"){
+          a.previous[f]=a.observations[f]??null;
+          a.observations[f]={at:observedAt,value};
+        }
+      }
       previous.set(key(a),a);
     }
     // 全量覆盖才能按编号消失核销，公众号必须有明确删除记录。
-    if(!mp&&complete&&(k==="douyin"||k==="xhs"||managementComplete)&&rows.every(a=>native(k,a.workId))&&byId.size===rows.length)for(const a of previous.values()){
-      if(a.account===account&&a.platform===k&&marked(a)&&native(k,a.workId)&&!byId.has(a.workId)&&
-        !(a.time.slice(0,7)<rules.startMonth)){
+    if(!mp&&complete&&(social(k)||managementComplete)&&rows.every(a=>native(k,a.workId))&&byId.size===rows.length)for(const a of previous.values()){
+      if(a.account===account&&a.platform===k&&marked(a)&&native(k,a.workId)&&!byId.has(a.workId)&&current(a)){
         changes.push(key(a));
-        previous.set(key(a),{...a,state:"deleted",lifecycle:null,seen:id});
+        previous.set(key(a),{...a,state:"deleted",lifecycle:null,watchBase:undefined,seen:id});
       }
     }
     if(unlinked)gaps.push("公众号历史已删除且无本机对应项 "+unlinked+" 条，未入账");
   }
   const rows=[...previous.values()].sort((a,b)=>b.time.localeCompare(a.time));
-  const missed=rows.filter(a=>a.seen!==id).length;
-  if(missed)gaps.push("本次未更新 "+missed+" 条，保留上次值");
-  return {slot,id,observedAt:cst(),media:"both",rows,pending,gaps,changes};
+  const live=rows.filter(a=>selected.includes(a.platform)&&current(a)&&a.state==="published");
+  const missed=live.filter(a=>a.seen!==id).length;
+  const carried=live.filter(a=>a.seen===id&&a.missing.some(f=>a.metrics[f]!=null)).length;
+  if(missed)gaps.push("漏采 "+missed+" 条，保留上次值");
+  if(carried)gaps.push("部分指标沿用前值 "+carried+" 条");
+  return {slot,id,observedAt,media:"both",rows,pending:pending.filter(current),missed,carried,gaps,changes};
 }
 async function localNames(){
   const times=new Map((await ledger()).filter(a=>a.platform==="douyin"&&a.media==="photo"&&a.state==="receipt"&&
     !a.scheduleAt&&a.approval&&a.time).map(a=>[a.approval,[a.account,minute(a.time)]]));
-  const dir=path.join(home,"batches"),result=[];
+  const dir=join(home,"batches"),result=[];
   for(const sub of await readdir(dir).catch(absent)||[]){
     if(!/^[0-9a-f]{24}$/.test(sub))continue;
     const plan=await read(batchFiles(sub).plan).catch(()=>null);
     for(const a of plan?.rows||[]){
       if(a.platform!=="douyin"||a.type!=="photo")continue;
-      const x=taskOf(a),receipt=times.get(x.approval),time=a.at||(receipt?.[0]===a.account&&receipt[1]);
+      const x=taskOf(a,plan),receipt=times.get(x.approval),time=a.at||(receipt?.[0]===a.account&&receipt[1]);
       if(time&&!x.t?.includeTitle&&x.assets?.title)
         result.push({time,account:a.account,title:norm(x.assets.title),prefix:norm(x.assets.body).slice(0,60)});
     }
@@ -146,33 +165,32 @@ export function render(data){
 export async function validateOutput(out){
   if(out?.format==="feishu")return (await import("./feishu.js")).validate(out);
   if(!out||typeof out!=="object"||!["md","csv","external"].includes(out.format)||Object.keys(out).some(k=>!["format","dir"].includes(k))||
-    out.dir!=null&&(typeof out.dir!=="string"||!path.isAbsolute(out.dir)))fail("数据去向需指定 md、csv 或 external，可选绝对目录 dir");
+    out.dir!=null&&(typeof out.dir!=="string"||!isAbsolute(out.dir)))fail("数据去向需指定 md、csv 或 external，可选绝对目录 dir");
 }
 function csv(data){
-  const rows=[["platform","account","workId","link","time","media","title","state","lifecycle",...fields,"observed","missing"]];
-  for(const a of data.rows)rows.push([a.platform,a.account,a.workId,a.link,a.time,a.media,title(a),a.state,a.lifecycle,...fields.map(f=>a.metrics[f]),a.seen===data.id,a.missing?.join(" ")]);
+  const meta=["platform","account","workId","link","time","media","title","state","lifecycle"];
+  const rows=[[...meta,...fields,"observed","missing"]];
+  for(const a of data.rows)rows.push([...meta.map(k=>k==="title"?title(a):a[k]),
+    ...fields.map(f=>a.metrics[f]),a.seen===data.id,a.missing?.join(" ")]);
   return "\ufeff"+rows.map(row=>row.map(v=>{
     const s=String(v??"");return '"'+(/^\s*[=+@-]|^\d{15,}$/.test(s)?"'":"")+s.replaceAll('"','""')+'"';
   }).join(",")).join("\r\n")+"\r\n";
 }
-const atomic=(file,text)=>replaceFile(file,tmp=>createFile(tmp,text));
-export async function writeLedger(data,dir=analytics){
-  await atomic(path.join(dir,"ledger.json"),JSON.stringify(data)+"\n");
-}
+export const writeLedger=(data,dir=analytics)=>replace(join(dir,"ledger.json"),data);
 export async function output(data,out,name,dir=analytics){
-  const folder=out.dir||(out.format==="external"?path.join(dir,"export"):path.join(homedir(),"Desktop"));
-  const stem=path.join(folder,"发布数据记录"+(name?"-"+name:""));
+  const folder=out.dir||(out.format==="external"?join(dir,"export"):join(homedir(),"Desktop"));
+  const stem=join(folder,"发布数据记录"+(name?"-"+name:""));
   await privateDir(folder);
-  const files=[],registry=path.join(dir,"exports.json");
+  const files=[],registry=join(dir,"exports.json");
   for(const ext of out.format==="external"?["csv","json"]:[out.format]){
     const file=stem+"."+ext,prior=await read(registry)||{};
     const info=await lstat(file).catch(absent);
     const text=ext==="md"?render(data):ext==="csv"?csv(data):JSON.stringify(data)+"\n";
     if(info){
       if(!info.isFile()||prior[file]!==digest(await readFile(file,"utf8")))fail("同名文件未登记或已修改，请指定其他目录");
-      await atomic(file,text);
+      await replaceFile(file,tmp=>createFile(tmp,text));
     }else await createFile(file,text);
-    await save(registry,{...prior,[file]:digest(text)});files.push(file);
+    await replace(registry,{...prior,[file]:digest(text)});files.push(file);
   }
   return files;
 }
@@ -182,31 +200,31 @@ async function defaults(){
   return bound.length?bound:Object.keys(accounts);
 }
 export async function stats([op,...args],dir=analytics){
-  const opts=flags(args,["platform","media","output","from","to"]),g=await groupSettings();
+  const opts=flags(args,["platform","media","output","from","to"]),g=await groupSettings(),collecting=op==="collect";
   if(g.management==="external")fail("本组数据由外部流程管理，未运行内置统计");
   check(["collect","export"].includes(op),"stats collect | export");
-  const out=opts.output&&opts.output!=="desktop"?await loadJson(opts.output):opts.output?{format:"md"}:g.output;
+  const out=!opts.output?g.output:opts.output==="desktop"?{format:"md"}:await loadJson(opts.output);
   if(!out)return {needs_destination:true,message:"想把数据记在哪里？未指定时用桌面 Markdown 台账。"};
   await validateOutput(out);
   const cloud=out.format==="feishu";
   check(!cloud||!opts.output,"请先用 config set 确认飞书目标");
-  const keys=opts.platform?.split(",")||(cloud?Object.keys(out.targets):g.stats?.platforms)||await defaults();
-  const custom=opts.from||opts.to;
-  if(custom)check(op==="collect"&&keys.includes("channels"),"自定义日期仅用于采集视频号");
-  const span=op==="collect"&&keys.includes("channels")?
-    (await import("./video-data.js")).channelSpan(opts):null;
+  const mapped=g.output?.targets;
+  const keys=[...new Set(opts.platform?.split(",")||g.stats?.platforms||(mapped&&Object.keys(mapped))||await defaults())];
+  const channels=collecting&&keys.includes("channels");
+  if(opts.from||opts.to)check(channels,"自定义日期仅用于采集视频号");
+  const span=channels?(await import("./video-data.js")).channelSpan(opts):null;
   const scope=g.stats?.media||g.media||"both",media=opts.media||scope;
   check(!cloud||media===scope,"飞书体裁与配置不符，请单独导出本地");
-  if(!keys.length||keys.some(k=>!Object.hasOwn(platforms,k))||!["both","video","photo"].includes(media))fail("请核对已绑定平台和体裁 both、photo、video");
-  return withLease("profile",async()=>{
-    const {savedRules,qualified,autoList}=await import("./clean.js"),rules=savedRules(g);
-    let data=await read(path.join(dir,"ledger.json"));
-    if(data)check(data.slot===slot,"台账归属不符");
-    if(op==="collect"){
+  if(!keys.length||keys.some(k=>!Object.hasOwn(platforms,k))||!validMedia(media))fail("请核对已绑定平台和体裁 both、photo、video");
+  return withProfile(async()=>{
+    const {savedRules,qualified,autoList,watchDelta,heal}=await import("./clean.js"),rules=savedRules(g);
+    let data=await read(join(dir,"ledger.json"));
+    if(data){check(data.slot===slot,"台账归属不符");await heal(data,dir);}
+    if(collecting){
       const id=randomUUID();
-      await privateDir(path.join(dir,"snapshots"));
-      await save(path.join(dir,"current.json"),{id});
-      const runs=await (await import("./collect.js")).collect([...new Set(keys)],span);
+      await privateDir(join(dir,"snapshots"));
+      await replace(join(dir,"current.json"),{id});
+      const runs=await (await import("./collect.js")).collect(keys,span,rules.startMonth,data?.rows);
       const oldSpan=data?.coverage?.channels?.span;
       data=reconcile(data,runs,id,media,keys.includes("douyin")?await localNames():[],rules);
       const coverage=runs.filter(r=>!original.includes(r.platform));
@@ -216,31 +234,44 @@ export async function stats([op,...args],dir=analytics){
       if(oldSpan&&!keys.includes("channels"))(data.coverage??={}).channels={management:false,metrics:false,span:oldSpan};
       data.covered=runs.filter(r=>r.account&&r.complete).map(r=>r.platform);
       for(const a of data.rows)if(a.seen===id&&a.lifecycle&&qualified(a,rules)){
-        a.lifecycle=null;data.changes.push(key(a));
+        a.lifecycle=null;delete a.watchBase;data.changes.push(key(a));
       }
-      await save(path.join(dir,"snapshots",id+".json"),data,{exclusive:true});
+      await save(join(dir,"snapshots",id+".json"),data,{exclusive:true});
       await writeLedger(data,dir);
     }
     if(!data||data.slot!==slot)fail("本组尚无台账");
-    if(cloud)check((await read(path.join(dir,"current.json")))?.id===data.id,"请先完成本组采集");
-    const range=data.coverage?.channels?.span;
-    const included=a=>keys.includes(a.platform)&&
-      (a.platform!=="channels"||inSpan(a,range))&&(media==="both"||a.media===media)&&
-      !(a.time.slice(0,7)<g.startMonth)&&age(a)>=(g.stats?.minAgeDays??0);
-    const rows=data.rows.filter(included);
-    const view={slot,coverage:data.coverage,id:data.id,observedAt:data.observedAt,media,rows,gaps:data.gaps,
-      pending:data.pending.filter(a=>keys.includes(a.platform)&&(!a.time||!a.media||included(a)))};
+    const {id,observedAt,gaps,coverage,missed,carried}=data;
+    const included=a=>keys.includes(a.platform)&&(a.platform!=="channels"||inSpan(a,coverage?.channels?.span))&&
+      (media==="both"||a.media===media)&&!(a.time.slice(0,7)<g.startMonth)&&age(a)>=(g.stats?.minAgeDays??0);
+    const rows=data.rows.filter(included),fresh=rows.filter(a=>a.seen===id);
+    const pending=data.pending.filter(a=>keys.includes(a.platform)&&(!a.time||!a.media||included(a)));
+    const view={slot,coverage,id,observedAt,media,rows,gaps,pending};
     const active=keys.filter(k=>data.covered?.includes(k));
-    const summary=Object.fromEntries([...group(rows,a=>a.platform)].map(([k,list])=>[k,totals(list)]));
-    const candidates=op==="collect"&&rules.autoListOnStats?autoList(data,active,rules):undefined;
-    const recent=rows.filter(a=>a.seen===data.id&&!a.lifecycle&&age(a)<=7&&qualified(a,rules));
-    const groups=await registry();
-    if(cloud)check(active.length&&keys.every(k=>active.includes(k))&&digest(groups[slot].output)===digest(out)&&
-      groups[slot].management!=="external","目标已变更或覆盖不足，已保留本机台账，飞书未同步");
-    const files=cloud?await (await import("./feishu.js")).sync(out,view,active,groups[slot].accounts,g.startMonth):
-      await output(view,out,Object.keys(groups).length>1?g.name:"",dir);
-    return {id:data.id,slot,media,coverage:data.coverage,files,gaps:data.gaps,pending:data.pending.length,summary,candidates,changes:op==="collect"?
-      data.rows.filter(a=>data.changes.includes(key(a))).map(a=>({platform:a.platform,id:a.workId||a.link,status:status(a)})):[],recent,
-      counts:Object.fromEntries([...group(rows.filter(a=>a.seen===data.id),a=>[a.platform,a.media,a.state].join("-"))].map(([k,v])=>[k,v.length]))};
+    const summarize=(list,by,fn)=>Object.fromEntries([...group(list,by)].map(([k,v])=>[k,fn(v)]));
+    const changed=new Set(collecting?data.changes:[]);
+    const changes=data.rows.filter(a=>changed.has(key(a))).map(a=>({platform:a.platform,id:a.workId||a.link,status:status(a)}));
+    const result={id,slot,media,coverage,missed,carried,gaps,pending:pending.length,changes,
+      watchDelta:watchDelta(data,keys,rules),summary:summarize(rows,a=>a.platform,totals),
+      candidates:collecting&&rules.autoListOnStats?autoList(data,active,rules):undefined,
+      recent:fresh.filter(a=>!a.lifecycle&&age(a)<=7&&qualified(a,rules)),
+      counts:summarize(fresh,a=>[a.platform,a.media,a.state].join("-"),v=>v.length)};
+    const groups=await registry(),retry="stats export --platform "+keys.join(",");
+    if(!cloud)result.files=await output(view,out,Object.keys(groups).length>1?g.name:"",dir);
+    else try{
+      check((await read(join(dir,"current.json")))?.id===data.id,"请先完成本组采集");
+      const current=groups[slot];
+      check(active.length&&keys.every(k=>active.includes(k))&&digest(current.output)===digest(out)&&
+        current.management!=="external","目标已变更或覆盖不足，请先核对本组配置与采集结果");
+      result.files=await (await import("./feishu.js")).sync(out,view,active,current.accounts,g.startMonth);
+      if(result.files.error){
+        const {error:reason,missing}=result.files;
+        result.error={stage:"preflight",reason,missing};
+        result.next="先补建缺失月表并确认映射，再执行 "+retry;
+      }
+    }catch(e){
+      result.error={stage:e.stage||"preflight",reason:e.message,tables:e.tables};
+      result.next=active.length===keys.length?retry:"补齐未覆盖平台后同步";
+    }
+    return result;
   });
 }

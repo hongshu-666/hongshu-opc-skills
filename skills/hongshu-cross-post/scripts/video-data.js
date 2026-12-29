@@ -1,6 +1,5 @@
-import {check} from "./control.js";
+import {check,config,minute,native,norm,cst,statusConflict,validMinute} from "./control.js";
 import {goto,visible} from "./page.js";
-import {config,minute,native,norm,cst,validMinute} from "./platforms.js";
 
 const count=v=>Number.isSafeInteger(v)&&v>=0?v:null;
 
@@ -23,7 +22,10 @@ export function biliRow({Archive:a,stat:s},uid,pinned){
   const live=validMinute(time)&&time<=cst()&&a.state===0&&a.state_desc==="开放浏览"&&
     !a.limit_state&&a.is_only_self===0&&a.no_public===0&&a.attrs?.is_owner===1&&
     a.attrs.no_public===0&&!a.attrs.is_coop&&!(minute(a.dtime)>cst());
-  return {workId:a.bvid,aid:a.aid,time,title:norm(a.title),caption:norm(a.desc),
+  const at=minute(a.dtime);
+  const status=live?"已发布":statusConflict.test(a.state_desc)?"审核未通过":
+    /^定时发布/.test(a.state_desc)&&at>cst()?"定时发布":/^审核中$/.test(a.state_desc)?"审核中":"";
+  return {workId:a.bvid,aid:a.aid,time,at,status,duration:a.duration,title:norm(a.title),caption:norm(a.desc),
     media:"video",pinned,state:live?"published":"protected",metrics:{views:count(s.view),likes:count(s.like)}};
 }
 async function biliPages(p,first,scroll){
@@ -44,14 +46,21 @@ async function biliPages(p,first,scroll){
   }
   throw Error("稿件列表超出覆盖范围");
 }
+export async function management(p,k,uid,pinned=null){
+  if(k==="channels"){
+    await goto(p,wx);
+    return (await posts(p)).map(channelRow);
+  }
+  const rows=(await biliPages(p,()=>goto(p,config(k).list))).map(x=>biliRow(x,uid,pinned));
+  for(const key of ["workId","aid"])check(new Set(rows.map(a=>a[key])).size===rows.length,"重复稿件编号");
+  return rows;
+}
 async function bili(p,uid,gaps){
   const cfg=config("bilibili");
   const top=visible(p,".top-video");
   await top.first().waitFor({timeout:3000}).catch(()=>{});
   const pinned=await top.count()===1&&await visible(p,".top-video--empty").count()===1?false:null;
-  const raw=await biliPages(p,()=>goto(p,cfg.list));
-  const rows=raw.map(x=>biliRow(x,uid,pinned));
-  for(const key of ["workId","aid"])check(new Set(rows.map(a=>a[key])).size===rows.length,"重复稿件编号");
+  const rows=await management(p,"bilibili",uid,pinned);
   // 切换视频列表提供按整稿归因的涨粉数，分 P 不重复计算。
   const sample=rows.find(a=>a.state==="published");
   if(sample)try{
@@ -99,7 +108,9 @@ export function channelRow(a){
   check(native("channels",workId)&&a.exportId===workId,"视频号原生编号缺失或冲突");
   const live=validMinute(time)&&time<=cst()&&a.visibleType===1&&a.status===1&&a.objectType===0&&
     a.permissionFlag===0&&a.desc?.mediaType===4&&a.disableInfo?.isDisabled===false;
-  return {workId,time,media:"video",title:norm(a.desc?.shortTitle?.[0]?.shortTitle),caption:norm(a.desc?.description),
+  const at=minute(a.publishTime);
+  return {workId,time,at,status:live?"已发布":at>cst()&&a.statusDesc==="定时发表"?"定时发布":"",
+    duration:a.desc?.media?.[0]?.videoPlayLen,media:"video",title:norm(a.desc?.shortTitle?.[0]?.shortTitle),caption:norm(a.desc?.description),
     state:live?"published":"protected",pinned:a.stickyOpStatus===1?false:null,
     metrics:{views:count(a.readCount),likes:count(a.favCount)}};
 }

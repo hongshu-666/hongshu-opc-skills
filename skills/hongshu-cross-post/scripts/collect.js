@@ -1,7 +1,6 @@
-import {fail,check} from "./control.js";
+import {fail,check,digest,withBrowser,config,social,normalizedDate,validMinute,cst,norm,minute,native,
+  mpHome,statusConflict,minuteEpoch} from "./control.js";
 import {owned,visible,appears,goto,exactText,visibleText} from "./page.js";
-import {withBrowser} from "./runtime.js";
-import {config,social,normalizedDate,validMinute,cst,norm,minute,native,mpHome} from "./platforms.js";
 export {cst,norm,minute,native};
 function count(v){
   const s=norm(v).replace(/,/g,""),wan=s.match(/^(\d+)(?:\.(\d{1,4}))?[万w]$/i);
@@ -75,7 +74,7 @@ function scroll(dy){
   el||=document.scrollingElement;
   el.scrollTop=el.scrollHeight;el.dispatchEvent(new Event("scroll",{bubbles:true}));
 }
-export async function socialList(p,k,{failed=false,target,bookings=false}={}){
+export async function socialList(p,k,{failed=false,target,bookings=false,proof=false,first=false}={}){
   const dy=k==="douyin",cfg=config(k),pages=[],seen=new Set(),rows=[];
   let cursor="0",total,prev,last=false;
   const listen=r=>{
@@ -87,15 +86,23 @@ export async function socialList(p,k,{failed=false,target,bookings=false}={}){
       check(r.ok(),"列表请求失败");
       const data=dy?parseDy(body):JSON.parse(body);
       const part=dy?dyPage(data):xhsPage(data,failed);
-      if(bookings){
-        const raw=dy?data.aweme_list:data.data.notes;
+      if(bookings||proof){
         if(dy&&!part.last&&(!part.cursor||![1,true].includes(data.has_more)))fail("分页无效");
-        part.rows=part.rows.map(({workId,title,caption,state},i)=>({
-          workId,key:title||caption.slice(0,40)||workId,at:bookingMinute(raw[i],dy,state)
-        }));
+        const source=dy?data.aweme_list:data.data.notes;
+        for(const [i,row] of part.rows.entries()){
+          const x=source[i],s=x.status;
+          if(bookings||row.state==="scheduled"||x.timer)row.at=bookingMinute(x,dy,x.status?.in_reviewing?"scheduled":row.state);
+          if(!proof)continue;
+          const rejected=dy?s?.is_prohibited||s?.is_delete:statusConflict.test(x.permission_msg);
+          const review=dy&&s?.in_reviewing;
+          row.duration=dy?x.video?.duration/1000:x.duration;
+          row.cover=dy?x.video?.cover?.url_list||[]:[x.cover?.url||x.cover];
+          row.status=rejected?"审核未通过":review?"审核中":row.state==="published"?"已发布":
+            row.at>cst()&&(dy?x.timer?.status===0:minute(x.schedule_post_time)===row.at&&x.permission_code===0&&x.tab_status===1)?"定时发布":"";
+        }
       }
       return {...part,from:u.searchParams.get(dy?"max_cursor":"page")};
-    }).catch(e=>bookings?{error:e instanceof SyntaxError?Error("后台排期响应无法解析"):e}:null));
+    }).catch(e=>bookings||proof?{error:e instanceof SyntaxError?Error("后台排期响应无法解析"):e}:null));
   };
   if(failed)await goto(p,cfg.list);
   p.on("response",listen);
@@ -124,7 +131,7 @@ export async function socialList(p,k,{failed=false,target,bookings=false}={}){
         seen.add(a.workId);rows.push(a);
       }
       if(part.last){last=(!dy||rows.length===total)&&(!bookings||pages.length===i+1);break;}
-      if(target&&seen.has(target))break;
+      if(first||target&&seen.has(target))break;
       await p.waitForTimeout(250);
     }
     if(!rows.length&&!last)fail(k+" 未取得有效作品列表");
@@ -199,7 +206,7 @@ async function analysis(p,mp){
   }
   return out;
 }
-async function mpRecords(p){
+async function mpRecords(p,start){
   const url=new URL(p.url()),token=url.searchParams.get("token");
   if(url.origin!==new URL(mpHome).origin||!token)fail("请重新登录公众号");
   const rows=[];
@@ -228,10 +235,12 @@ async function mpRecords(p){
       temporary:/^https?:\/\/mp\.weixin\.qq\.com\/s\?/.test(a.href)&&/[?&]tempkey=[^&]+/.test(a.href),
       state:/^(已删除|已手动删除|已被删除|已由作者删除)$/.test(norm(a.status))?"deleted":/^(已发表|已群发|群发成功|已发送群发通知)$/.test(norm(a.status))?"published":"pending_verify"});
     if(size<10)return {rows,complete:true};
+    if(start&&part.length&&part.every(a=>mpTime(a.raw)&&mpTime(a.raw).slice(0,7)<start)&&
+      rows.every((a,i)=>a.time&&(!i||rows[i-1].time>=a.time)))return {rows,complete:true,since:start};
   }
   return {rows,complete:false};
 }
-export const collect=(keys,span)=>withBrowser(async ctx=>{
+export const collect=(keys,span,start,prior=[])=>withBrowser(async ctx=>{
   const output=[];
   for(const k of keys){
     const result={platform:k,rows:[],analysis:[],gaps:[]};
@@ -239,7 +248,8 @@ export const collect=(keys,span)=>withBrowser(async ctx=>{
     try{
       const target=await verifiedPage(ctx,k);
       page=target.page;result.account=target.account;
-      Object.assign(result,k==="mp"?await mpRecords(page):social(k)?await socialList(page,k):
+      const older=prior.some(a=>a.platform==="mp"&&a.lifecycle==="pending_delete"&&a.time.slice(0,7)<start);
+      Object.assign(result,k==="mp"?await mpRecords(page,older?null:start):social(k)?await socialList(page,k):
         await (await import("./video-data.js")).videoData(page,k,target.account,result.gaps,span));
       if(k==="xhs"){
         const failed=await socialList(page,k,{failed:true}).catch(()=>null);
@@ -263,3 +273,95 @@ export const collect=(keys,span)=>withBrowser(async ctx=>{
   }
   return output;
 });
+
+// 发表、查询读同一管理列表。只有全量完成才可据此排除重名历史稿。
+export async function works(page,k,uid,first=false){
+  if(!social(k))return (await import("./video-data.js")).management(page,k,uid);
+  const {rows,complete}=await socialList(page,k,{proof:true,first});
+  check(complete||first,"作品列表覆盖不全");
+  return rows;
+}
+function sameTitle(a,r){
+  const name=norm(r.title);
+  if(r.platform==="douyin"&&r.media==="photo"&&r.includeTitle===false){
+    const prefix=norm(r.captionPrefix||name);
+    return prefix&&a.caption.startsWith(prefix)&&(!name||a.caption.startsWith(name));
+  }
+  return name&&(a.title===name||r.platform==="channels"&&a.caption.split(" #")[0]===name);
+}
+// 老批可能仅有封面键、平台链接或发表时间。不能把旧稿当作新增。
+export function match(rows,r){
+  const {platform:k,media,scheduleAt:at,baseline=[],key}=r;
+  const found=rows.filter(a=>{
+    const id=a.workId;
+    if(media&&a.media!==media||!native(k,id))return false;
+    const keys=[id,"video/"+id,"explore/"+id,"noteId="+id,"note_id="+id,"item_id="+id,"aweme_id="+id,"objectId="+id,"discovery/item/"+id];
+    for(const url of a.cover||[]){
+      if(typeof url!=="string"||!/^https?:/.test(url))continue;
+      const path=new URL(url).pathname;
+      keys.push(digest([k,r.title,path]),digest([a.time,path]));
+    }
+    if(key&&!keys.includes(key)||baseline.some(b=>keys.includes(b)||/^20\d\d[年./-]/.test(b)&&minute(b)===a.time))return false;
+    if(!sameTitle(a,r)&&(!key||!native(k,key)||r.includeTitle!=null&&k==="douyin"&&media==="photo"))return false;
+    if(at)return !a.at||a.at===at||!!key||a.at<=cst();
+    const start=new Date(r.started??r.utc).getTime(),time=minuteEpoch(a.time);
+    return key||Number.isFinite(start)&&time>=start-60000&&time<=Date.now()+60000;
+  });
+  check(found.length<=1,"有多条同题新稿，保留记录核对");
+  return found[0];
+}
+export async function receipt(page,t,r,expected,saveKey){
+  const k=r.platform,end=Date.now()+45000,at=r.scheduleAt;
+  let hit,first=true;
+  do{
+    first&&=Date.now()<end-3000;
+    const rows=await works(page,k,t.account.selfPath?.slice(1),first);
+    const a=match(rows,r);
+    if(a){
+      hit=a;
+      if(!r.key){await saveKey(a.workId);r.key=a.workId;}
+      check(!statusConflict.test(a.status),"作品状态异常 "+a.status);
+      if(at?a.status==="定时发布"&&a.at===at:a.status==="已发布"||a.status==="审核中"){
+        if(!at&&r.media==="video"){
+          if(k==="xhs"&&!a.duration){
+            const node=await findCard(page,k,a.workId);
+            const stamp=(await node.innerText()).match(/^(?:\d\d:)?\d\d:\d\d$/m)?.[0];
+            a.duration=stamp?.split(":").reduce((v,n)=>60*v+Number(n),0);
+          }
+          check(a.duration>0&&(!expected||Math.abs(a.duration-expected)<=1),"视频时长未核实");
+        }
+        return {verified:true,key:a.workId,keyType:"platform",workId:a.workId,time:a.time,
+          status:a.status,scheduledAt:at,duration:a.duration};
+      }
+    }
+    await page.waitForTimeout(1500);
+  }while(Date.now()<end);
+  fail(hit&&at?"同稿已出现，未核实预约成功状态与目标分钟":"当前列表尚无可核实的新稿，只能续查");
+}
+
+export function cardIds(el,dy){
+  const values=[el.dataset.id,dy?el.dataset.awemeId:el.dataset.noteId];
+  if(dy){
+    let x=el[Object.keys(el).find(k=>k.startsWith("__reactFiber$"))];
+    for(let i=0;i<6&&x;i++,x=x.return){
+      const p=x.memoizedProps;
+      values.push(p?.item?.aweme_id,p?.data?.aweme_id);
+    }
+  }else{
+    try{
+      const info=JSON.parse(el.getAttribute("data-impression")||"{}");
+      values.push(info?.noteTarget?.value?.noteId);
+    }catch{}
+  }
+  return [...new Set(values.filter(v=>typeof v==="string"||typeof v==="bigint"||Number.isSafeInteger(v)).map(String))];
+}
+export async function findCard(page,k,id){
+  const cards=page.locator(config(k).listCard),matches=[];
+  await cards.first().waitFor();
+  for(const node of await cards.elementHandles()){
+    const ids=await node.evaluate(cardIds,k==="douyin");
+    if(ids.length===1&&ids[0]===id)matches.push(node);
+  }
+  check(matches.length===1,"无法唯一定位原生编号卡片");
+  return matches[0];
+}

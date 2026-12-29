@@ -1,6 +1,5 @@
+import {check,digest,native} from "./control.js";
 import {spawnSync} from "node:child_process";
-import {check,digest} from "./control.js";
-import {native} from "./platforms.js";
 import {mpLink} from "./collect.js";
 import {title,status,values,totals} from "./ledger.js";
 
@@ -28,28 +27,35 @@ export function validate(out){
 }
 function call(ref,op,args=[],writes){
   const [book,id]=ref.split("/");
-  const r=spawnSync("lark-cli",["sheets","+"+op,"--as","user","--spreadsheet-token",book,
-    ...(["workbook-info","cells-set"].includes(op)?[]:["--sheet-id",id]),...args],
-    {encoding:"utf8",input:JSON.stringify(writes),maxBuffer:8388608,timeout:30000});
-  const message="飞书 "+op+" 未完成，请核对授权和表格后重对账";
-  let result;
-  try{result=r.status===0&&JSON.parse(r.stdout);}catch{throw Error(message);}
-  check(result?.ok&&result.identity==="user"&&object(result.data)&&!result.data.has_more&&!result.data.truncated,message);
-  return result.data;
+  for(let n=0;n<2;n++){
+    const r=spawnSync("lark-cli",["sheets","+"+op,"--as","user","--spreadsheet-token",book,
+      ...(["workbook-info","cells-set"].includes(op)?[]:["--sheet-id",id]),...args],
+      {encoding:"utf8",input:JSON.stringify(writes),maxBuffer:16777216,timeout:30000});
+    let result;
+    try{result=JSON.parse(r.stdout);}catch{}
+    const d=result?.data;
+    if(r.status===0&&result?.ok&&result.identity==="user"&&object(d)&&!d.has_more&&!d.truncated)return d;
+    const reason=String(r.error?.code||result?.error?.message||result?.msg||r.stderr||
+      (d?"回读不完整":"未收到有效结果")).replace(/https?:\S+|[\w-]{22,}/g,"[已隐藏]").slice(0,180);
+    if(writes||n||!/timeout|ETIMEDOUT|ECONNRESET|EAI_AGAIN|超时|\b(?:429|50[234])\b/i.test(reason))
+      throw Error(op+" "+reason);
+  }
 }
 const column=n=>n?column(Math.floor((n-1)/26))+String.fromCharCode(65+(n-1)%26):"";
 const filled=c=>c.rich_text?.length||c.multiple_values?.length||c.value!=null&&c.value!=="";
-function grid(ref,head){
-  const id=ref.split("/")[1],tabs=call(ref,"workbook-info").sheets.filter(t=>t.sheet_id===id),t=tabs[0];
+function grid(ref,head,books){
+  const [book,id]=ref.split("/");
+  if(!books.has(book))books.set(book,call(ref,"workbook-info").sheets);
+  const tabs=books.get(book).filter(t=>t.sheet_id===id),t=tabs[0];
   const info=call(ref,"sheet-info",["--include","hidden_rows,hidden_cols,merges"]);
   check(tabs.length===1&&!t.is_hidden&&Number.isInteger(t.column_count)&&t.column_count>=head.length&&t.row_count>=1&&
     !(t.merged_cells_count>0)&&[info.hidden_rows,info.hidden_columns,info.hidden_cols,info.merged_cells,info.merges]
       .every(v=>v===undefined||Array.isArray(v)&&!v.length),"请核对子表列数、隐藏行列或合并格");
   // 读满物理列，右侧空列不参与写入和对账。
-  const rows=[],width=t.column_count,step=Math.max(1,Math.min(100,Math.floor(2000/width)));
+  const rows=[],width=t.column_count,step=Math.max(1,Math.floor(12000/width));
   for(let n=1;n<=t.row_count;n+=step){
     const end=Math.min(n+step-1,t.row_count),area="A"+n+":"+column(width)+end;
-    const [b]=call(ref,"cells-get",["--range",area,"--include","value,formula,style"]).ranges;
+    const [b]=call(ref,"cells-get",["--range",area,"--include","value,formula,style","--max-chars","5000000"]).ranges;
     check(!b.truncated&&b.actual_range===area&&b.col_indices.length===width&&
       b.col_indices.every((c,i)=>c===column(i+1))&&b.cells.length===end-n+1,"飞书读页不完整");
     b.cells.forEach((r,i)=>{
@@ -125,19 +131,31 @@ export function sync(out,data,keys,accounts,startMonth){
   }
   if(missing.length)return {error:"missing_month_sheet",missing};
   // 全部预检通过才写，明细核对成功后再写首页。部分成功靠下一次差量对账恢复。
-  let updated=0;
-  const plan=[...tasks,...heads].map(([ref,head,expected])=>{
-    const before=grid(ref,head),diff=rows=>changes(ref,head,expected,rows,startMonth);
-    return {ref,head,diff,before,patch:diff(before)};
-  });
-  for(const {ref,head,diff,before,patch} of plan){
-    check(digest(grid(ref,head))===digest(before),"飞书数据发生变化，请重新对账");
-    if(!patch.length)continue;
-    for(let i=0;i<patch.length;i+=100){
-      call(ref,"cells-set",["--writes","-"],patch.slice(i,i+100));
-      check(digest(diff(grid(ref,head)))===digest(patch.slice(i+100)),"飞书回读不符，请重新对账");
+  const books=new Map(),tables=[];
+  let updated=0,stage="preflight";
+  try{
+    const plan=[...tasks,...heads].map(([ref,head,expected])=>{
+      const before=grid(ref,head,books),diff=rows=>changes(ref,head,expected,rows,startMonth);
+      const info={sheet:ref.split("/")[1],updated:0};
+      tables.push(info);
+      return {ref,head,diff,before,patch:diff(before),info};
+    });
+    for(const {ref,head,diff,before,patch,info} of plan){
+      for(let i=0;i<patch.length;i+=100){
+        stage="concurrency";
+        const current=grid(ref,head,new Map());
+        check(!i?digest(current)===digest(before):digest(current)===info.checked,"飞书数据发生变化，请重新对账");
+        const batch=patch.slice(i,i+100);
+        stage="write";call(ref,"cells-set",["--writes","-"],batch);
+        stage="readback";
+        const after=grid(ref,head,new Map());
+        check(digest(diff(after))===digest(patch.slice(i+100)),"飞书回读不符，请重新对账");
+        info.checked=digest(after);
+        info.updated+=batch.length;
+        updated+=batch.length;
+      }
+      delete info.checked;
     }
-    updated+=patch.length;
-  }
-  return {updated};
+    return {updated,tables};
+  }catch(e){throw Object.assign(e,{stage,tables});}
 }

@@ -1,11 +1,15 @@
-import { homedir, platform } from "node:os";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
+import {homedir} from "node:os";
+import {relative,isAbsolute,sep,dirname,join,resolve,delimiter,basename} from "node:path";
+import {fileURLToPath} from "node:url";
+import {createRequire} from "node:module";
 import {readFile,writeFile,rename,mkdir,copyFile,access,constants,realpath,stat} from "node:fs/promises";
-import { spawnSync } from "node:child_process";
+import {spawnSync} from "node:child_process";
 import {randomUUID,createHash} from "node:crypto";
 
+// 本地持久化和临时文件共用系统路径、权限与原子写入约定。
+export {join,dirname,basename,isAbsolute,resolve,randomUUID,readFile,realpath,stat};
+export {parse} from "node:path";
+export {readdir,lstat} from "node:fs/promises";
 // 区分普通 JSON 与追加快照。
 export const loadJson=async file=>JSON.parse(await readFile(file,"utf8"));
 export const createFile=(file,data)=>writeFile(file,data,{flag:"wx",mode:0o600});
@@ -19,30 +23,29 @@ export const absent=e=>{if(e.code!=="ENOENT")throw e;};
 
 export const hashBytes=bytes=>createHash("sha256").update(bytes).digest("hex");
 export function outside(dir,target){
-  const rel=path.relative(dir,target);
-  return path.isAbsolute(rel)||rel===".."||rel.startsWith(".."+path.sep);
+  const rel=relative(dir,target);
+  return isAbsolute(rel)||rel===".."||rel.startsWith(".."+sep);
 }
 
-export const here = path.dirname(fileURLToPath(import.meta.url));
-const appData =
-  platform() === "darwin"
-    ? path.join(homedir(), "Library", "Application Support")
-    : platform() === "win32"
-      ? process.env.LOCALAPPDATA || path.join(homedir(), "AppData", "Local")
-      : process.env.XDG_DATA_HOME || path.join(homedir(), ".local", "share");
-export const base = path.resolve(process.env.CROSSPOST_HOME || path.join(appData, "HongshuCrosspost"));
-export let home=base, root=path.resolve(process.env.CROSSPOST_DATA||base), slot="default";
-export function slotDir(id) {
-  if(id==="default")return base;
+const {env,platform}=process,win=platform==="win32",mac=platform==="darwin";
+export const here=dirname(fileURLToPath(import.meta.url));
+const appData=mac?join(homedir(),"Library","Application Support"):
+  win?env.LOCALAPPDATA||join(homedir(),"AppData","Local"):env.XDG_DATA_HOME||join(homedir(),".local","share");
+export const base=resolve(env.CROSSPOST_HOME||join(appData,"HongshuCrosspost"));
+const data=resolve(env.CROSSPOST_DATA||base);
+export let home=base,root=data,slot="default";
+export function slotDir(id,dir=base){
+  if(id==="default")return dir;
   if(!/^[a-f0-9]{16}$/.test(id))throw Error("账号组标识无效");
-  return path.join(base,"profiles",id);
+  return join(dir,"profiles",id);
 }
 export function activate(id){
-  home=slotDir(id);slot=id;
-  if(id!=="default")root=process.env.CROSSPOST_DATA?path.resolve(process.env.CROSSPOST_DATA,"profiles",id):home;
+  home=slotDir(id);
+  root=slotDir(id,data);
+  slot=id;
 }
-const runtime = path.join(base, "runtime");
-export const requireRuntime = createRequire(path.join(runtime, "package.json"));
+const runtime = join(base, "runtime");
+export const requireRuntime = createRequire(join(runtime, "package.json"));
 export const pinned=()=>createRequire(import.meta.url)("./package.json").dependencies["playwright-core"];
 
 export function browserEngine() {
@@ -51,10 +54,10 @@ export function browserEngine() {
   return requireRuntime("playwright-core").chromium;
 }
 export async function chrome(){
-  const mac="Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-  const paths=platform()==="darwin"?["/"+mac,path.join(homedir(),mac)]:
-    platform()==="win32"?[process.env.PROGRAMFILES,process.env["PROGRAMFILES(X86)"],process.env.LOCALAPPDATA]
-      .filter(Boolean).map(dir=>path.join(dir,"Google","Chrome","Application","chrome.exe")):
+  const app="Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  const paths=mac?["/"+app,join(homedir(),app)]:
+    win?[env.PROGRAMFILES,env["PROGRAMFILES(X86)"],env.LOCALAPPDATA]
+      .filter(Boolean).map(dir=>join(dir,"Google","Chrome","Application","chrome.exe")):
     ["/usr/bin/google-chrome","/opt/google/chrome/chrome"];
   for(const file of paths){
     try{await access(file);return file;}catch{}
@@ -62,15 +65,15 @@ export async function chrome(){
   throw Error("请从 https://www.google.cn/chrome/ 安装 Chrome，然后继续");
 }
 async function npmCli() {
-  const bin=path.dirname(process.execPath), cli="node_modules/npm/bin/npm-cli.js";
-  const candidates=platform()==="win32"?[path.join(bin,cli)]:[
-    path.resolve(bin,"../lib",cli), path.resolve(bin,"../libexec/lib",cli), path.join(bin,"npm"),
-    ...(process.env.PATH||"").split(path.delimiter).filter(Boolean).map(dir=>path.resolve(dir,"npm"))
+  const bin=dirname(process.execPath), cli="node_modules/npm/bin/npm-cli.js";
+  const candidates=win?[join(bin,cli)]:[
+    resolve(bin,"../lib",cli), resolve(bin,"../libexec/lib",cli), join(bin,"npm"),
+    ...(env.PATH||"").split(delimiter).filter(Boolean).map(dir=>resolve(dir,"npm"))
   ];
   for(const candidate of candidates){
     try{
       const target=await realpath(candidate);
-      if(path.basename(target)!=="npm-cli.js" || !(await stat(target)).isFile())continue;
+      if(basename(target)!=="npm-cli.js" || !(await stat(target)).isFile())continue;
       await access(target,constants.R_OK);
       return target;
     }catch{}
@@ -84,11 +87,11 @@ export async function setup() {
   } catch {
     await privateDir(runtime);
     for (const name of ["package.json", "package-lock.json"])
-      await copyFile(path.join(here, name), path.join(runtime, name));
+      await copyFile(join(here, name), join(runtime, name));
     const npm=await npmCli();
     const install=(registry)=>spawnSync(process.execPath,[
       npm,"ci","--ignore-scripts","--no-audit","--no-fund","--fetch-retries=1",
-      "--fetch-timeout=20000","--registry="+registry,"--replace-registry-host=always","--cache",path.join(runtime,"cache")
+      "--fetch-timeout=20000","--registry="+registry,"--replace-registry-host=always","--cache",join(runtime,"cache")
     ],{cwd:runtime,encoding:"utf8",maxBuffer:4*1024*1024});
     let run=install("https://registry.npmjs.org");
     if(run.status!==0 && /EAI_AGAIN|ETIMEDOUT|ENOTFOUND|ECONNRESET|ECONNREFUSED|ERR_SOCKET_TIMEOUT|HTTP 50[234]/i.test(run.stderr||""))
@@ -101,18 +104,14 @@ export async function setup() {
 export const busyHint="专用浏览器正被占用。请等待任务结束，或保存编辑并关闭手动打开的专用 Chrome 全部标签页后重试。见 references/access.md。";
 const quietContexts = new WeakSet();
 export async function requestHuman(page, message) {
-  if (quietContexts.has(page.context())) {
-    const error = Error(message);
-    error.handoff = {status:"needs_user", message, requiresVisibleLogin:true, pageKept:false};
-    throw error;
-  }
-  await page.bringToFront();
+  if(!quietContexts.has(page.context()))return page.bringToFront();
+  throw Object.assign(Error(message),{handoff:{status:"needs_user",message,requiresVisibleLogin:true,pageKept:false}});
 }
 export async function launch({ visible = false } = {}) {
   try{
     const executablePath=await chrome();
     await privateDir(home);
-    const context=await browserEngine().launchPersistentContext(path.join(home,"profile"),{
+    const context=await browserEngine().launchPersistentContext(join(home,"profile"),{
       executablePath,headless:!visible,chromiumSandbox:true,
       viewport:visible?null:{width:1440,height:900},acceptDownloads:false,
       args:["--no-first-run","--no-default-browser-check"]
@@ -134,18 +133,15 @@ export async function withBrowser(fn,visible=false){
 }
 
 // 同窗开后台标签。
-export async function backgroundTab(context) {
-  const anchor = context.pages().find(page => !page.isClosed());
-  if (!anchor) return context.newPage();
-  const connection = await context.newCDPSession(anchor);
-  const url = "about:blank#crosspost-" + randomUUID();
-  try {
-    const [page] = await Promise.all([
-      context.waitForEvent("page", { predicate: tab => tab.url() === url }),
-      connection.send("Target.createTarget", { url, background: true, newWindow: false }),
+export async function backgroundTab(ctx){
+  const anchor=ctx.pages().find(p=>!p.isClosed());
+  if(!anchor)return ctx.newPage();
+  const cdp=await ctx.newCDPSession(anchor),url="about:blank#crosspost-"+randomUUID();
+  try{
+    const [page]=await Promise.all([
+      ctx.waitForEvent("page",{predicate:p=>p.url()===url}),
+      cdp.send("Target.createTarget",{url,background:true,newWindow:false})
     ]);
     return page;
-  } finally {
-    await connection.detach();
-  }
+  }finally{await cdp.detach();}
 }

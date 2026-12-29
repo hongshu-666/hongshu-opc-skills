@@ -1,11 +1,9 @@
-import {fail,check} from "./control.js";
+import {fail,check,digest,config,actualTitle,
+  readFile} from "./control.js";
 import {musicRequest} from "./config.js";
-import {readFile} from "node:fs/promises";
-import {topics,douyinBody,xhsBody,typeRichText} from "./editor.js";
+import {topics,originalSwitch,douyinBody,xhsBody,typeRichText} from "./editor.js";
 import {compareImages,thumbnail} from "./evidence.js";
-import {originalSwitch} from "./original.js";
 import {fitPhotoPage} from "./account.js";
-import {config,actualTitle} from "./platforms.js";
 import {editorStep,enterEditor,editorOrigin,exactButton,appears,readText,displayText,goto,exactText,waitHidden,waitAttached} from "./page.js";
 
 const fields={
@@ -13,7 +11,7 @@ const fields={
   xhs:{title:'input[placeholder*="填写标题"]',body:xhsBody,thumb:'.format-img .img.preview',file:'input.upload-input[multiple][type=file]'},
   mp:{title:'.title-editor__input .ProseMirror',body:'.share-text__input .ProseMirror',thumb:'.image-selector__bottom-list-item',file:'.js_upload_btn_container input[type=file][multiple][accept*="image/bmp"]'}
 };
-const coreLines=s=>String(s).replace(/[\u200b\ufeff]/g,"").split(/\r?\n/).map(displayText).filter(Boolean);
+const coreLines=s=>String(s).split(/\r?\n/).map(displayText).filter(Boolean);
 function mpImages({selector,count,diagnose}){
   const visible=e=>{
     const rect=e.getBoundingClientRect(),style=getComputedStyle(e);
@@ -30,7 +28,7 @@ function mpImages({selector,count,diagnose}){
   return diagnose?{ready,loading,cover:!cov.length?"无独立封面":cover?"就绪":"未就绪"}:
     cover&&!loading&&es.length===count&&ready===count;
 }
-export async function checkImages(p,k,m,stage="上传后核对"){
+export async function checkImages(p,k,m,stage="上传后核对",prior){
   const selector=fields[k].thumb,nodes=p.locator(selector),count=m.photos.length;
   try{
     await waitAttached(nodes.nth(count-1),40000);
@@ -42,6 +40,9 @@ export async function checkImages(p,k,m,stage="上传后核对"){
     fail("公众号图文 · "+stage+"超时，已就绪 "+(s?.ready??"未知")+"/"+count+"，封面"+(s?.cover??"未知")+"，可见加载提示"+(!s?"未知":s.loading?"有":"无")+(stage==="草稿重开核对"?"，已点击保存，仅可续查":"，尚未点击保存"));
   }
   const uris=await nodes.evaluateAll(es=>es.map(e=>e.currentSrc||e.src||getComputedStyle(e).backgroundImage.match(/^url\(["']?(.+?)["']?\)$/)?.[1]));
+  check(uris.length===count&&uris.every(Boolean),"图文槽位缺失");
+  const sourceHash=digest(uris);
+  if(prior===sourceHash)return;
   const thumbs=[],crops=[];
   for(const [index,uri] of uris.entries()){
     check(uri,"有一张预览未生成");
@@ -58,7 +59,7 @@ export async function checkImages(p,k,m,stage="上传后核对"){
   const originals=await Promise.all(m.photos.map(f=>readFile(f.file,"base64")));
   const scores=await p.evaluate(compareImages,{mode:"batch",originals,thumbs,crops});
   if(scores.some((r,i)=>r[i]>.12||r.some((s,j)=>i!==j&&m.photos[i].sha256!==m.photos[j].sha256&&s<=r[i])))fail("官网预览与原图逐页比对失败："+JSON.stringify(scores.map(r=>r.map(s=>+s.toFixed(3)))));
-  return {count:scores.length,distances:scores.map((r,i)=>+r[i].toFixed(4))};
+  return {sourceHash,count:scores.length,distances:scores.map((r,i)=>+r[i].toFixed(4))};
 }
 export function chooseMusic(rows,m,complete){
   if(!complete&&(!m.artist||!m.duration))fail("音乐列表不完整，无法确认唯一版本");

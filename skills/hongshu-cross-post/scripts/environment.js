@@ -1,26 +1,23 @@
-import path from "node:path";
-import {realpath} from "node:fs/promises";
+import {chrome,home,browserEngine,pinned,requireRuntime,binding,route,platformNames as platforms,
+  join,realpath} from "./control.js";
 import {fileURLToPath} from "node:url";
-import {chrome,home,browserEngine,pinned,requireRuntime} from "./runtime.js";
-import {binding,route,platforms} from "./control.js";
 
 export async function environment(){
-  const result={ready:false,cached:false,profile:path.join(home,"profile"),
-    node:{version:process.versions.node,file:process.execPath},chrome:null,playwright:null,accounts:{},needs:[]};
-  if(Number(process.versions.node.split(".")[0])<20)result.needs.push("安装 Node.js 20 或更新的 LTS 版");
-  try{result.chrome=await chrome();}catch(e){result.needs.push(e.message);}
+  const node={version:process.versions.node,file:process.execPath},accounts={},needs=[];
+  let file=null,playwright=null;
+  if(parseInt(node.version)<20)needs.push("安装 Node.js 20 或更新的 LTS 版");
+  try{file=await chrome();}catch(e){needs.push(e.message);}
   try{
-    result.playwright=requireRuntime("playwright-core/package.json").version;
+    playwright=requireRuntime("playwright-core/package.json").version;
     browserEngine();
-  }catch{result.needs.push("运行 setup 安装锁定的 playwright-core "+pinned());}
-  for (const platform of platforms) {
-    const account=await binding(platform);
-    if(typeof account?.display==="string")result.accounts[platform]=account.uid?{display:account.display,uid:account.uid}:account.display;
+  }catch{needs.push("运行 setup 安装锁定的 playwright-core "+pinned());}
+  for(const k of platforms){
+    const {display,uid}=await binding(k)||{};
+    if(typeof display==="string")accounts[k]=uid?{display,uid}:display;
   }
-  result.ready=!result.needs.length;
-  return result;
+  return {ready:!needs.length,cached:false,profile:join(home,"profile"),node,chrome:file,playwright,accounts,needs};
 }
-if (process.argv[1] && await realpath(process.argv[1]).catch(() => null) === fileURLToPath(import.meta.url)) {
+if(process.argv[1]&&await realpath(process.argv[1]).catch(()=>null)===fileURLToPath(import.meta.url)){
   try {
     await route("env",["status"]);
     const value = await environment();
