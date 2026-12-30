@@ -12,7 +12,8 @@
 - **B 站** `bilibili_collect.py prepare --output-dir <交付目录> <作品链接>`。同篇材料用 `--subtitle`、`--media`、`--info-json`，旧目录用 `--work-dir`。按 BV/av+p 核身，缺 p 为 P1。优先完整中文字幕（人工 zh-CN 优先）。手传字幕单独核验，不与媒体或声纹同传，需声纹再用 diarize。
 - **小红书** `xiaohongshu_collect.py prepare --source <媒体凭证.json> --output-dir <交付目录>`。`--work-dir` 指批次根，按 ID 隔离并保留预算。优先同 ID 已核小体积有声流。优先取同篇原始发布日期，缺时回退编辑日，仍缺年按共用规则。
 
-抽帧核视频轨，封面不算。小红书用本篇原媒体。抖音仅音轨时，抽帧加 `--fetch` 按需补旁路视频，历史任务或链接过期用 `browser_collect.js media` 重取本篇凭证存至本篇 `visual/fresh-media.json`（不覆盖原 `source.json`），再加 `--source <凭证.json>`，严禁换主媒体重跑 ASR。B 站字幕或音频默认不补视频，明确要求或强线索才加 `--fetch` 取同分 P 低码率流一次，共用四次额度。无法看图、无可读轨或受限留待核报缺口，不重启浏览器。
+本地真视频轨核片尾，音频内嵌封面不算。纯音轨、B站字幕不为片尾自动补视频或占用获取额度。
+抽帧核视频轨。小红书用本篇原媒体。抖音仅音轨时，抽帧加 `--fetch` 按需补旁路视频，历史任务或链接过期用 `browser_collect.js media` 重取本篇凭证存至本篇 `visual/fresh-media.json`（不覆盖原 `source.json`），再加 `--source <凭证.json>`，严禁换主媒体重跑 ASR。B 站字幕或音频默认不补视频，明确要求或强线索才加 `--fetch` 取同分 P 低码率流一次，共用四次额度。无法看图、无可读轨或受限留待核报缺口，不重启浏览器。
 
 [补转、画面与成稿](recording.md#视频与图文处理校对)
 

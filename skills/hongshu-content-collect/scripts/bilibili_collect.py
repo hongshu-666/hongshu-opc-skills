@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
+    activity, check_edit, commit_prepared, retry_in_progress, state_lock,
     acquisition_failure, download_source, media_commands, prepare_result, run_media_cli, run, fetch_side_visual, work_identity,
     USER_AGENT, EnvironmentBlocked, _next_acquisition_route, acquisition,
     clean_topic_title, default_work_root, discard_side,
@@ -141,7 +142,10 @@ def subtitle_draft(work, file, segments, info):
     if len(re.sub(r"\s+", "", text)) < 20 or not inspect_draft_quality(text)["usable"]:
         return None
     asr = dict(text=text, segments=segments, language="zh", source="bilibili_subtitle", subtitle_file=file.name)
-    write_json(work / "asr.json", asr)
+    manifest = work / "manifest.json"
+    with state_lock(manifest):
+        check_edit(manifest)
+        write_json(work / "asr.json", asr)
     return work / "asr.json", asr, info
 
 
@@ -179,134 +183,153 @@ def prepare_one(
         work = work_root / key
         work.mkdir(parents=True, exist_ok=True)
         manifest = work / "manifest.json"
-        extra_info = read_json(info_override.expanduser().resolve()) if info_override else None
-        if not manifest.exists():
-            write_json(manifest, {"status": "acquiring", "key": key, "url": url, "output_dir": str(output_root),
-                                  **({"source_info": extra_info} if extra_info else {})})
-        elif subtitle_override is not None and Path(read_json(manifest).get("media") or "").is_file():
-            raise ValueError("本篇已有媒体，请用独立过程目录核验 --subtitle，保留原件")
-        elif extra_info:
-            record_manifest(manifest, read_json(manifest), source_info=extra_info)
-        if media_override is not None:
-            m_ov = media_override.expanduser().resolve()
-            if not m_ov.is_file() or not m_ov.stat().st_size:
-                raise ValueError("传入的 --media 文件不存在或为空")
-            cur_m = read_json(manifest)
-            cur_attempts = (cur_m.get("acquisition") or {}).get("attempts") or []
-            if not cur_attempts:
-                acquisition(manifest, "begin", route="B")
-            if not cur_attempts or cur_attempts[-1].get("outcome") == "pending":
-                acquisition(manifest, "finish", outcome="success", media=m_ov, info=extra_info)
-            else:
-                record_manifest(manifest, cur_m, media=str(m_ov))
+        with activity(manifest, accept_pending=media_override is not None):
+            if manifest.exists():
+                latest = read_json(manifest)
+                if latest.get("key") != key:
+                    raise ValueError("分 P 不符")
+                if latest.get("status") == "saved" and Path(latest["output_dir"]).resolve() == output_root:
+                    if Path(latest.get("output", "")).is_file():
+                        return {"status": "saved", "url": url, "output": latest["output"], "reused": True}
+                    raise ValueError("已保存的原稿缺失，保留现场")
+                if (latest.get("acquisition", {}).get("visual", {}).get("outcome") == "pending"
+                        or retry_in_progress(latest)):
+                    raise ValueError("旁路或补转尚未结束")
+            extra_info = read_json(info_override.expanduser().resolve()) if info_override else None
+            if not manifest.exists():
+                with state_lock(manifest):
+                    write_json(manifest, {"status": "acquiring", "key": key, "url": url, "output_dir": str(output_root),
+                                          **({"source_info": extra_info} if extra_info else {})})
+            elif subtitle_override is not None and Path(read_json(manifest).get("media") or "").is_file():
+                raise ValueError("本篇已有媒体，请用独立过程目录核验 --subtitle，保留原件")
+            elif extra_info:
+                record_manifest(manifest, read_json(manifest), source_info=extra_info)
+            if media_override is not None:
+                m_ov = media_override.expanduser().resolve()
+                if not m_ov.is_file() or not m_ov.stat().st_size:
+                    raise ValueError("传入的 --media 文件不存在或为空")
+                cur_m = read_json(manifest)
+                cur_attempts = (cur_m.get("acquisition") or {}).get("attempts") or []
+                if not cur_attempts:
+                    acquisition(manifest, "begin", route="B")
+                if not cur_attempts or cur_attempts[-1].get("outcome") == "pending":
+                    acquisition(manifest, "finish", outcome="success", media=m_ov, info=extra_info)
+                elif not cur_m.get("draft"):
+                    record_manifest(manifest, cur_m, media=str(m_ov))
 
-        old = read_json(manifest)
-        local_m = Path(old["media"]).resolve() if old.get("media") and Path(old["media"]).is_file() else None
-        has_local_media = local_m is not None
-        replacing_media = bool(local_m and old.get("draft") and old.get("media_sig") != media_signature(local_m))
-        supplying_sub_dur = bool(extra_info and extra_info.get("duration") and old.get("subtitle_source") and not old.get("duration"))
-        replacing_sub = subtitle_override is not None or supplying_sub_dur
-        if Path(old.get("output_dir", "")).resolve() != output_root:
-            retarget_prepared(manifest, old, output_root)
-        if not replacing_media and not replacing_sub:
-            if old.get("status") == "saved" and Path(old.get("output", "")).is_file():
-                return {"status": "saved", "url": url, "output": old["output"], "reused": True}
-            if old.get("status") == "prepared" and Path(old.get("draft", "")).is_file() and (not speakers or old.get("diarized")):
-                return prepare_result(old, status="prepared", url=url, manifest=str(manifest), draft=old["draft"], reused=True)
-            if old.get("status") == "no_speech":
-                return prepare_result(old)
+            old = read_json(manifest)
+            local_m = Path(old["media"]).resolve() if old.get("media") and Path(old["media"]).is_file() else None
+            if media_override is not None:
+                local_m = m_ov
+            has_local_media = local_m is not None
+            replacing_media = bool(local_m and old.get("draft") and old.get("media_sig") != media_signature(local_m))
+            if replacing_media and media_override is None and old.get("media_sig"):
+                raise ValueError("媒体已变化，请先核实同篇原件")
+            supplying_sub_dur = bool(extra_info and extra_info.get("duration") and old.get("subtitle_source") and not old.get("duration"))
+            replacing_sub = subtitle_override is not None or supplying_sub_dur
+            if Path(old.get("output_dir", "")).resolve() != output_root:
+                retarget_prepared(manifest, old, output_root)
+            if not replacing_media and not replacing_sub:
+                if old.get("status") == "saved" and Path(old.get("output", "")).is_file():
+                    return {"status": "saved", "url": url, "output": old["output"], "reused": True}
+                if old.get("status") == "prepared" and Path(old.get("draft", "")).is_file() and (not speakers or old.get("diarized")):
+                    return prepare_result(old, status="prepared", url=url, manifest=str(manifest), draft=old["draft"], reused=True)
+                if old.get("status") == "no_speech":
+                    return prepare_result(old)
 
-        sub_info, audio_info = work / "sub_probe/sub.info.json", work / "audio.info.json"
-        def cached_info(*paths):
-            return next((info for path in paths if path.is_file() and (info := read_json(path))), None)
+            sub_info, audio_info = work / "sub_probe/sub.info.json", work / "audio.info.json"
+            def cached_info(*paths):
+                return next((info for path in paths if path.is_file() and (info := read_json(path))), None)
 
-        sub_hit = None
-        if subtitle_override is not None:
-            sub_file = subtitle_override.expanduser().resolve()
-            info = extra_info or old.get("source_info") or cached_info(sub_info, audio_info) or {"title": old.get("title") or key}
-            sub_hit = subtitle_draft(work, sub_file, _parse_subtitle_segments(sub_file), info)
-            if not sub_hit:
-                raise ValueError("传入字幕文件有效字数不足或包含异常乱码")
-        elif supplying_sub_dur and not speakers and not has_local_media and (work / "asr.json").is_file():
-            sub_hit = (work / "asr.json", read_json(work / "asr.json"), extra_info)
-        elif not speakers and not has_local_media:
-            stage, tick = "subtitle_probe", time.perf_counter()
-            sub_hit = try_bilibili_subtitles(url, work)
+            sub_hit = None
+            if subtitle_override is not None:
+                sub_file = subtitle_override.expanduser().resolve()
+                info = extra_info or old.get("source_info") or cached_info(sub_info, audio_info) or {"title": old.get("title") or key}
+                sub_hit = subtitle_draft(work, sub_file, _parse_subtitle_segments(sub_file), info)
+                if not sub_hit:
+                    raise ValueError("传入字幕文件有效字数不足或包含异常乱码")
+            elif supplying_sub_dur and not speakers and not has_local_media and (work / "asr.json").is_file():
+                sub_hit = (work / "asr.json", read_json(work / "asr.json"), extra_info)
+            elif not speakers and not has_local_media:
+                stage, tick = "subtitle_probe", time.perf_counter()
+                sub_hit = try_bilibili_subtitles(url, work)
+                if sub_hit is not None:
+                    timings["subtitle_probe"] = round(time.perf_counter() - tick, 3)
+
             if sub_hit is not None:
-                timings["subtitle_probe"] = round(time.perf_counter() - tick, 3)
-
-        if sub_hit is not None:
-            asr_path, asr, info = sub_hit
-            duration = float(info.get("duration") or 0) or None
-            body, speaker_count = merge_transcript(asr, None, duration)
-            draft = work / "draft.txt"
-            quality = write_draft(draft, body)
-            state = read_json(manifest)
-            state.update(_work_metadata(key, url, info), status="prepared" if quality["usable"] else "invalid_draft", draft=str(draft), draft_quality=quality,
-                         duration=duration, speaker_count=speaker_count, diarized=speakers, asr=str(asr_path),
-                         media="", media_sig="", subtitle_source=asr.get("subtitle_file") or "bilibili_subtitle")
-        else:
-            stage, tick = "download", time.perf_counter()
-            state = read_json(manifest)
-            attempts = state.get("acquisition", {}).get("attempts", [])
-            if state.get("acquisition", {}).get("blocked"):
-                raise RuntimeError("本条已明确受限，不换路")
-            if attempts and attempts[-1]["outcome"] == "pending":
-                return {"status": "acquisition_unknown", "manifest": str(manifest), "url": url}
-            if state.get("media") and Path(state["media"]).is_file():
-                media = Path(state["media"]).resolve()
-                info = state.get("source_info") or cached_info(audio_info, sub_info)
-                if not info:
-                    probed = probe_media(media, require_audio=True)
-                    info = {
-                        "title": state.get("raw_title") or state.get("title") or key,
-                        "uploader": state.get("author") or "",
-                        "published": state.get("published") or "",
-                        "like_count": state.get("likes") if "likes" in state else state.get("like_count"),
-                        "duration": state.get("duration") or probed.get("duration"),
-                        "description": state.get("description") or "",
-                    }
+                asr_path, asr, info = sub_hit
+                duration = float(info.get("duration") or 0) or None
+                body, speaker_count = merge_transcript(asr, None, duration)
+                draft = work / "draft.txt"
+                with state_lock(manifest):
+                    check_edit(manifest)
+                    quality = write_draft(draft, body)
+                state = read_json(manifest)
+                state.update(_work_metadata(key, url, info), status="prepared" if quality["usable"] else "invalid_draft", draft=str(draft), draft_quality=quality,
+                             duration=duration, speaker_count=speaker_count, diarized=speakers, asr=str(asr_path),
+                             media="", media_sig="", subtitle_source=asr.get("subtitle_file") or "bilibili_subtitle")
             else:
-                nxt = _next_acquisition_route(attempts, default_first="A")
-                if nxt is None:
-                    return {"status": "failed", "manifest": str(manifest), "url": url, "error": "四次预算用尽"}
-                if nxt == "B":
-                    return {"status": "needs_media", "route": "B", "manifest": str(manifest), "url": url}
-                acquisition(manifest, "begin", route="A")
-                try:
-                    media = download_source(url, work, audio=True, save_info=True)
-                    info = read_json(work / "audio.info.json")
-                    if extra_info:
-                        info = {**info, **{k: v for k, v in extra_info.items() if v not in (None, "")}}
-                    acquisition(manifest, "finish", outcome="success", media=media, info=info)
-                except Exception as exc:
-                    denied = acquisition_failure(manifest, exc)
-                    return {"status": "blocked" if denied else "needs_media", **({} if denied else {"route": "B"}), "manifest": str(manifest), "url": url, "error": safe_error(exc)}
-            timings[stage] = round(time.perf_counter() - tick, 3)
-            if not media.stat().st_size or info.get("media_incomplete"):
-                raise RuntimeError("媒体为空或已知不完整，保留现场")
+                stage, tick = "download", time.perf_counter()
+                state = read_json(manifest)
+                attempts = state.get("acquisition", {}).get("attempts", [])
+                if state.get("acquisition", {}).get("blocked"):
+                    raise RuntimeError("本条已明确受限，不换路")
+                if attempts and attempts[-1]["outcome"] == "pending":
+                    return {"status": "acquisition_unknown", "manifest": str(manifest), "url": url}
+                if local_m:
+                    media = local_m
+                    info = state.get("source_info") or cached_info(audio_info, sub_info)
+                    if not info:
+                        probed = probe_media(media, require_audio=True)
+                        info = {
+                            "title": state.get("raw_title") or state.get("title") or key,
+                            "uploader": state.get("author") or "",
+                            "published": state.get("published") or "",
+                            "like_count": state.get("likes") if "likes" in state else state.get("like_count"),
+                            "duration": state.get("duration") or probed.get("duration"),
+                            "description": state.get("description") or "",
+                        }
+                else:
+                    nxt = _next_acquisition_route(attempts, default_first="A")
+                    if nxt is None:
+                        return {"status": "failed", "manifest": str(manifest), "url": url, "error": "四次预算用尽"}
+                    if nxt == "B":
+                        return {"status": "needs_media", "route": "B", "manifest": str(manifest), "url": url}
+                    acquisition(manifest, "begin", route="A")
+                    try:
+                        media = download_source(url, work, audio=True, save_info=True)
+                        info = read_json(work / "audio.info.json")
+                        if extra_info:
+                            info = {**info, **{k: v for k, v in extra_info.items() if v not in (None, "")}}
+                        acquisition(manifest, "finish", outcome="success", media=media, info=info)
+                    except Exception as exc:
+                        denied = acquisition_failure(manifest, exc)
+                        return {"status": "blocked" if denied else "needs_media", **({} if denied else {"route": "B"}), "manifest": str(manifest), "url": url, "error": safe_error(exc)}
+                timings[stage] = round(time.perf_counter() - tick, 3)
+                if not media.stat().st_size or info.get("media_incomplete"):
+                    raise RuntimeError("媒体为空或已知不完整，保留现场")
 
-            stage = "transcribe"
-            existing_asr = Path(state.get("asr") or (work / "asr.json"))
-            reuse_sub = existing_asr if (speakers and not replacing_media and state.get("subtitle_source") and existing_asr.is_file()) else None
-            exp_dur = float(info.get("duration") or 0) or probe_media(media, require_audio=True).get("duration")
-            state = read_json(manifest)
-            state["subtitle_source"] = state["subtitle_source"] if reuse_sub else ""
-            state.update(_work_metadata(key, url, info), output_dir=str(output_root))
-            result = prepare_transcript(manifest, state, media, speakers, exp_dur, replacing_media, timings, reuse=reuse_sub)
-            if result is not state:
-                return dict(result, url=url, manifest=str(manifest))
-            if state["status"] == "no_speech":
-                write_json(manifest, state)
-                return prepare_result(state, status="no_speech", url=url, manifest=str(manifest), note=state["note"])
+                stage = "transcribe"
+                existing_asr = Path(state.get("asr") or (work / "asr.json"))
+                reuse_sub = existing_asr if (speakers and not replacing_media and state.get("subtitle_source") and existing_asr.is_file()) else None
+                exp_dur = float(info.get("duration") or 0) or probe_media(media, require_audio=True).get("duration")
+                state = read_json(manifest)
+                state["subtitle_source"] = state["subtitle_source"] if reuse_sub else ""
+                state.update(_work_metadata(key, url, info), output_dir=str(output_root))
+                result = prepare_transcript(manifest, state, media, speakers, exp_dur, replacing_media, timings, reuse=reuse_sub)
+                if result is not state:
+                    return dict(result, url=url, manifest=str(manifest))
+                if state["status"] == "no_speech":
+                    commit_prepared(manifest, state)
+                    return prepare_result(state, status="no_speech", url=url, manifest=str(manifest), note=state["note"])
 
-        timings["prepare_wall"] = round(time.time() - started, 3)
-        hint = has_multi_speaker_hint(str(info.get("title") or key), info.get("description") or "")
-        record_manifest(manifest, state, speaker_limit=3, multi_speaker_hint=hint,
-                        output_dir=str(output_root), started_at_epoch=started, timings=timings)
-        return prepare_result(state, status=state["status"], url=url, manifest=str(manifest), draft=state["draft"],
-                              subtitle_source=state["subtitle_source"] or None, multi_speaker_hint=hint,
-                              draft_quality=state["draft_quality"], timings=timings)
+            timings["prepare_wall"] = round(time.time() - started, 3)
+            hint = has_multi_speaker_hint(str(info.get("title") or key), info.get("description") or "")
+            commit_prepared(manifest, state, replacing=replacing_media, speaker_limit=3, multi_speaker_hint=hint,
+                            output_dir=str(output_root), started_at_epoch=started, timings=timings)
+            return prepare_result(state, status=state["status"], url=url, manifest=str(manifest), draft=state["draft"],
+                                  subtitle_source=state["subtitle_source"] or None, multi_speaker_hint=hint,
+                                  draft_quality=state["draft_quality"], timings=timings)
     except Exception as exc:
         if is_environment_error(exc):
             raise EnvironmentBlocked(safe_error(exc)) from None
@@ -333,9 +356,6 @@ def prepare(
 
 
 def finalize(manifest: Path, reviewed: Path, tags: list[str] | None = None, output_dir: Path | None = None, title_override: str | None = None, verified_silence: bool = False) -> dict:
-    data = read_json(manifest)
-    if data.get("subtitle_source") and not data.get("media") and not (isinstance(data.get("duration"), (int, float)) and float(data["duration"]) > 0):
-        raise ValueError("字幕快车道成稿入库前须提供同篇作品时长（请在 prepare --info-json 提供 duration）以核验覆盖完整性；当前时长未知，已保留候选草稿")
     return finalize_manifest_note(manifest, reviewed, platform="B站", output_dir=output_dir, tags=tags, title_override=title_override, verified_silence=verified_silence)
 
 

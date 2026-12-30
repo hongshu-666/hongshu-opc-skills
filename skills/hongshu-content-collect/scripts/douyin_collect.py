@@ -16,8 +16,9 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
+    activity, check_edit, commit_prepared, state_lock,
     _env_first, fetch_side_visual, side_count, media_commands, prepare_result, run_media_cli, inherit_wav,
-    artifact_hash, FRESH_FILE, B_PAYLOAD,
+    _write_atomic, _replace, artifact_hash, FRESH_FILE, B_PAYLOAD,
     acquisition, cancel_pending_acquisition, checked_draft, clean_douyin_author, clean_topic_title, diarize_existing,
     DirectMediaForbidden, EnvironmentBlocked, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, normalize_published_date,
@@ -74,8 +75,12 @@ def register_consumed(path, data, source, digest, pattern):
     work, raw_f = path.resolve().parent, source.expanduser()
     f = None if raw_f.is_symlink() or raw_f.parent.is_symlink() else raw_f.resolve()
     rel = f.relative_to(work).as_posix() if f and f.is_relative_to(work) else ""
-    if artifact_hash(work, rel, pattern) == digest and read_json(path) == data:
-        record_manifest(path, data, cleanup_artifacts=(data.get("cleanup_artifacts") or {}) | {rel: digest})
+    with state_lock(path, allow_render=True):
+        latest = read_json(path)
+        if (digest and latest.get("id") == data.get("id") and latest.get("url") == data.get("url")
+                and artifact_hash(work, rel, pattern) == digest):
+            latest.setdefault("cleanup_artifacts", {})[rel] = digest
+            write_json(path, latest)
 
 
 def fetch_visual(path, folder, binding, probe, source):
@@ -115,10 +120,18 @@ def import_media(payload_path: Path, output: Path) -> dict[str, Any]:
     del raw
     output = output.expanduser().resolve()
     mfile = output.parent / "manifest.json"
+    with activity(mfile, accept_pending=True):
+        return _import_media(data, digest, output, mfile, payload_path)
+
+
+def _import_media(data, digest, output, mfile, payload_path):
     mdata = read_json(mfile) if mfile.is_file() else {}
     budget = mdata.get("acquisition") or {}
     attempts = budget.get("attempts") or []
     pending = attempts and attempts[-1].get("outcome") == "pending"
+    if (mdata.get("status") == "saved" or mdata.get("media_sig") or budget.get("visual", {}).get("outcome") == "pending"
+            or any(r.get("status") == "started" for r in mdata.get("excerpt_retries", []))):
+        raise ValueError("已有受保护或在途媒体，停止导入")
     if any(a.get("plain_403") and a.get("plain_403_verified") is not True for a in attempts[-2:]):
         raise RuntimeError("旧版 403 未核实响应正文，暂停导入")
     dynamic = any(key in data for key in ("work_id", "page_url", "final_url", "player_duration"))
@@ -162,12 +175,15 @@ def import_media(payload_path: Path, output: Path) -> dict[str, Any]:
         if dynamic and (not probed["duration"] or not math.isfinite(probed["duration"]) or probed["duration"] <= 0
                         or (duration is not None and abs(probed["duration"] - duration) > 0.6)):
             raise RuntimeError("动态媒体文件时长缺失或与已有可信时长不符")
-        part.replace(output)
+        with state_lock(mfile):
+            if (read_json(mfile) if mfile.is_file() else {}) != mdata:
+                raise ValueError("导入状态已变动")
+            _replace(part, output)
     except Exception as exc:
         if wrote_part:
             with suppress(OSError):
                 part.unlink(missing_ok=True)
-        if pending:
+        if pending and read_json(mfile) == mdata:
             if isinstance(exc, OSError) or is_environment_error(exc):
                 cancel_pending_acquisition(mfile)
             else:
@@ -349,6 +365,11 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
 
     work = _resolve_work_dir(iid, target_out, work_dir, info)
     manifest = work / "manifest.json"
+    with activity(manifest):
+        return _prepare(info, iid, canon_url, target_out, explicit_media, work, manifest, speakers, started, started_epoch)
+
+
+def _prepare(info, iid, canon_url, target_out, explicit_media, work, manifest, speakers, started, started_epoch):
     prior: dict[str, Any] = {}
     image_urls = info.get("image_urls") or []
     image_texts = info.get("image_texts") or []
@@ -446,7 +467,7 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         raise RuntimeError("已知媒体不完整；不作为完整录入")
     budget = result.get("acquisition", {})
     if budget.get("blocked"):
-        return record_manifest(manifest, result, status="blocked", error="平台已明确限制访问，停止获取")
+        return commit_prepared(manifest, result, status="blocked", error="平台已明确限制访问，停止获取")
 
     media_kind = info.get("media_kind")
     if not media.is_file() or not media.stat().st_size:
@@ -460,7 +481,7 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
         dl = None
         try:
             if not (last.get("route") == "A" and last.get("outcome") == "failed"):
-                write_json(manifest, result)
+                commit_prepared(manifest, result)
                 try:
                     dl = fetch_verified_media(candidates, "douyin", media, state_path=manifest, route="A",
                                               require_audio=True, expected_duration=expected_dur, attributed_urls=attr_urls)
@@ -482,16 +503,16 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
                 write_json(obs, {"url": result["url"], "videos": [active_video], "audioUrls": script_urls})
                 media_script(obs, script)
                 timings["prepare_total"] = round(time.perf_counter() - started, 3)
-                return record_manifest(manifest, result, status="needs_media", route="B", error=last["detail"],
+                return commit_prepared(manifest, result, status="needs_media", route="B", error=last["detail"],
                                        candidate_urls=candidates, attributed_urls=sorted(attr_urls), expected_duration=expected_dur,
                                        import_target=str(media), media_script=str(script), timings=timings)
         except Exception as exc:
             if last.get("plain_403_verified") is not True:
                 result["acquisition"] = read_json(manifest).get("acquisition", {})
             if result["acquisition"].get("blocked"):
-                return record_manifest(manifest, result, status="blocked", error="平台已明确限制访问，停止获取")
+                return commit_prepared(manifest, result, status="blocked", error="平台已明确限制访问，停止获取")
             local = isinstance(exc, OSError) or is_environment_error(exc)
-            record_manifest(manifest, result, status="environment_blocked" if local else "failed", error=safe_error(exc))
+            commit_prepared(manifest, result, status="environment_blocked" if local else "failed", error=safe_error(exc))
             if local:
                 raise EnvironmentBlocked(safe_error(exc)) from None
             raise
@@ -508,24 +529,31 @@ def prepare_one(source: Path, output_dir: Path | None = None, speakers: bool = F
     use_speakers = bool(speakers or info.get("speakers"))
     result.update(media_kind=media_kind, media=str(media), media_sig=media_signature(media), duration=probed.get("duration") or expected_dur)
     if not replacing_media:
-        write_json(manifest, result)
+        commit_prepared(manifest, result)
     try:
         tx = prepare_transcript(manifest, result, media, use_speakers, result["duration"], replacing_media, timings, start=started)
     except Exception as exc:
         if not replacing_media:
             status = "environment_blocked" if is_environment_error(exc) else "failed"
-            record_manifest(manifest, result, status=status, error=safe_error(exc))
+            commit_prepared(manifest, result, status=status, error=safe_error(exc))
         raise
 
     if tx is not result:
         return {**prior, **tx}
-    write_json(manifest, result)
+    commit_prepared(manifest, result, replacing=replacing_media)
     return prepare_result(result)
 
 
 def recover(manifest: Path) -> dict[str, Any]:
     started = time.perf_counter()
-    original_manifest = manifest.read_bytes()
+    with activity(manifest):
+        with state_lock(manifest):
+            check_edit(manifest)
+            original_manifest = manifest.read_bytes()
+        return _recover(manifest, original_manifest, started)
+
+
+def _recover(manifest, original_manifest, started):
     data = json.loads(original_manifest)
     work, media = Path(data["work_dir"]), Path(data["media"])
     asr = work / "asr.json"
@@ -543,10 +571,13 @@ def recover(manifest: Path) -> dict[str, Any]:
         return stamps
 
     original_asr = asr.read_bytes()
-    (work / "asr-invalid.json").write_bytes(original_asr)
+    sig = media_signature(media)
+    _write_atomic(work / "asr-invalid.json", original_asr)
     before = result_stamp()
     data.update(status="failed", recovery_used=True)
-    write_json(manifest, data)
+    with state_lock(manifest):
+        check_edit(manifest, media, sig)
+        write_json(manifest, data)
     try:
         asr_path, _ = run_asr(media, work, recovery=True)
     except Exception as exc:
@@ -558,16 +589,20 @@ def recover(manifest: Path) -> dict[str, Any]:
         if is_environment_error(exc) and (startup_error or isinstance(exc, PermissionError)):
             with suppress(OSError):  # Keep the reservation if the old files cannot be confirmed or restored.
                 if result_stamp() == before and asr.read_bytes() == original_asr:
-                    manifest.write_bytes(original_manifest)
+                    with state_lock(manifest):
+                        if read_json(manifest) == data:
+                            _write_atomic(manifest, original_manifest)
         raise
     rows = read_json(work / "speakers.json") if (work / "speakers.json").is_file() else None
     body, spk = merge_transcript(read_json(asr_path), rows, data.get("duration"))
     draft = work / "draft.txt"
-    quality = write_draft(draft, body, data.get("duration"))
-    inherit_wav(work, data, quality)
-    data.update(draft=str(draft), draft_quality=quality, speaker_count=spk, status="prepared" if quality["usable"] else "invalid_draft")
-    data.setdefault("timings", {})["recovery"] = round(time.perf_counter() - started, 3)
-    return record_manifest(manifest, data)
+    with state_lock(manifest):
+        data = check_edit(manifest, media, sig)
+        quality = write_draft(draft, body, data.get("duration"))
+        inherit_wav(work, data, quality)
+        data.update(draft=str(draft), draft_quality=quality, speaker_count=spk, status="prepared" if quality["usable"] else "invalid_draft")
+        data.setdefault("timings", {})["recovery"] = round(time.perf_counter() - started, 3)
+        return commit_prepared(manifest, data)
 
 
 def finalize(manifest_path: Path, reviewed_path: Path, output_dir: Path | None = None, title_override: str | None = None, published_override: str | None = None, tags_override: list[str] | None = None, verified_silence: bool = False) -> dict[str, Any]:

@@ -260,6 +260,13 @@ def changes(before, rows):
 
 def process(args):
     path, action = args.path.resolve(), args.action
+    if action in ("init", "mark", "update", "reorder"):
+        with ad.file_lock(path):
+            return _process(args, path, action)
+    return _process(args, path, action)
+
+
+def _process(args, path, action):
     original, lines, first, last, labels, rows = load_table(path)
     newline = "\r\n" if lines[first].endswith("\r\n") else "\n"
     keys = list(rows)

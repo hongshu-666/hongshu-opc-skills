@@ -9,6 +9,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
+    activity, commit_prepared, state_lock,
     acquisition_failure, download_source, media_commands, prepare_result, run_media_cli,
     _next_acquisition_route, acquisition, prepare_images, prepare_transcript,
     _sha256, checked_draft, clean_topic_title, default_work_root, image_count, reassess_repetition,
@@ -64,17 +65,31 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
         state = work / "acquisition.json"
         if state.resolve() == source_path:
             raise ValueError("浏览器凭证须与获取状态文件分开")
-        persisted = state if state.is_file() else work / "manifest.json"
-        prior = read_json(persisted) if persisted.is_file() else {}
-        if prior and prior.get("id") != data["id"]:
-            raise ValueError("获取状态与笔记 ID 不符")
-        data["acquisition"] = prior.get("acquisition", data.get("acquisition", {}))
-        if not data.get("media") and prior.get("media") and Path(prior["media"]).is_file():
-            data["media"] = prior["media"]
-        data.setdefault("content_type", "视频" if data.get("stream_urls") or data.get("media") else "图文")
-        source_path = state
     else:
         work = _resolve_work_dir(source_path, output_dir, data["id"], work_dir, data)
+    manifest = work / "manifest.json"
+    source = state if direct_input else source_path
+    with activity(manifest), activity(source):
+        if direct_input:
+            persisted = source if source.is_file() else manifest
+            prior = read_json(persisted) if persisted.is_file() else {}
+            if prior and prior.get("id") != data["id"]:
+                raise ValueError("获取状态与笔记 ID 不符")
+            data["acquisition"] = prior.get("acquisition", data.get("acquisition", {}))
+            if not data.get("media") and prior.get("media") and Path(prior["media"]).is_file():
+                data["media"] = prior["media"]
+            data.setdefault("content_type", "视频" if data.get("stream_urls") or data.get("media") else "图文")
+        else:
+            expected_id = data["id"]
+            data = read_json(source)
+            if note_id(data["url"]) != expected_id:
+                raise ValueError("凭证身份已变化")
+            data.update(output_dir=str(output_dir), id=note_id(data["url"]))
+            data.setdefault("started_at_epoch", time.time())
+        return _prepare(source, data, speakers, work, output_dir, direct_input, started)
+
+
+def _prepare(source_path, data, speakers, work, output_dir, direct_input, started):
     def _fail(msg): return {"status": "failed", "source": str(source_path), "error": msg}
     raw_pub_disp = str(data.get("published_display") or data.get("published") or "").strip()
     date_rank = lambda d: (2 if d.get("date_kind") == "published" else 1) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(d.get("published") or "").strip()) else 0
@@ -133,7 +148,8 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
 
     if data["content_type"] == "视频":
         if direct_input:
-            write_json(source_path, data)
+            with state_lock(source_path):
+                write_json(source_path, data)
         if data.get("acquisition", {}).get("blocked") or data.get("media_incomplete"):
             raise RuntimeError("来源已受限或媒体已知不完整，停止该条")
         stage = time.perf_counter()
@@ -185,10 +201,9 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
         result = prepare_transcript(manifest, data, media, use_speakers, raw_exp, replacing_media, timings, start=started)
         if result is not data:
             return dict(result, manifest=str(manifest))
+        commit_prepared(manifest, data, replacing=replacing_media)
         if data["status"] == "no_speech":
-            write_json(manifest, data)
             return prepare_result(data, status="no_speech", manifest=str(manifest), id=data["id"], note=data["note"])
-        write_json(manifest, data)
     elif data["content_type"] in ("图文", "纯文字"):
         data["work_dir"] = str(work)
         images = data.get("image_texts", []) if data["content_type"] == "图文" else []
@@ -205,15 +220,8 @@ def prepare(source_path: Path, speakers: bool = False, work_dir: Path | None = N
 
 
 def finalize(manifest: Path, reviewed: Path, tags: list[str] | None = None, output_dir: Path | None = None, title_override: str | None = None, verified_silence: bool = False) -> dict:
-    data = read_json(manifest)
-    target = output_dir if output_dir is not None else data.get("output_dir")
-    if not target or not str(target).strip():
-        raise ValueError("保存到哪个文件夹？")
-    target_dir = Path(target).expanduser().resolve()
-    replace = None
-    if data.get("replace"):
-        replace = replacement({**data, "output_dir": str(target_dir)}, find_existing_work(target_dir, data["url"]))
-    return finalize_manifest_note(manifest, reviewed, platform="小红书", output_dir=target_dir, tags=tags, title_override=title_override, verified_silence=verified_silence, replace_path=replace)
+    return finalize_manifest_note(manifest, reviewed, platform="小红书", output_dir=output_dir, tags=tags,
+                                  title_override=title_override, verified_silence=verified_silence)
 
 
 def main() -> int:

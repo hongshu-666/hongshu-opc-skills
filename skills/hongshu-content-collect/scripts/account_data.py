@@ -15,7 +15,7 @@ import sys
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from media_common import clean_douyin_author, clean_topic_title, read_json as load, same_work, yaml_line
+from media_common import file_lock, _write_atomic, clean_douyin_author, clean_topic_title, read_json as load, same_work, yaml_line
 
 FIELDS = {"title": "title", "likes": "likes_display"}
 STANDARD = ("序号", "选题", "点赞数", "链接", "录入状态")
@@ -31,24 +31,21 @@ def sha(value: bytes) -> str:
 
 
 def write_file(path: Path, content: bytes, *, replace: bool = False) -> dict:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb" if replace else "xb") as stream:
-        stream.write(content)
-        stream.flush()
-        os.fsync(stream.fileno())
+    _write_atomic(path, content, exclusive=not replace)
     if path.read_bytes() != content:
         raise ValueError("readback mismatch; preserve file")
     return {"path": str(path), "bytes": len(content), "sha256": sha(content)}
 
 
 def replace_list(path, original, content, backup=None):
-    if backup:
-        if backup.parent == path.parent or backup.is_symlink() or (backup.exists() and backup.samefile(path)):
-            raise ValueError("请将 --dir 或 --work-dir 指向独立的缓存目录，以便保存原清单备份")
-        write_file(backup, original, replace=True)
-    if path.read_bytes() != original:
-        raise ValueError("清单已被其他窗口修改，停止写入，请重新确认替换")
-    return write_file(path, content, replace=True)
+    with file_lock(path):
+        if backup:
+            if backup.parent == path.parent or backup.is_symlink() or (backup.exists() and backup.samefile(path)):
+                raise ValueError("请将 --dir 或 --work-dir 指向独立的缓存目录，以便保存原清单备份")
+            write_file(backup, original, replace=True)
+        if path.read_bytes() != original:
+            raise ValueError("清单已被其他窗口修改，停止写入，请重新确认替换")
+        return write_file(path, content, replace=True)
 
 
 def url_check(value: str, platform: str, identifier: str | None = None) -> None:
@@ -398,16 +395,17 @@ def main() -> dict:
             raise ValueError("--output explicit destination required")
         content, title_warnings = render_list(result, config, with_date=args.with_date, clean_titles=args.clean_titles, meta=meta, batches=batches)
         path = Path(args.output).resolve()
-        original = path.read_bytes() if path.exists() else None
-        if original is None:
-            result["report"] = write_file(path, content)
-        elif original == content:
-            result["report"] = {"path": str(path), "already_saved": True, "sha256": sha(content)}
-        elif not args.replace:
-            raise ValueError(f"同名清单内容不同，原文件已保留：{path}。确认替换后用 --replace，或指定位置另存。")
-        else:
-            backup = directory / f"replaced-list{path.suffix}"
-            result["report"] = dict(replace_list(path, original, content, backup), backup=str(backup), replaced=True)
+        with file_lock(path):
+            original = path.read_bytes() if path.exists() else None
+            if original is None:
+                result["report"] = write_file(path, content)
+            elif original == content:
+                result["report"] = {"path": str(path), "already_saved": True, "sha256": sha(content)}
+            elif not args.replace:
+                raise ValueError(f"同名清单内容不同，原文件已保留：{path}。确认替换后用 --replace，或指定位置另存。")
+            else:
+                backup = directory / f"replaced-list{path.suffix}"
+                result["report"] = dict(replace_list(path, original, content, backup), backup=str(backup), replaced=True)
         result["title_warnings"] = title_warnings
     else:
         result["requested_count"] = meta.get("count")

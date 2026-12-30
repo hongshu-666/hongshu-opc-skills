@@ -19,12 +19,17 @@ def probe(media):
     s["start_time"] = start = float(s.get("start_time", 0))
     s["offset"] = start - float(meta["format"].get("start_time", 0))
     d = float(s.get("duration", 0))
+    estimate = d if d > 0 else float(meta["format"].get("duration", 0)) - s["offset"]
+    # Decode through EOF. A fixed packet limit can mistake an earlier frame for the last one.
+    tail = frames(f"{max(0, start + estimate - 2)}%")
+    if not tail:
+        raise ValueError("视频末帧无法解码")
+    last = max(float(f["best_effort_timestamp_time"]) for f in tail) - start
     if d <= 0:
-        tail = frames(f"{max(0,float(meta['format']['duration'])-s['offset']-12)}%+#900")
         d = max(float(f["best_effort_timestamp_time"]) + float(f.get("duration_time", 0)) for f in tail) - start
-    if not 0 < d < math.inf:
-        raise ValueError("视频轨时长未知")
-    return dict(s, duration=d)
+    if not 0 <= last < d < math.inf:
+        raise ValueError("视频轨时长或末帧时间无效")
+    return dict(s, duration=d, last_frame_ms=math.floor(last * 1000 + .5))
 
 def targets(args, t, hits):
     d, mode = t["duration"], args.mode
@@ -40,7 +45,9 @@ def targets(args, t, hits):
             return [0], True
         return sorted({d*i/n for i in range(n-1)} | {max(0,d-.15)}), False
     if mode == "tail":
-        return sorted({max(0,d-x) for x in (10,7,4,2,1,.3)}), False
+        # Clamp unreachable targets to the start of the last frame's rounded millisecond.
+        last = (t.get("last_frame_ms", d * 1000) - .5) / 1000
+        return sorted({max(0, min(last, d-x)) for x in (10, 7, 4, 2.0, 1.6, 1.25, .9, .55, .2)}), False
     windows = [args.window] if mode == "window" else [(max(0,h["start"]), min(d,h["end"])) for h in hits]
     if not windows or any(not w or not 0 <= w[0] < w[1] <= d or w[1]-w[0] > 60 for w in windows):
         raise ValueError("请选择轨内至多 60 秒的 --window 起秒 止秒")
@@ -85,10 +92,16 @@ def render(media, track, pts, native, detail, folder, tmp, overlay, crop=None):
         mc.run([mc.executable("ffmpeg"),"-nostdin","-v","error","-i",tmp/"f%d.jpg","-vf",f"tile={layout}:padding=2","-q:v","2",tmp/"page%d.jpg"])
     prefix, pages, ms = os.urandom(6).hex(), {}, list(map(int,times))
     for i in range(0,len(ms),step):
-        out = folder/f"{prefix}-{i//step+1}.jpg"
+        out = tmp/f"{prefix}-{i//step+1}.jpg"
         (tmp/f"{'f' if detail else 'page'}{i//step+1}.jpg").replace(out)
         pages["visual/"+out.name] = ms[i:i+step]
     return pages
+
+def media_signature_changed(data, visual, media):
+    if stream := visual.get("stream"):
+        return mc.media_signature(media) != visual["media_sig"] or mc._sha256(media) != visual["files"][stream]
+    return mc.media_signature(media) != data.get("media_sig")
+
 
 def main(args):
     if args.crop:
@@ -104,6 +117,16 @@ def main(args):
     work, mode = path.parent, args.mode
     if path.name != "manifest.json" or path.stat().st_nlink != 1:
         raise ValueError("请使用同篇真实 manifest 路径")
+    if mode == "review":
+        with mc.state_lock(path, allow_render=True):
+            return process(args, path, work, mode)
+    if mode in ("plan", "probe"):
+        return process(args, path, work, mode)
+    with mc.activity(path, render=True):
+        return process(args, path, work, mode)
+
+
+def process(args, path, work, mode):
     data, folder = mc.read_json(path), work/"visual"
     if (data.get("status") not in ("no_speech","prepared","saved") or data.get("content_type","视频") != "视频"
             or Path(data.get("work_dir") or work).resolve() != work or folder.is_symlink() or folder.resolve() != folder):
@@ -121,10 +144,7 @@ def main(args):
         return dict(status="plan", stale_visual=stale, suggested=mc.visual_plan_hint(data, hits),
                     windows=hits[:3], remaining=hits[3:])
     if stale:
-        files = v.get("files", {}) if dict(old, draft_sha256=binding["draft_sha256"]) == binding else {}
-        stream = v.get("stream") if files else None
-        retired = {p:h for p,h in files.items() if p != stream and h and mc.artifact_hash(work,p,mc.VISUAL_FILE) == h}
-        v = dict(stream=stream, media_sig=v["media_sig"], files={stream:files[stream]}) if stream and (work/stream).is_file() else {}
+        v = mc.current_visual(data, binding, work)
     if args.crop and not any(p not in v.get("crops", {}) and mc.artifact_hash(work, p, mc.VISUAL_FILE) == v["files"][p]
                              for p in v.get("pages", {}) if p.endswith(".jpg") and v.get("files", {}).get(p)):
         raise ValueError("请先抽取并查看本篇全画幅页，再局部放大")
@@ -136,7 +156,7 @@ def main(args):
             if not re.fullmatch(r"visual/[0-9a-f]{12}-\d+\.jpg",rel) or rel not in v.get("pages",{}) or f.resolve()!=f or mc._sha256(f)!=v["files"][rel]:
                 raise ValueError("核查图片未登记或已变动")
             read[rel] = v["files"][rel]
-        if not args.read or mc.read_json(path)!=data:
+        if not args.read:
             raise ValueError("请核对当前任务并用 --read 列出已核图片相对路径")
         v.update(read=read, status="reviewed" if read.keys()==v["pages"].keys() else "pending_review")
         mc.write_json(path,data)
@@ -175,6 +195,9 @@ def main(args):
                         **({"suggested_source": str(folder/"fresh-media.json")} if needs_source else {}))
     if mode=="probe":
         return dict(stale_visual=stale, status="video", track=track)
+    if mode == "tail" and mc.tail_covered(v, mc.track_proof(track, None)):
+        unread = sorted(v["pages"].keys() - v["read"].keys())
+        return dict(status="pending_review" if unread else "reviewed", pages_ms={}, requested=0, remaining=[], unread=unread)
     n = sum(h["start"] < track["duration"] for h in hits[:n])
     if mode == "cues" and not n:
         return dict(status="choose_window", remaining=hits)
@@ -189,16 +212,42 @@ def main(args):
                 raise
             overlay = False
             pages = render(media,track,points,native,mode=="detail",folder,Path(tmp),False,args.crop)
-    if mc.read_json(path)!=data or mc.visual_binding(data)!=binding:
-        raise ValueError("任务已变化，停止登记")
-    if stale and retired:
-        data.setdefault("cleanup_artifacts", {}).update(retired)
-    if args.crop:
-        v.setdefault("crops", {}).update(dict.fromkeys(pages, args.crop))
-    v.setdefault("files",{}).update({p:mc._sha256(work/p) for p in pages})
-    v.setdefault("pages",{}).update(pages)
-    v.update(binding=binding, status="generated", track=track, trigger=mode, timestamp_overlay=overlay, timebase="ms from video start")
-    mc.write_json(path,dict(data,visual=v))
+        with mc.state_lock(path, allow_render=True):
+            latest = mc.read_json(path)
+            if (latest.get("status") not in ("no_speech", "prepared", "saved")
+                    or latest.get("content_type", "视频") != "视频" or mc.visual_binding(latest) != binding
+                    or path.is_symlink() or path.stat().st_nlink != 1
+                    or Path(latest.get("work_dir") or work).resolve() != work
+                    or folder.is_symlink() or folder.resolve() != folder):
+                raise ValueError("任务已变化，停止登记")
+            current = mc.current_visual(latest, binding, work)
+            if current.get("stream") != v.get("stream") or media_signature_changed(latest, current, media):
+                raise ValueError("视频已变化，停止登记")
+            moved = []
+            try:
+                files = current.setdefault("files", {})
+                for rel in pages:
+                    dest = work / rel
+                    if rel in files or os.path.lexists(dest):
+                        raise ValueError("画面文件重名")
+                    (Path(tmp) / dest.name).replace(dest)
+                    moved.append(dest)
+                    files[rel] = mc._sha256(dest)
+                if args.crop:
+                    current.setdefault("crops", {}).update(dict.fromkeys(pages, args.crop))
+                if mode == "tail":
+                    current.setdefault("tail_pages", []).extend(pages)
+                current.setdefault("pages", {}).update(pages)
+                unread = current["pages"].keys() - current.get("read", {}).keys()
+                current.update(binding=binding, status="pending_review" if unread else "reviewed", track=track,
+                               trigger=mode, timestamp_overlay=overlay, timebase="ms from video start")
+                sig = current["media_sig"] if current.get("stream") else latest["media_sig"]
+                latest["video_track"] = mc.track_proof(track, sig)
+                mc.write_json(path, latest)
+            except BaseException:
+                for dest in moved:
+                    dest.unlink(missing_ok=True)
+                raise
     return dict(status="generated", timestamp_overlay=overlay, pages_ms=pages, requested=None if native else len(points), remaining=hits[n:] if mode=="cues" else [])
 
 

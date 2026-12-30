@@ -16,17 +16,13 @@ from urllib.parse import parse_qs, quote, urlsplit
 from zoneinfo import ZoneInfo
 
 from extract_weixin import CLEANING_VERSION, body_metrics, canonical_body, extract
-from media_common import _write_atomic, executable as _find_executable, note_url, read_json as load_json, same_work, work_identity
+from media_common import _write_atomic, activity, state_lock, write_json, executable as _find_executable, note_url, read_json as load_json, same_work, work_identity
 
 USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/138.0.0.0 Safari/537.36'
 
 
 def emit(stage, **fields):
     print(json.dumps({'stage': stage, **fields}, ensure_ascii=False), flush=True)
-
-
-def write_json(path, data):
-    _write_atomic(Path(path), json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
 def gather_urls(values, url_file):
@@ -159,6 +155,11 @@ def prepare_command(args):
     work = args.work_dir.resolve() if args.work_dir else Path(tempfile.mkdtemp(prefix='weixin-mp-collect.'))
     work.mkdir(parents=True, exist_ok=True)
     manifest_path = work / 'manifest.json'
+    with activity(manifest_path):
+        return _prepare(args, urls, directory, work, manifest_path)
+
+
+def _prepare(args, urls, directory, work, manifest_path):
     refresh = set()
     if manifest_path.exists():
         old = load_json(manifest_path)
@@ -171,7 +172,9 @@ def prepare_command(args):
         vault = (args.vault_root or directory).resolve()
     manifest = {'schema_version': 3, 'vault_root': str(vault), 'output_dir': str(directory),
                 'input_urls': urls, 'items': []}
-    write_json(manifest_path, manifest)
+    with state_lock(manifest_path):
+        if not manifest_path.exists():
+            write_json(manifest_path, manifest)
     emit('prepare', status='started', workdir=str(work), total=len(urls))
     first = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(urls)))) as pool:
@@ -200,7 +203,8 @@ def prepare_command(args):
         elif item['status'] == 'duplicate':
             item['duplicate_of'] = first[item['input_url']]
     manifest['status'] = 'prepared'
-    write_json(manifest_path, manifest)
+    with state_lock(manifest_path):
+        write_json(manifest_path, manifest)
     blocked = sum(item['status'] == 'needs_chrome' for item in manifest['items'])
     emit('prepare', status='partial' if blocked else 'complete', blocked=blocked,
          duplicates=sum(i['status'] == 'duplicate' for i in manifest['items']), manifest=str(manifest_path))
@@ -237,6 +241,11 @@ def validate_saved(item, expected):
 
 def finish_command(args):
     manifest_path = args.manifest.resolve()
+    with state_lock(manifest_path):
+        return _finish(args, manifest_path)
+
+
+def _finish(args, manifest_path):
     manifest = load_json(manifest_path)
     vault = Path(manifest['vault_root'])
     if args.vault_root and args.vault_root.resolve() != vault:
