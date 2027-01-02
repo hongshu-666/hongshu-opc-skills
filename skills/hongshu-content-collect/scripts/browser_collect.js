@@ -1,5 +1,5 @@
 const {execFileSync} = require('node:child_process');
-const {mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync} = require('node:fs');
+const {mkdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync} = require('node:fs');
 const {randomUUID, createHash} = require('node:crypto');
 const {homedir, tmpdir} = require('node:os');
 const {dirname, join, resolve} = require('node:path');
@@ -1113,11 +1113,13 @@ async function acquireBrowserLock(mode, scope = 'active-tab') {
         ? [tmpdir(), fallbackLockDir]
         : ['/tmp', tmpdir(), fallbackLockDir]);
     const deadline = Date.now() + 180000;
-    const abandoned = path => Date.now() - (statSync(path, {throwIfNoEntry: false})?.mtimeMs ?? Date.now()) > 15000;
-    const isAlive = pid => {
+    const abandoned = (path, age = 15000) => Date.now() - (statSync(path, {throwIfNoEntry: false})?.mtimeMs ?? Date.now()) > age;
+    const isAlive = (pid, path) => {
         if (!Number.isInteger(pid) || pid <= 0) return false;
         try { process.kill(pid, 0); return true; }
-        catch (err) { return err?.code === 'EPERM'; }
+        catch (err) {
+            return err.code === 'EPERM' ? !abandoned(path, 600000) : err.code !== 'ESRCH';
+        }
     };
     for (const lockDir of dirs) {
         const lockPath = join(lockDir, lockName);
@@ -1126,10 +1128,14 @@ async function acquireBrowserLock(mode, scope = 'active-tab') {
         while (Date.now() < deadline) {
             try {
                 writeFileSync(lockPath, JSON.stringify({pid: process.pid, mode, started_at: Date.now()}) + '\n', {flag: 'wx', mode: 0o600});
+                const owned = action => {
+                    if (readJsonFile(lockPath)?.pid !== process.pid) return;
+                    try { action(lockPath); } catch {}
+                };
+                const heartbeat = setInterval(() => owned(file => utimesSync(file, new Date(), new Date())), 30000).unref();
                 return () => {
-                    if (readJsonFile(lockPath)?.pid === process.pid) {
-                        try { unlinkSync(lockPath); } catch {}
-                    }
+                    clearInterval(heartbeat);
+                    owned(unlinkSync);
                 };
             } catch (err) {
                 if (err?.code !== 'EEXIST') break;
@@ -1138,7 +1144,7 @@ async function acquireBrowserLock(mode, scope = 'active-tab') {
                     writeFileSync(claim, '', {flag: 'wx', mode: 0o600});
                     try {
                         const holder = readJsonFile(lockPath);
-                        if (holder ? !isAlive(holder.pid) : abandoned(lockPath)) {
+                        if (holder ? !isAlive(holder.pid, lockPath) : abandoned(lockPath)) {
                             unlinkSync(lockPath);
                             continue;
                         }
@@ -1205,6 +1211,16 @@ async function visitTab(info, tabId, url, background, strictBackground, settle, 
     }
 }
 
+function failure(error, fallback = 'failed') {
+    process.exitCode = 1;
+    const status = /^[a-z][a-z0-9_]{0,48}$/.test(error?.code || '') ? error.code : fallback;
+    const message = String(error?.message || '浏览器采集失败')
+        .replace(/(?:https?|wss?):\/\/\S+|(?<=["'])(?:[a-z]:)?[/\\][^"'\r\n]+|(?<![\p{L}\p{N}_/\\])(?:[a-z]:)?[/\\]\S+/giu, '[已隐藏]')
+        .replace(/(?:cookie|authorization|token|secret|signature|password|api[_ -]?key)["']?\s*[:=：]\s*\S.*|\bBearer\s+\S+/gi, '[敏感信息已隐藏]')
+        .replace(/\s+/g, ' ').slice(0, 300);
+    return {status, message};
+}
+
 async function main() {
     if (typeof WebSocket !== 'function') throw new Error('直连桌面 Chrome 需要支持 WebSocket 的 Node.js 22+');
     const {positional, sinceList, tabId, ids, batchSize, strictBackground, expectMin} = parseCli(process.argv.slice(2));
@@ -1218,8 +1234,7 @@ async function main() {
                 return {status: 'connected', browser_connected: true, endpoint: origin, browser};
             } catch (error) {
                 if (error.code === 'needs_launch' && i + 1 < attempts) continue;
-                process.exitCode = 1;
-                return {status: error.code || 'needs_launch', browser_connected: false, message: error.message};
+                return {...failure(error, 'needs_launch'), browser_connected: false};
             }
         }
     }
@@ -1263,8 +1278,4 @@ async function main() {
     } finally { releaseLock(); }
 }
 
-main().then(result => console.log(JSON.stringify(result))).catch(error => {
-    if (error.code) console.error(JSON.stringify({status: error.code, message: error.message}));
-    else console.error(error.message);
-    process.exitCode = 1;
-});
+main().catch(failure).then(result => console.log(JSON.stringify(result)));

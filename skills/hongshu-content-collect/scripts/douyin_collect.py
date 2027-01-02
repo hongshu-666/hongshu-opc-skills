@@ -17,12 +17,12 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
     activity, check_edit, commit_prepared, state_lock,
-    _env_first, fetch_side_visual, side_count, media_commands, prepare_result, run_media_cli, inherit_wav,
+    _env_first, original_available, fetch_side_visual, used_slots, media_commands, prepare_result, run_media_cli, inherit_wav,
     _write_atomic, _replace, artifact_hash, FRESH_FILE, B_PAYLOAD,
-    acquisition, cancel_pending_acquisition, checked_draft, clean_douyin_author, clean_topic_title, diarize_existing,
+    acquisition, cancel_pending_acquisition, clean_douyin_author, clean_topic_title, diarize_existing,
     DirectMediaForbidden, EnvironmentBlocked, explicit_media_changed, fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
-    inspect_draft_quality, is_environment_error, media_signature, merge_transcript, normalize_published_date,
-    image_count, prepare_images, reassess_repetition, probe_media, read_json, record_manifest, retarget_prepared, run_asr, safe_error,
+    is_environment_error, media_signature, merge_transcript, normalize_published_date,
+    image_count, prepare_images, resume_task, probe_media, read_json, run_asr, safe_error,
     prepare_transcript, work_dir_with_fallback, work_identity, write_draft, write_json,
 )
 
@@ -100,18 +100,22 @@ def fetch_visual(path, folder, binding, probe, source):
         urls = video_candidates({"videoUrls": data.get("video_urls")}, iid)
     if not urls:
         return None
-    if not Path(data.get("media") or "").is_file() or not data.get("media_sig"):
+    if not original_available(data):
         raise ValueError("原音轨文件或签名缺失，停止补取")
 
+    dest = None
     def download(folder, stem):
+        nonlocal dest
         attr = {u for u in urls if not missing_duration and "__vid" in parse_qs(urlsplit(u).query)}
         dest = folder / (stem + ".mp4")
         result = fetch_verified_media(urls, "douyin", dest, expected_duration=duration, attributed_urls=attr)
         return dest, result["url_used"] not in attr
-    fetched = fetch_side_visual(path, folder, binding, probe, data, download, refresh=bool(source))
-    if source and fetched:
-        register_consumed(path, data, source, hashlib.sha256(raw).hexdigest(), FRESH_FILE)
-    return fetched
+    try:
+        return fetch_side_visual(path, folder, binding, probe, data, download, refresh=bool(source))
+    finally:
+        # A retained, locally retryable video has consumed this source too.
+        if source and dest and (read_json(path).get("visual") or {}).get("stream") == "visual/" + dest.name:
+            register_consumed(path, data, source, hashlib.sha256(raw).hexdigest(), FRESH_FILE)
 
 
 def import_media(payload_path: Path, output: Path) -> dict[str, Any]:
@@ -379,34 +383,14 @@ def _prepare(info, iid, canon_url, target_out, explicit_media, work, manifest, s
         if (prior.get("id") and str(prior["id"]) != iid) or (prior.get("work_dir") and Path(prior["work_dir"]).resolve() != work.resolve()):
             raise RuntimeError("现有结果与本次作品不匹配")
         replacing_media = explicit_media is not None and explicit_media_changed(explicit_media, prior)
-        previous_quality = prior.get("draft_quality") or {}
-        # Rebuild image drafts from current page order, including old description-only caches.
-        check_images = image_texts or image_count(info) or image_count(prior)
-        if not replacing_media and not check_images and prior.get("status") == "invalid_draft":
-            if prior.get("content_type", "视频") != "视频" or info.get("content_type", "视频") != "视频":
-                return prior
-            return prepare_result(reassess_repetition(manifest, prior, target_out, process_root=str(target_out)))
-        draft = checked_draft(prior) if not replacing_media and not check_images and prior.get("status") in ("prepared", "saved") else None
-        if prior.get("id") and (prior.get("process_root") != str(target_out) or prior.get("output_dir") != str(target_out)):
-            retarget_prepared(manifest, prior, target_out, process_root=True)
-        if not replacing_media:
-            if not check_images and prior.get("status") == "prepared" and draft is not None:
-                duration = None if prior.get("content_type") in ("图文", "纯文字") else prior.get("duration")
-                quality = inspect_draft_quality(draft, duration)
-                inherit_wav(work, prior, quality)
-                if "draft_sha256" in previous_quality:
-                    quality["draft_sha256"] = previous_quality["draft_sha256"]
-                if not quality["usable"]:
-                    return record_manifest(manifest, prior, status="invalid_draft", draft_quality=quality)
-                if quality != prior.get("draft_quality"):
-                    record_manifest(manifest, prior, draft_quality=quality)
-                if speakers and not prior.get("diarized"):
-                    diar_res = diarize_existing(manifest)
-                    return prepare_result(read_json(manifest)) if diar_res.get("status") == "diarized" else diar_res
-                return prepare_result(prior)
-            same_out = bool(prior.get("output")) and Path(prior["output"]).parent.resolve() == target_out
-            if prior.get("status") in ("invalid_draft", "no_speech") or prior.get("recovery_used") or (prior.get("status") == "saved" and same_out and Path(prior["output"]).is_file()):
-                return prepare_result(prior)
+        resumed = resume_task(manifest, prior, target_out, "douyin", replace=replacing_media,
+                              rebuild=image_texts or image_count(info) or image_count(prior),
+                              video=info.get("content_type", "视频") == "视频")
+        if resumed:
+            if resumed.get("status") == "prepared" and speakers and not resumed.get("diarized"):
+                result = diarize_existing(manifest)
+                return prepare_result(read_json(manifest)) if result.get("status") == "diarized" else result
+            return prepare_result(resumed)
 
     raw_title = str(info.get("item_title") or info.get("title") or "")
     title = clean_topic_title(raw_title) or raw_title.strip()
@@ -493,7 +477,7 @@ def _prepare(info, iid, canon_url, target_out, explicit_media, work, manifest, s
                         raise
                     last["plain_403_verified"] = True
             if dl is None:
-                if last.get("plain_403_verified") is not True or len(attempts) + side_count(budget.get("visual")) >= 4:
+                if last.get("plain_403_verified") is not True or used_slots(budget) >= 4:
                     raise RuntimeError("上次获取未满足切换条件或预算已尽，保留缺口")
                 obs = work / "observation.json"
                 script = work / "media.js"
@@ -594,21 +578,24 @@ def _recover(manifest, original_manifest, started):
                             _write_atomic(manifest, original_manifest)
         raise
     rows = read_json(work / "speakers.json") if (work / "speakers.json").is_file() else None
-    body, spk = merge_transcript(read_json(asr_path), rows, data.get("duration"))
+    evidence = {}
+    body, spk = merge_transcript(read_json(asr_path), rows, data.get("duration"), evidence=evidence)
     draft = work / "draft.txt"
     with state_lock(manifest):
         data = check_edit(manifest, media, sig)
         quality = write_draft(draft, body, data.get("duration"))
         inherit_wav(work, data, quality)
-        data.update(draft=str(draft), draft_quality=quality, speaker_count=spk, status="prepared" if quality["usable"] else "invalid_draft")
+        data.update(**evidence, draft=str(draft), draft_quality=quality, speaker_count=spk, status="prepared" if quality["usable"] else "invalid_draft")
         data.setdefault("timings", {})["recovery"] = round(time.perf_counter() - started, 3)
         return commit_prepared(manifest, data)
 
 
-def finalize(manifest_path: Path, reviewed_path: Path, output_dir: Path | None = None, title_override: str | None = None, published_override: str | None = None, tags_override: list[str] | None = None, verified_silence: bool = False) -> dict[str, Any]:
+def finalize(manifest_path: Path, reviewed_path: Path, output_dir: Path | None = None, title_override: str | None = None, published_override: str | None = None, tags_override: list[str] | None = None, verified_silence: bool = False,
+             replace_existing: Path | None = None, replace_sha256: str | None = None, dry_run=False) -> dict[str, Any]:
     return finalize_manifest_note(
         manifest_path, reviewed_path, platform="抖音", output_dir=output_dir, tags=tags_override,
         title_override=title_override, published_override=published_override, verified_silence=verified_silence,
+        replace_existing=replace_existing, replace_sha256=replace_sha256, dry_run=dry_run,
     )
 
 

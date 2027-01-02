@@ -9,13 +9,13 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_common import (
-    activity, commit_prepared, state_lock,
+    activity, commit_prepared, state_lock, used_slots,
     acquisition_failure, download_source, media_commands, prepare_result, run_media_cli,
     _next_acquisition_route, acquisition, prepare_images, prepare_transcript,
-    _sha256, checked_draft, clean_topic_title, default_work_root, image_count, reassess_repetition,
-    fetch_verified_media, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
+    _sha256, clean_topic_title, default_work_root, image_count, resume_task,
+    fetch_verified_media, platform_finalizer, find_existing_work, has_multi_speaker_hint,
     explicit_media_changed, is_environment_error, probe_media, read_json,
-    record_manifest, retarget_prepared, safe_error, write_json,
+    record_manifest, safe_error, write_json,
 )
 
 ID_RE = re.compile(r"/(?:explore|discovery/item|user/profile/[0-9a-f]{24})/([0-9a-f]{24})(?:[/?#]|$)", re.I)
@@ -115,28 +115,22 @@ def _prepare(source_path, data, speakers, work, output_dir, direct_input, starte
         replacing_media = explicit_media is not None and explicit_media_changed(explicit_media, previous)
         if data["content_type"] == "图文":
             expected = expected or image_count(previous)
-        if not replacing_media and not expected:
-            if previous.get("status") == "invalid_draft" and data["content_type"] == previous.get("content_type") == "视频":
-                result = reassess_repetition(manifest, previous, output_dir)
-                return prepare_result(result, status=result["status"], manifest=str(manifest), draft=result.get("draft"),
-                                      draft_quality=result.get("draft_quality"), reused=True)
-            if previous.get("status") in ("prepared", "saved"):
-                checked_draft(previous)
-        moved = Path(previous.get("output_dir", "")).resolve() != output_dir
-        if not expected and moved and not replacing_media:
-            retarget_prepared(manifest, previous, output_dir)
-        if not replacing_media:
-            if not moved and previous.get("status") == "saved" and Path(previous.get("output", "")).is_file():
-                return {"status": "existing_needs_format_review", "output": previous["output"]}
-            if not expected and previous.get("status") == "prepared" and Path(previous.get("draft", "")).is_file():
+        reused = resume_task(manifest, previous, output_dir, "xiaohongshu", replace=replacing_media, rebuild=expected,
+                             video=data["content_type"] == "视频")
+        if reused:
+            if reused["status"] == "saved":
+                return {"status": "existing_needs_format_review", "output": reused["output"]}
+            if reused["status"] == "no_speech":
+                return prepare_result(reused)
+            rechecked = previous["status"] == "invalid_draft"
+            if not rechecked:
                 updates = {k: data[k] for k in ("published", "date_kind", "published_display") if data.get(k) not in (None, "")} if date_rank(data) > date_rank(previous) else {}
                 if replace and not previous.get("replace_sha256"):
                     updates.update(replace=str(replace), **proof)
                 if updates:
-                    record_manifest(manifest, previous, **updates)
-                return prepare_result(previous, status="prepared", manifest=str(manifest), draft=previous["draft"], reused=True)
-            if previous.get("status") == "no_speech":
-                return prepare_result(previous)
+                    record_manifest(manifest, reused, **updates)
+            return prepare_result(reused, status=reused["status"], manifest=str(manifest), draft=reused.get("draft"),
+                                  reused=True, **({"draft_quality":reused.get("draft_quality")} if rechecked else {}))
 
     raw_title = str(data.get("raw_title") or data.get("title") or "")
     chosen_title = str(data.get("title") or raw_title)
@@ -164,7 +158,7 @@ def _prepare(source_path, data, speakers, work, output_dir, direct_input, starte
             attempts = data.get("acquisition", {}).get("attempts", [])
             if attempts and attempts[-1]["outcome"] == "pending":
                 return {"status": "acquisition_unknown", "source": str(source_path)}
-            if len(attempts) >= 4:
+            if used_slots(data.get("acquisition", {})) >= 4:
                 return _fail("四次预算用尽")
             raw_streams = data.get("stream_urls") or data.get("streamUrls") or ([data["video_url"]] if data.get("video_url") else [])
             if raw_streams and (not attempts or _next_acquisition_route(attempts) == "B"):
@@ -182,7 +176,7 @@ def _prepare(source_path, data, speakers, work, output_dir, direct_input, starte
                     attempts = data.get("acquisition", {}).get("attempts", [])
             if media is None:
                 nxt = _next_acquisition_route(attempts, default_first="A")
-                if nxt is None:
+                if nxt is None or used_slots(data.get("acquisition", {})) >= 4:
                     return _fail("四次预算用尽")
                 if nxt == "B":
                     return {"status": "needs_media", "route": "B", "source": str(source_path)}
@@ -219,9 +213,7 @@ def _prepare(source_path, data, speakers, work, output_dir, direct_input, starte
                           warnings=[], timings=data["timings"], **({"reference_text": ref_text[:500]} if ref_text else {}))
 
 
-def finalize(manifest: Path, reviewed: Path, tags: list[str] | None = None, output_dir: Path | None = None, title_override: str | None = None, verified_silence: bool = False) -> dict:
-    return finalize_manifest_note(manifest, reviewed, platform="小红书", output_dir=output_dir, tags=tags,
-                                  title_override=title_override, verified_silence=verified_silence)
+finalize = platform_finalizer("小红书")
 
 
 def main() -> int:

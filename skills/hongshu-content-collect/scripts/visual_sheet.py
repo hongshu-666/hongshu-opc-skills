@@ -3,30 +3,60 @@ import argparse, json, math, os, re, subprocess, tempfile
 from pathlib import Path
 import media_common as mc
 
-def probe(media):
+def probe(media, *, held_pts=None):
     def inspect(*args):
-        return json.loads(mc.run([mc.executable("ffprobe"), "-v", "error", "-select_streams", "V:0", "-of", "json", *args, media]).stdout)
-    fields = "stream=index,width,height,start_time,duration,avg_frame_rate,nb_frames:stream_side_data=rotation:format=start_time,duration"
+        result = mc.run([mc.executable("ffprobe"), "-v", "error", "-select_streams", "V:0", "-of", "json", *args, media])
+        if result.stderr.strip():
+            raise ValueError("视频轨解码报错，请核对原件")
+        return json.loads(result.stdout)
+    fields = "stream=codec_name,index,width,height,start_time,duration,avg_frame_rate,nb_frames:stream_side_data=rotation:format=start_time,duration"
     meta = inspect("-show_entries", fields)
     if not meta.get("streams"):
         return None
     s = {"nb_frames":None, **meta["streams"][0]}
+    hevc = s.pop("codec_name", "") == "hevc"
     def frames(start):
-        return inspect("-read_intervals", start, "-show_entries", "frame=best_effort_timestamp_time,duration_time").get("frames", [])
+        fields = "frame=best_effort_timestamp_time,duration_time,pict_type,pkt_dts_time"
+        return inspect("-read_intervals", start, "-show_entries", fields).get("frames", [])
     if not frames("%+#32"):
         raise ValueError("视频轨无法解码")
     s["rotation"] = next((x["rotation"] for x in s.pop("side_data_list", []) if "rotation" in x), 0)
     s["start_time"] = start = float(s.get("start_time", 0))
     s["offset"] = start - float(meta["format"].get("start_time", 0))
     d = float(s.get("duration", 0))
-    estimate = d if d > 0 else float(meta["format"].get("duration", 0)) - s["offset"]
-    # Decode through EOF. A fixed packet limit can mistake an earlier frame for the last one.
-    tail = frames(f"{max(0, start + estimate - 2)}%")
+    container = float(meta["format"].get("duration", 0)) - s["offset"]
+    # Seeking by audio length can land past video EOF. Only fall back when duration is missing.
+    tail = frames(f"{max(0, start + (d if d > 0 else container) - 2)}%")
+    if not tail and d <= 0:
+        tail = frames("%")
     if not tail:
         raise ValueError("视频末帧无法解码")
-    last = max(float(f["best_effort_timestamp_time"]) for f in tail) - start
-    if d <= 0:
-        d = max(float(f["best_effort_timestamp_time"]) + float(f.get("duration_time", 0)) for f in tail) - start
+    times = [float(f["best_effort_timestamp_time"]) - start for f in tail]
+    last = max(times)
+    # An HEVC decoder can flush a final DTS-less B frame at the preceding I frame's PTS.
+    if (hevc and 0 < last - times[-1] <= .1 and tail[-1].get("pict_type") == "B"
+            and "pkt_dts_time" not in tail[-1]
+            and any(t == times[-1] and f.get("pict_type") == "I" for t, f in zip(times[-5:-1], tail[-5:-1]))):
+        times.pop()
+        tail.pop()
+    if any(not a <= b for a, b in zip(times, times[1:])):
+        raise ValueError("视频末段时间轴倒退")
+    if last >= d:
+        spans = [float(f.get("duration_time") or 0) for f in tail]
+        end = max(a+b for a,b in zip(times, spans))
+        if not 0 < spans[-1] < math.inf or not math.isfinite(end):
+            raise ValueError("末帧缺少有效时长")
+        if d > 0:
+            step = sorted(spans)[len(spans)//2]
+            if (len(times) < 2 or not 0 < step < math.inf or times[0] > d
+                    or any(not 0 < b-a <= max(.1, 3*step, span + min(.1, step))
+                           for a,b,span in zip(times, times[1:], spans))
+                    or end-d > min(.5, max(.25, 6*step)) or not end-container <= min(.4, max(.15, 4*step))):
+                raise ValueError("视频末段不连续或与容器时长不符")
+            # Sampling inside a held VFR frame jumps to its successor. Include the held frame itself.
+            if held_pts is not None:
+                held_pts.extend(max(0, a-.0005) for a,b in zip(times, times[1:]) if a >= end-2 and b-a > .1)
+        d = end
     if not 0 <= last < d < math.inf:
         raise ValueError("视频轨时长或末帧时间无效")
     return dict(s, duration=d, last_frame_ms=math.floor(last * 1000 + .5))
@@ -97,32 +127,65 @@ def render(media, track, pts, native, detail, folder, tmp, overlay, crop=None):
         pages["visual/"+out.name] = ms[i:i+step]
     return pages
 
-def media_signature_changed(data, visual, media):
-    if stream := visual.get("stream"):
-        return mc.media_signature(media) != visual["media_sig"] or mc._sha256(media) != visual["files"][stream]
-    return mc.media_signature(media) != data.get("media_sig")
+def recheck_track(data, work):
+    proof = data.get("recheck") or {}
+    row = proof.get("video") or proof.get("media") or {}
+    rel = row.get("path", "")
+    if (proof.get("status") != "verified" or proof.get("original_sig") != (data.get("media_sig") or "")
+            or proof.get("identity") != list(mc.manifest_identity(data)) or "video" not in row.get("streams", [])
+            or not row.get("sha256") or row["sha256"] != proof.get("files", {}).get(rel)
+            or mc.artifact_hash(work, rel, r"recheck/(video|media)\.(mp4|webm|mkv)") != row["sha256"]
+            or mc.media_signature(work / rel) != row.get("media_sig")):
+        raise ValueError("复验视频缺失、已变化或归属不符")
+    return work / rel
+
+
+def scenes(data, v, work, requested, *, cached=True):
+    def hint(status, picks=()):
+        return dict(scene_scan=status, scene_candidates=list(picks[:5]))
+    try:
+        if not requested and float(data.get("duration") or 0) > 180:
+            return hint("skipped_long")
+        media, sig = mc.visual_media(data, v, work)
+        if not sig or not mc.regular(media):
+            return hint("skipped_no_video")
+        cache = data.get("scene_hint") or {}
+        if cached and not requested and sig and cache.get("signature") == sig:
+            return hint(cache["scene_scan"], cache["scene_candidates"])
+        track = probe(media)
+        if not track:
+            return hint("skipped_no_video")
+        if not requested and track["duration"] > 180:
+            return hint("skipped_long")
+        result = mc.run([mc.executable("ffmpeg"), "-nostdin", "-hide_banner", "-i", media, "-an",
+                         "-vf", "fps=1,scale=160:-2,select='gt(scene,0.35)',showinfo", "-f", "null", "-"])
+        picks, last = [], -math.inf
+        for token in re.findall(r"\bpts_time:\s*([\d.]+)", result.stderr):
+            t = float(token)
+            if t - last > 3:
+                picks.append(t)
+            last = t
+        return hint("ok", picks)
+    except Exception:
+        return hint("failed")  # Advisory only. Never replace required visual review.
 
 
 def main(args):
+    if args.scan_scenes and args.mode != "plan":
+        raise ValueError("--scan-scenes 仅用于 plan")
+    if args.recheck and (args.fetch or args.mode not in ("probe", "overview", "tail", "window", "detail")):
+        raise ValueError("复验仅支持独立探测和本地抽帧")
     if args.crop:
         x, y, w, h = args.crop
         if args.mode != "detail" or not (0 <= x < x+w <= 1000 and 0 <= y < y+h <= 1000):
             raise ValueError("--crop 仅限 detail，须在千分比画幅内指定正宽高")
     if args.source and not args.fetch:
         raise ValueError("--source 仅配合 --fetch 使用")
-    raw = args.manifest.expanduser()
-    if raw.is_symlink() or raw.parent.is_symlink():
-        raise ValueError("任务文件及直接父目录不能是软链")
-    path = raw.resolve()
+    path = mc.task_path(args.manifest)
     work, mode = path.parent, args.mode
-    if path.name != "manifest.json" or path.stat().st_nlink != 1:
-        raise ValueError("请使用同篇真实 manifest 路径")
-    if mode == "review":
-        with mc.state_lock(path, allow_render=True):
-            return process(args, path, work, mode)
     if mode in ("plan", "probe"):
         return process(args, path, work, mode)
-    with mc.activity(path, render=True):
+    with mc.state_lock(path, allow_render=True) if mode == "review" else mc.activity(path, render=True):
         return process(args, path, work, mode)
 
 
@@ -140,12 +203,22 @@ def process(args, path, work, mode):
     stale = bool(v) and old != binding
     if stale and mode == "review":
         raise ValueError("画面凭证已失效，请在本篇重新抽帧")
+    if hits and not stale:
+        pending = mc.missing_cues(v, hits)
+        if pending:
+            hits = pending + [h for h in hits if not h["strong"]]
     if mode == "plan":
         return dict(status="plan", stale_visual=stale, suggested=mc.visual_plan_hint(data, hits),
-                    windows=hits[:3], remaining=hits[3:])
-    if stale:
+                    windows=hits[:3], remaining=hits[3:],
+                    **scenes(data, {} if stale else v, work, args.scan_scenes))
+    if args.recheck:
+        media = recheck_track(data, work)
+        folder, v = work / "recheck/visual", data["recheck"]
+        if folder.is_symlink() or folder.resolve() != folder:
+            raise ValueError("复验画面目录异常")
+    elif stale:
         v = mc.current_visual(data, binding, work)
-    if args.crop and not any(p not in v.get("crops", {}) and mc.artifact_hash(work, p, mc.VISUAL_FILE) == v["files"][p]
+    if args.crop and not any(p not in v.get("crops", {}) and mc.artifact_hash(work, p, mc.RECHECK_FILE if args.recheck else mc.VISUAL_FILE) == v["files"][p]
                              for p in v.get("pages", {}) if p.endswith(".jpg") and v.get("files", {}).get(p)):
         raise ValueError("请先抽取并查看本篇全画幅页，再局部放大")
     if mode == "review":
@@ -164,10 +237,28 @@ def process(args, path, work, mode):
     n = sum(h["strong"] for h in hits[:3]) if mode=="cues" else 0
     if mode=="cues" and (not n or any(h["end"]-h["start"]>60 for h in hits[:n])):
         return dict(status="choose_window",remaining=hits)
-    media = work/v["stream"] if v.get("stream") else Path(data.get("media") or "")
-    if v.get("stream") and (media.resolve()!=media or media.parent!=folder or mc.media_signature(media)!=v["media_sig"] or mc._sha256(media)!=v["files"][v["stream"]]):
-        raise ValueError("旁路视频已变动")
-    track = probe(media) if media.is_file() and (v.get("stream") or data.get("media_sig")) else None
+    eligibility = {}
+    if not args.recheck and mode == "probe":
+        eligibility["can_recheck"] = False
+        if data.get("status") == "saved":
+            try:
+                _, local, need, _, _ = mc.media_facts(path, data)
+                eligibility.update(can_recheck=True, recheck_need=need, reused=local)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                eligibility["recheck_error"] = mc.brief_error(exc)
+    if not args.recheck:
+        media, _ = mc.visual_media(data, v, work)
+        if (data.get("media") or v.get("stream")) and not media.is_file():
+            historical = data.get("status") == "saved" and (mc.video_track(data) or mc.cleaned_original(data, work))
+            return dict(status="cleaned_media" if historical else "missing_media", can_fetch=False, track=None,
+                        message="复验用 recheck-media，旧任务须提供回收回执" if historical else "异常缺失，先核对原件与清理记录",
+                        **eligibility)
+    held_pts = []
+    def inspect_track(path):
+        return probe(path, held_pts=held_pts) if mode == "tail" else probe(path)
+    track = inspect_track(media) if media.is_file() and (args.recheck or v.get("stream") or data.get("media_sig")) else None
+    if args.recheck or v.get("stream"):
+        mc.check_side_track(track, data, True if args.recheck else None)
     platform = binding["identity"][0]
     if args.source and platform != "douyin":
         raise ValueError("--source 仅用于抖音")
@@ -175,12 +266,17 @@ def process(args, path, work, mode):
         budget = data.get("acquisition", {})
         side = budget.get("visual", {})
         supported = platform in ("bilibili","douyin") and not v.get("stream")
-        fresh = platform=="douyin" and (not data.get("video_urls") or side.get("outcome")=="failed")
-        available = supported and mc.can_fetch_side(budget, fresh)
+        fresh = False
+        if platform == "douyin":
+            from douyin_collect import video_candidates
+            fresh = side.get("outcome") == "failed" or not video_candidates({"videoUrls": data.get("video_urls")}, binding["identity"][1])
+        available = (supported and not mc.in_progress(data) and mc.can_fetch_side(budget, fresh)
+                     and 0 < float(data.get("duration") or 0) < math.inf
+                     and (platform != "douyin" or mc.original_available(data)))
         needs_source = available and fresh
-        if supported and args.fetch and mode!="probe" and (args.source or not needs_source):
+        if available and args.fetch and mode!="probe" and (args.source or not needs_source):
             from importlib import import_module
-            fetched = import_module(platform + "_collect").fetch_visual(path, folder, binding, probe, args.source)
+            fetched = import_module(platform + "_collect").fetch_visual(path, folder, binding, inspect_track, args.source)
             needs_source = available and not fetched
             if fetched:
                 media, track = fetched
@@ -191,17 +287,19 @@ def process(args, path, work, mode):
             if needs_source:
                 message = "请用 browser_collect.js media 取本篇最新凭证存至 visual/fresh-media.json，再用 --fetch --source <凭证>"
             return dict(stale_visual=stale, status="no_video" if media.is_file() or data.get("subtitle_source") else "missing_media",
-                        track=None, can_fetch=available, needs_source=needs_source, message=message,
+                        track=None, can_fetch=available, needs_source=needs_source, message=message, **eligibility,
                         **({"suggested_source": str(folder/"fresh-media.json")} if needs_source else {}))
     if mode=="probe":
-        return dict(stale_visual=stale, status="video", track=track)
-    if mode == "tail" and mc.tail_covered(v, mc.track_proof(track, None)):
+        return dict(stale_visual=stale, status="video", track=track, **eligibility)
+    if not args.recheck and mode == "tail" and mc.tail_covered(v, mc.track_proof(track, None)):
         unread = sorted(v["pages"].keys() - v["read"].keys())
         return dict(status="pending_review" if unread else "reviewed", pages_ms={}, requested=0, remaining=[], unread=unread)
     n = sum(h["start"] < track["duration"] for h in hits[:n])
     if mode == "cues" and not n:
         return dict(status="choose_window", remaining=hits)
     points, native = targets(args, track, hits[:n])
+    if held_pts:
+        points = sorted(set(points).union(held_pts))
     folder.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         overlay = True
@@ -220,34 +318,40 @@ def process(args, path, work, mode):
                     or Path(latest.get("work_dir") or work).resolve() != work
                     or folder.is_symlink() or folder.resolve() != folder):
                 raise ValueError("任务已变化，停止登记")
-            current = mc.current_visual(latest, binding, work)
-            if current.get("stream") != v.get("stream") or media_signature_changed(latest, current, media):
+            if args.recheck:
+                rel = media.relative_to(work).as_posix()
+                if recheck_track(latest, work) != media or latest["recheck"]["files"].get(rel) != v["files"].get(rel):
+                    raise ValueError("复验轨已变化")
+                current = latest["recheck"]
+                pages = {"recheck/" + k: times for k, times in pages.items()}
+            else:
+                current = mc.current_visual(latest, binding, work)
+            if not args.recheck and (current.get("stream") != v.get("stream") or not media.is_file() or mc.visual_media(latest, current, work)[0] != media):
                 raise ValueError("视频已变化，停止登记")
-            moved = []
-            try:
+            with mc.staged_links(folder) as link:
                 files = current.setdefault("files", {})
                 for rel in pages:
                     dest = work / rel
                     if rel in files or os.path.lexists(dest):
                         raise ValueError("画面文件重名")
-                    (Path(tmp) / dest.name).replace(dest)
-                    moved.append(dest)
+                    link(Path(tmp) / dest.name, dest)
                     files[rel] = mc._sha256(dest)
                 if args.crop:
                     current.setdefault("crops", {}).update(dict.fromkeys(pages, args.crop))
-                if mode == "tail":
-                    current.setdefault("tail_pages", []).extend(pages)
+                if mode in ("overview", "tail"):
+                    current.setdefault(mode + "_pages", []).extend(pages)
                 current.setdefault("pages", {}).update(pages)
-                unread = current["pages"].keys() - current.get("read", {}).keys()
-                current.update(binding=binding, status="pending_review" if unread else "reviewed", track=track,
-                               trigger=mode, timestamp_overlay=overlay, timebase="ms from video start")
-                sig = current["media_sig"] if current.get("stream") else latest["media_sig"]
-                latest["video_track"] = mc.track_proof(track, sig)
+                if args.recheck:
+                    latest.setdefault("cleanup_artifacts", {}).update(files)
+                else:
+                    unread = current["pages"].keys() - current.get("read", {}).keys()
+                    current.update(binding=binding, status="pending_review" if unread else "reviewed", track=track,
+                                   trigger=mode, timestamp_overlay=overlay, timebase="ms from video start")
+                    sig = current["media_sig"] if current.get("stream") else latest["media_sig"]
+                    latest["video_track"] = mc.track_proof(track, sig)
+                    if current.get("stream") and (side := latest.get("acquisition", {}).get("visual", {})).get("outcome") == "local_check":
+                        side["outcome"] = "success"
                 mc.write_json(path, latest)
-            except BaseException:
-                for dest in moved:
-                    dest.unlink(missing_ok=True)
-                raise
     return dict(status="generated", timestamp_overlay=overlay, pages_ms=pages, requested=None if native else len(points), remaining=hits[n:] if mode=="cues" else [])
 
 
@@ -256,7 +360,8 @@ if __name__=="__main__":
     cli.add_argument("mode",choices="plan probe overview tail cues window detail review".split())
     cli.add_argument("--manifest",required=True,type=Path)
     cli.add_argument("--source",type=Path)
-    cli.add_argument("--fetch",action="store_true")
+    for flag in ("--scan-scenes", "--recheck", "--fetch"):
+        cli.add_argument(flag, action="store_true")
     for flag,typ,n in [("--at",float,"+"),("--window",float,2),("--read",str,"+"),("--crop",int,4)]:
         cli.add_argument(flag,type=typ,nargs=n)
     try:

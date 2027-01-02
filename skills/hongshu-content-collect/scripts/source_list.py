@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import account_data as ad
-from media_common import note_url, same_work, work_identity, yaml_line, yaml_value, clean_topic_title
+from media_common import non_formal_output, note_url, same_work, work_identity, yaml_line, yaml_value, clean_topic_title
 
 STANDARD = ad.STANDARD
 URL = re.compile(r"https?://[^\s<>\[\])]+")
@@ -327,6 +327,8 @@ def _process(args, path, action):
                 data = ad.load(args.manifest)
                 if data["status"] != "saved":
                     raise ValueError("仅接受保存回读成功的 saved 状态")
+                if "pending_finalize" in data or non_formal_output(Path(data["output"]), args.manifest):
+                    raise ValueError("待重新 finalize 或成稿在过程目录，不能标记")
                 raw = Path(data["output"]).read_bytes()
                 if "output_sha256" in data and ad.sha(raw) != data["output_sha256"]:
                     raise ValueError("成稿已变动，先核对后再标记")

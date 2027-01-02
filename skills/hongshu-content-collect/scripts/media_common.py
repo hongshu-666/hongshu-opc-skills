@@ -131,7 +131,7 @@ def _replace(tmp, path):
             time.sleep(.04 * (retry + 1))
 
 
-def _write_atomic(path: Path, text: str | bytes, *, exclusive=False) -> None:
+def _write_atomic(path: Path, text: str | bytes, *, exclusive=False, before_replace=None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp: Path | None = None
     try:
@@ -143,6 +143,8 @@ def _write_atomic(path: Path, text: str | bytes, *, exclusive=False) -> None:
         if exclusive:
             os.link(tmp, path)  # Publish only a complete file and never replace a concurrent writer.
         else:
+            if before_replace:
+                before_replace(tmp)
             _replace(tmp, path)
             tmp = None
     finally:
@@ -179,15 +181,11 @@ def file_lock(path, timeout=30):
     held = _local.__dict__.setdefault("held", {})
     owner = (os.getpid(), key)
     if owner in held:
-        held[owner][1] += 1
-        try:
-            yield held[owner][0]
-        finally:
-            held[owner][1] -= 1
+        yield held[owner]
         return
     fallback = shared_root() / "state/locks"
     try:
-        folder = Path(tempfile.gettempdir()) / "hongshu-content-collect-locks"
+        folder = Path("/tmp" if os.name == "posix" else tempfile.gettempdir()) / "hongshu-content-collect-locks"
         if (_inside(folder, Path.home() / ".cache/hongshu-work")
                 or Path(path).name == "manifest.json" and _inside(folder, Path(path).resolve().parent)):
             raise PermissionError
@@ -198,34 +196,54 @@ def file_lock(path, timeout=30):
         handle = (fallback / (key + ".lock")).open("a+b")
     with handle:
         _take_lock(handle, timeout, "同一文件正在写入，等待超时，请稍后续跑")
-        held[owner] = [Path(handle.name), 1]
+        held[owner] = Path(handle.name)
         try:
-            yield held[owner][0]
+            yield held[owner]
         finally:
             del held[owner]
 
 
-def retry_in_progress(data):
+def alive(pid):
+    if type(pid) is not int or not 0 < pid <= 0x7fffffff:
+        return True  # Legacy or unknown owner. Never reclaim on a timer.
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel.OpenProcess(0x100000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() != 87
+        with_handle = ctypes.c_void_p(handle)
+        try:
+            return kernel.WaitForSingleObject(with_handle, 0) != 0
+        finally:
+            kernel.CloseHandle(with_handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def retry_in_progress(data, *, interrupted=False):
     sig = data.get("media_sig")
     return any(r.get("status") == "started" and (not sig or r.get("media_sig") in (None, "", sig))
-               for r in data.get("excerpt_retries") or [])
+               and (not interrupted or not alive(r.get("pid"))) for r in data.get("excerpt_retries") or [])
 
 
-def in_progress(data):
-    budget = data.get("acquisition") or {}
-    return (any(a.get("outcome") == "pending" for a in [*(budget.get("attempts") or []), budget.get("visual") or {}])
-            or retry_in_progress(data))
+def in_progress(data, *, interrupted=False):
+    check, budget = data.get("recheck") or {}, data.get("acquisition") or {}
+    return (retry_in_progress(data, interrupted=interrupted)
+            or check.get("status") == "pending" and (not interrupted or not alive(check.get("pid")))
+            or not interrupted and any(a.get("outcome") == "pending" for a in [*(budget.get("attempts") or []), budget.get("visual") or {}]))
 
 
 def active_flags(lock):
     for flag in lock.parent.glob(lock.name + ".*"):
-        if os.name == "posix" and (m := re.fullmatch(r"\.(?:edit|render)\.(\d+)-\d+", flag.name[len(lock.name):])):
-            try:
-                os.kill(int(m[1]), 0)  # Existence check only. Never signal or remove another worker's file.
-            except ProcessLookupError:
-                continue
-            except PermissionError:
-                pass
+        if (m := re.fullmatch(r"\.(?:edit|render)\.(\d+)-\d+", flag.name[len(lock.name):])) and not alive(int(m[1])):
+            continue
         yield flag
 
 
@@ -463,10 +481,8 @@ $sc.Save()"""
         detail = str(getattr(exc, "stderr", "") or exc)
         launch_denied = is_environment_error(exc) or (
             system == "Darwin" and bool(re.search(
-                r"(?<!\d)-(?:10826|1743)(?!\d)|kLSNoLaunchPermissionErr|not allowed to send Apple events"
-                r"|\b(?:EPERM|EACCES)\b|access (?:is )?denied|sandbox.{0,60}(?:den(?:y|ied)|violation)"
-                r"|(?=.*(?<!\d)-10810(?!\d))(?=.*\bsandbox(?:ed)?\b)",
-                detail, re.I | re.S,
+                r"(?<!\d)-(?:10810|10826|1743)(?!\d)|kLSNoLaunchPermissionErr|not allowed to send Apple events"
+                r"|\b(?:EPERM|EACCES)\b|access (?:is )?denied|sandbox.{0,60}(?:den(?:y|ied)|violation)", detail, re.I | re.S,
             ))
         ) or (
             system == "Windows" and (getattr(exc, "winerror", None) in (5, 740, 1260) or bool(re.search(
@@ -622,6 +638,15 @@ def safe_error(exc: Exception) -> str:
     cleaned = re.sub(r"https?://\S+", "[URL]", message or type(exc).__name__)
     cleaned = re.sub(r"(?im)^.*(?:authorization|cookie|api[_ -]?key|secret).*$", "[敏感行已隐藏]", cleaned)
     return cleaned.strip()[-1800:]
+
+
+def brief_error(exc):
+    message = exc.stderr if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+    detail = re.sub(r"""(?i)(?:https?|wss?)://\S+|(?<=["'])(?:[a-z]:)?[/\\][^"'\r\n]+|(?<![\w/\\])(?:[a-z]:)?[/\\]\S+""",
+                    "[已隐藏]", str(message or type(exc).__name__))
+    detail = re.sub(r"""(?i)(?:cookie|authorization|token|secret|signature|password|api[_ -]?key)["']?\s*[:=：]\s*\S.*|\bBearer\s+\S+""",
+                    "[已隐藏]", detail)
+    return " ".join(detail.split())[-180:]
 
 
 def work_identity(url: str) -> tuple[str, ...]:
@@ -1075,7 +1100,9 @@ def _mlx_segments(samples, runtime, recovery, bypass_vad):
     import numpy as np
     from mlx_audio.stt import load
 
-    model, aligner = load(str(runtime["model"])), load(str(runtime["aux"]))
+    if "engine" not in runtime:
+        runtime["engine"] = load(str(runtime["model"])), load(str(runtime["aux"]))
+    model, aligner = runtime["engine"]
     low, high, tail = (60, 80, 90) if recovery else (105, 130, 145)
     chunks, words, pending, start = [], [], [], 0
     while start < len(samples):
@@ -1091,6 +1118,7 @@ def _mlx_segments(samples, runtime, recovery, bypass_vad):
             start = end
             continue
         cap = 256 if len(clip) <= 16 * SR else 8192
+        runtime["inference"] = True
         result = model.generate(clip, language=None, temperature=0.0, max_tokens=cap)
         text = result.text if result.generation_tokens < cap else ""
         error = "转写触及生成上限，疑似截断" if result.generation_tokens >= cap else ""
@@ -1159,10 +1187,12 @@ def _sherpa_segments(samples, runtime, recovery, bypass_vad):
 
     root = runtime["model"]
     cap, limit = 512, (12 if recovery else 24) * SR
-    recognizer = so.OfflineRecognizer.from_qwen3_asr(
-        conv_frontend=str(root / "conv_frontend.onnx"), encoder=str(root / "encoder.int8.onnx"),
-        decoder=str(root / "decoder.int8.onnx"), tokenizer=str(root / "tokenizer"),
-        provider="cpu", num_threads=4, max_total_len=1024, max_new_tokens=cap)
+    if "engine" not in runtime:
+        runtime["engine"] = so.OfflineRecognizer.from_qwen3_asr(
+            conv_frontend=str(root / "conv_frontend.onnx"), encoder=str(root / "encoder.int8.onnx"),
+            decoder=str(root / "decoder.int8.onnx"), tokenizer=str(root / "tokenizer"),
+            provider="cpu", num_threads=4, max_total_len=1024, max_new_tokens=cap)
+    recognizer = runtime["engine"]
 
     def regions():
         if bypass_vad:
@@ -1195,6 +1225,7 @@ def _sherpa_segments(samples, runtime, recovery, bypass_vad):
             end = min(start+limit, b)
             stream = recognizer.create_stream()
             stream.accept_waveform(SR, samples[start:end])
+            runtime["inference"] = True
             recognizer.decode_stream(stream)
             result = stream.result
             if len(result.tokens) >= cap:
@@ -1210,15 +1241,21 @@ def _sherpa_segments(samples, runtime, recovery, bypass_vad):
     return segments, chunks
 
 
-def _asr(media, ffmpeg, mode):
-    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
+def _decode_pcm(media, ffmpeg):
     import numpy as np
-    runtime = reach_runtime()
     pcm = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-i", media, "-vn", "-ac", "1",
                           "-ar", str(SR), "-f", "s16le", "-"], check=True, stdout=subprocess.PIPE).stdout
     if not pcm:
         raise RuntimeError("未解码到音频")
-    samples = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768
+    samples = np.frombuffer(pcm, dtype="<i2").astype("float32")
+    samples /= 32768
+    return samples
+
+
+def _asr(media, ffmpeg, mode, runtime=None):
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
+    runtime = runtime or reach_runtime()
+    samples = _decode_pcm(media, ffmpeg)
     infer = _mlx_segments if runtime["backend"] == "mlx-audio" else _sherpa_segments
     segments, chunks = infer(samples, runtime, mode == "recover", mode == "clip")
     return dict(text="".join(s["text"] for s in segments), segments=segments, no_speech=not segments,
@@ -1242,12 +1279,16 @@ def validate_asr(data):
         raise RuntimeError("转写全文与分段不一致")
 
 
+def asr_handle():
+    path = shared_asr_path().with_name("asr.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path.open("a+b")
+
+
 @contextmanager
 def asr_lock(timeout=1800):
     # The OS owns liveness: process exit releases the lock even after a crash. Never unlink its inode.
-    path = shared_asr_path().with_name("asr.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as f:
+    with asr_handle() as f:
         _take_lock(f, timeout, "其他任务仍在转写或识别说话人，等待超时，请稍后续跑")
         f.truncate(0)
         f.write(json.dumps(dict(pid=os.getpid(), started_at=time.time())).encode())
@@ -1255,13 +1296,17 @@ def asr_lock(timeout=1800):
         yield
 
 
+def check_truncation(stderr):
+    if re.search(r"Result is truncated|Truncating .*audio|exceeds max_total_len", stderr, re.I):
+        raise RuntimeError("转写触及上下文或生成上限，请复核该音频")
+
+
 @asr_lock()
 def infer_asr(media, lookup, mode="normal"):
     started = time.perf_counter()
     runtime = reach_runtime()
     result = run([runtime["asr_python"], "-B", Path(__file__).resolve(), "_asr", media, lookup("ffmpeg"), mode])
-    if re.search(r"Result is truncated|Truncating .*audio|exceeds max_total_len", result.stderr, re.I):
-        raise RuntimeError("转写触及上下文或生成上限，请复核该音频")
+    check_truncation(result.stderr)
     data = json.loads(result.stdout)
     validate_asr(data)
     return data, time.perf_counter() - started
@@ -1277,20 +1322,33 @@ def run_asr(media: Path, work: Path, lookup=executable, *, recovery=False, bypas
     return output, elapsed
 
 
-def run_clip_asr(media: Path, work: Path, start: float, end: float, lookup=executable) -> tuple[Path, Path, float]:
+def run_clip_asr(media: Path, work: Path, start: float, end: float, lookup=executable, *, runtime=None) -> tuple[Path, Path, float]:
     clip = work / "clip.wav"
     run([lookup("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", "-ss", str(start), "-i", str(media), "-t", str(end - start), "-vn", "-ac", "1", "-ar", "16000", str(clip)])
-    asr_path, seconds = run_asr(clip, work, lookup, bypass_vad=True)
-    asr = read_json(asr_path)
-    for seg in asr.get("segments", []):
-        seg["start"] = round(float(seg["start"]) + start, 3)
-        seg["end"] = round(float(seg["end"]) + start, 3)
-        for w in seg.get("words") or []:
-            w["start"] = round(float(w["start"]) + start, 3)
-            w["end"] = round(float(w["end"]) + start, 3)
+    asr_path = work / "asr.json"
+    if runtime is None:
+        asr, seconds = infer_asr(clip, lookup, "clip")
+    else:
+        tick = time.perf_counter()
+        # Include native backend warnings in the current clip only.
+        with tempfile.TemporaryFile() as log, os.fdopen(os.dup(2), "wb") as original:
+            os.dup2(log.fileno(), 2)
+            try:
+                asr = _asr(clip, lookup("ffmpeg"), "clip", runtime)
+            finally:
+                sys.stderr.flush()
+                os.dup2(original.fileno(), 2)
+            log.seek(0)
+            check_truncation(log.read().decode("utf-8", "replace"))
+        validate_asr(asr)
+        seconds = time.perf_counter() - tick
+    for seg in asr["segments"]:
+        for unit in [seg, *(seg.get("words") or [])]:
+            for key in ("start", "end"):
+                unit[key] = round(float(unit[key]) + start, 3)
     write_json(asr_path, asr)
     draft_path = work / "draft.txt"
-    draft_path.write_text(format_segments(asr["segments"]) + "\n", encoding="utf-8")
+    _write_atomic(draft_path, format_segments(asr["segments"]) + "\n")
     return asr_path, draft_path, seconds
 
 
@@ -1304,38 +1362,35 @@ def diarize(media: Path | str, work: Path | str) -> dict:
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["PYANNOTE_METRICS_ENABLED"] = "0"
     runtime = reach_runtime()
-    import numpy as np
     import torch
     from pyannote.audio import Pipeline
 
     started = time.perf_counter()
-    wav = work / "audio.wav"
-    run([executable("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", "-i", media, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav])
+    audio = _decode_pcm(media, executable("ffmpeg"))
     converted = time.perf_counter()
-    with wave.open(str(wav), "rb") as reader:
-        duration = reader.getnframes() / reader.getframerate()
-        audio = np.frombuffer(reader.readframes(reader.getnframes()), dtype="<i2").astype(np.float32) / 32768
     pipeline = Pipeline.from_pretrained(str(runtime["speaker_model"]))
     pipeline.to(torch.device(runtime["speaker_device"]))
     loaded = time.perf_counter()
     with torch.inference_mode():
-        result = pipeline({"waveform": torch.from_numpy(audio.copy()).unsqueeze(0), "sample_rate": 16000}, max_speakers=3)
+        result = pipeline({"waveform": torch.from_numpy(audio).unsqueeze(0), "sample_rate": SR}, max_speakers=3)
     if runtime["speaker_device"] == "mps":
         torch.mps.synchronize()
     rows = [{"start": float(turn.start), "end": float(turn.end), "speaker": speaker} for turn, _, speaker in result.speaker_diarization.itertracks(yield_label=True)]
     write_json(work / "speakers.json", rows)
     return {
-        "speaker_limit": 3, "speaker_limit_is_not_actual_count": True, "duration": duration,
+        "speaker_limit": 3, "speaker_limit_is_not_actual_count": True, "duration": len(audio) / SR,
         "conversion": converted - started, "model_load": loaded - converted,
         "inference": time.perf_counter() - loaded, "total": time.perf_counter() - started,
     }
 
 
-def merge_transcript(asr: dict, rows: list | None = None, duration: float | None = None) -> tuple[str, int]:
+def merge_transcript(asr: dict, rows: list | None = None, duration: float | None = None, *, evidence=None) -> tuple[str, int]:
     if not str(asr.get("text") or "").strip() or not asr.get("segments"):
         raise NoSpeechDetected("没有可用口播；若为无口播画面视频，请按画面原字录入并注明无口播")
 
     speakers = {row["speaker"] for row in (rows or []) if row.get("speaker") is not None}
+    if evidence is not None:
+        evidence.update(raw_speaker_count=len(speakers), unaligned_speaker_spans=[])
     if not rows or len(speakers) <= 1:
         paragraphs, current, prev_end = [], [], 0.0
         for segment in asr["segments"]:
@@ -1401,8 +1456,42 @@ def merge_transcript(asr: dict, rows: list | None = None, duration: float | None
                 utterances.append([speaker, word["word"]])
 
     labels = {speaker: f"说话人{i}" for i, speaker in enumerate(dict.fromkeys(u[0] for u in utterances if u[0] is not None), 1)}
+    if evidence is not None and len(labels) < len(speakers):
+        evidence["unaligned_speaker_spans"] = [[r["start"], r["end"]] for r in rows if r["speaker"] not in labels]
     body = "\n\n".join(f"{(labels[speaker] + '：') if speaker is not None else ''}{text.strip()}" for speaker, text in utterances)
     return body, len(speakers) if "【跨说话人待复核" in body else len(labels)
+
+
+def review_hints(data):
+    if not data.get("diarized"):
+        return {}
+    count = data.get("speaker_count") or 0
+    hints = {"multiple_speakers": count} if isinstance(count, int) and count >= 3 else {}
+    if count == 1:
+        hints["single_cluster"] = True
+    try:
+        work = Path(data["draft"]).parent
+        rows = read_json(work / "speakers.json")
+        evidence = data
+        raw = data.get("raw_speaker_count")
+        if raw is None:
+            raw = len({r["speaker"] for r in rows if r.get("speaker") is not None})
+            if raw > max(count, 1):
+                evidence = {}
+                merge_transcript(read_json(work / "asr.json"), rows, evidence=evidence)
+        if max(count, raw) >= 3:
+            hints["multiple_speakers"] = max(count, raw)
+        if spans := evidence.get("unaligned_speaker_spans"):
+            hints.update(raw_speaker_count=raw, unaligned_speaker_spans=spans)
+        short = sum(r["end"] - r["start"] < .5 for r in rows)
+        switches = sum(a["speaker"] != b["speaker"] for a, b in zip(rows, rows[1:]))
+        if short >= max(8, len(rows) * .2):
+            hints["short_spans"] = short
+        if switches >= max(20, (len(rows) - 1) * .6):
+            hints["switches"] = switches
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError, AttributeError):
+        hints["speaker_evidence_incomplete"] = True
+    return hints
 
 
 def _next_acquisition_route(attempts: list[dict], default_first: str = "A") -> str | None:
@@ -1427,13 +1516,31 @@ def download_source(url, work, *, audio=False, save_info=False):
     return Path(result.stdout.strip().splitlines()[-1]).resolve()
 
 
-def acquisition_failure(path, exc):
+def acquisition_failure(path, exc, *, saved_audio=False):
     if is_environment_error(exc):
         cancel_pending_acquisition(path)
         raise EnvironmentBlocked(f"本地工作目录权限或临时文件清理受限，请改用缓存工作目录或申请本机权限后重试：{safe_error(exc)}") from None
     denied = acquisition_denied(exc, unauthenticated_cli=True)
-    acquisition(path, "finish", outcome="denied" if denied else "failed", detail=safe_error(exc))
+    acquisition(path, "finish", outcome="denied" if denied else "failed", detail=safe_error(exc), saved_audio=saved_audio)
     return denied
+
+
+@contextmanager
+def staged_links(folder):
+    placed = {}
+    def link(source, dest):
+        stamp = source.stat()
+        if dest.parent != folder or folder.resolve() != folder or not regular(source) or not stamp.st_size:
+            raise ValueError("暂存文件或目录异常")
+        os.link(source, dest)
+        placed[dest] = stamp
+    try:
+        yield link
+    except BaseException:
+        for dest, stamp in placed.items():
+            if dest.parent.resolve() == folder and dest.exists() and os.path.samestat(dest.lstat(), stamp):
+                dest.unlink()
+        raise
 
 
 def _ensure_subtitle_audio(manifest_path: Path, data: dict, purpose: str) -> tuple[Path | None, dict | None]:
@@ -1449,73 +1556,149 @@ def _ensure_subtitle_audio(manifest_path: Path, data: dict, purpose: str) -> tup
         raise RuntimeError("本条获取已明确受限；不切换路线重试")
     side = budget.get("visual", {})
     nxt = _next_acquisition_route(attempts, default_first="A")
-    if nxt is None or side.get("outcome") == "pending" or len(attempts) + side_count(side) >= 4 or any(a["outcome"] == "pending" for a in attempts):
+    if nxt is None or side.get("outcome") == "pending" or used_slots(budget) >= 4 or any(a["outcome"] == "pending" for a in attempts):
         raise RuntimeError("四次完整获取预算已用尽")
     if nxt == "B":
         return None, {"status": "needs_media", "route": "B", "manifest": str(manifest_path), "url": data["url"], "note": f"已保留现成字幕，请走路线 B 下载同篇音频后复跑{purpose}"}
-    acquisition(manifest_path, "begin", route="A")
+    saved_audio = purpose == "diarize" and data.get("status") == "saved"
+    with state_lock(manifest_path):
+        if saved_audio and read_json(manifest_path) != data:
+            raise ValueError("补音频前任务已变化")
+        pending_data = acquisition(manifest_path, "begin", route="A", saved_audio=saved_audio)
     try:
-        media = download_source(str(data["url"]), work, audio=True)
-        data.update(acquisition(manifest_path, "finish", outcome="success", media=media))
+        if saved_audio:
+            with tempfile.TemporaryDirectory(dir=work, prefix=".audio-") as tmp:
+                source = download_source(str(data["url"]), Path(tmp), audio=True)
+                if source.is_symlink() or source.resolve().parent != Path(tmp) or not source.stat().st_size:
+                    raise ValueError("补取音频路径或内容异常")
+                media = work / ("source" + source.suffix)
+                with state_lock(manifest_path), staged_links(work) as link:
+                    if read_json(manifest_path) != pending_data:
+                        raise ValueError("补音频期间任务已变化")
+                    link(source, media)
+                    data.update(acquisition(manifest_path, "finish", outcome="success", media=media, saved_audio=True))
+        else:
+            media = download_source(str(data["url"]), work, audio=True)
+            data.update(acquisition(manifest_path, "finish", outcome="success", media=media))
         return media, None
     except Exception as exc:
-        if acquisition_failure(manifest_path, exc):
+        if acquisition_failure(manifest_path, exc, saved_audio=saved_audio):
             raise RuntimeError(safe_error(exc)) from None
         return None, {"status": "needs_media", "route": "B", "manifest": str(manifest_path), "url": data["url"], "error": safe_error(exc)}
 
 
-def diarize_existing(manifest_path: Path) -> dict:
-    with activity(manifest_path):
-        return _diarize_existing(manifest_path)
+def non_formal_output(output, manifest, directory=None):
+    roots = (manifest.resolve().parent, Path.home() / ".cache/hongshu-work", directory)
+    # Check the entry point too: resolving a directory link can leave the working tree.
+    return output.is_symlink() or any(
+        _inside(output, root) or _inside(output.parent, root)
+        or any(_inside(p.parent, root) for p in output.parents if p.is_symlink())
+        for root in roots if root is not None)
 
 
-def _diarize_existing(manifest_path):
-    started = time.perf_counter()
-    manifest_path = manifest_path.resolve()
-    with state_lock(manifest_path):
-        data = check_edit(manifest_path)
-    work = manifest_path.parent
-    asr_path = Path(data.get("asr") or (work / "asr.json"))
-    if not asr_path.is_file():
-        raise RuntimeError("缺少已保存的 asr.json，无法就地补跑声纹")
+def checked_output(path, manifest, data, digest):
+    if (not regular(path) or non_formal_output(path, manifest) or _sha256(path) != digest
+            or work_identity(note_url(path)) != manifest_identity(data)):
+        raise ValueError("正式原稿路径、身份或散列不符，停止操作")
 
-    runtime = reach_runtime()
-    if not speaker_ready_hint(runtime):
-        return {
-            "status": "speaker_unavailable", "manifest": str(manifest_path), "asr": str(asr_path),
-            "note": "当前环境未配置完整本地声纹模型或运行环境，已保留单轨文本；请依据问答语义与 asr.json 停顿切分对话并在简报说明",
-        }
 
-    media, pending = _ensure_subtitle_audio(manifest_path, data, "diarize")
-    if pending:
-        return pending
+def check_saved_audio(path, data):
+    if data.get("status") != "saved" or in_progress(data) or data.get("diarized") or data.get("content_type", "视频") != "视频":
+        raise ValueError("仅可为无在途操作且未分声纹的已保存视频补声纹")
+    if not data.get("output") or not checked_draft(data) or not (data.get("draft_quality") or {}).get("draft_sha256"):
+        raise ValueError("缺少可核验的原始底稿")
+    checked_output(Path(data["output"]).expanduser(), path, data, data.get("output_sha256"))
+    if data.get("media"):
+        media = Path(data["media"])
+        if not original_available(data) or not media.stat().st_size:
+            raise ValueError("已登记媒体缺失或变动")
+    elif data.get("media_sig") or not data.get("subtitle_source") or work_identity(data["url"])[0] != "bilibili":
+        raise ValueError("缺少同篇媒体，不能补声纹")
 
-    sig = media_signature(media)
-    with state_lock(manifest_path):
-        check_edit(manifest_path, media, sig)
-    speech = json.loads(run([runtime["speaker_python"], str(Path(__file__).resolve()), "_diarize", str(media), str(work)]).stdout)
-    with state_lock(manifest_path):
-        data = check_edit(manifest_path, media, sig)
-        data["media_sig"] = sig
-        rows, asr = read_json(work / "speakers.json"), read_json(asr_path)
-        draft_path = Path(data.get("draft") or (work / "draft.txt"))
-        single_backup = work / "draft.single.txt"
-        if draft_path.is_file() and not single_backup.exists():
-            shutil.copy2(draft_path, single_backup)
 
-        body, speaker_count = merge_transcript(asr, rows, speech["duration"])
-        quality = write_draft(draft_path, body, speech["duration"])
-        quality["speaker_wav_sig"] = media_signature(work / "audio.wav")
-        data.update(speaker_count=speaker_count, speaker_limit=3, diarized=True, duration=speech["duration"], draft=str(draft_path), draft_quality=quality)
-        timings = data.setdefault("timings", {})
-        timings["diarization_followup"] = round(time.perf_counter() - started, 3)
-        commit_prepared(manifest_path, data)
-    return {"status": "diarized", "manifest": str(manifest_path), "draft": str(draft_path), "speaker_count": speaker_count, "draft_quality": quality, "timings": timings}
+def _speaker_rows(runtime, media, work):
+    speech = json.loads(run([runtime["speaker_python"], "-B", str(Path(__file__).resolve()),
+                             "_diarize", str(media), str(work)]).stdout)
+    return speech, read_json(work / "speakers.json")
+
+
+def diarize_existing(manifest_path: Path, allow_saved=False) -> dict:
+    path = manifest_path.resolve()
+    work, started = path.parent, time.perf_counter()
+    with activity(path):
+        with state_lock(path):
+            data = read_json(path)
+            saved = data.get("status") == "saved"
+            if saved and not allow_saved:
+                raise ValueError("已保存稿补声纹须显式加 --allow-saved")
+            asr = Path(data.get("asr") or work / "asr.json")
+            if not asr.is_file():
+                raise RuntimeError("缺少已保存的 asr.json，无法就地补跑声纹")
+            if saved:
+                check_saved_audio(path, data)
+            else:
+                check_edit(path)
+            digest = _sha256(asr)
+        runtime = reach_runtime()
+        if not speaker_ready_hint(runtime):
+            return dict(status="speaker_unavailable", manifest=str(path), asr=str(asr),
+                        note="当前环境未配置完整本地声纹模型或运行环境，已保留单轨文本；请依据问答语义与 asr.json 停顿切分对话并在简报说明")
+        media, pending = _ensure_subtitle_audio(path, data, "diarize")
+        if pending:
+            return pending
+        sig = media_signature(media)
+        def current():
+            latest = read_json(path) if saved else check_edit(path, media, sig)
+            if latest != data or _sha256(asr) != digest:
+                raise ValueError("补声纹期间任务或转写已变化")
+            if saved:
+                check_saved_audio(path, latest)
+            return latest
+        with state_lock(path):
+            current()
+        with tempfile.TemporaryDirectory(dir=work, prefix=".diarize-staging-") as tmp:
+            stage = Path(tmp)
+            speech, rows = _speaker_rows(runtime, media, stage)
+            duration, evidence = speech["duration"], {}
+            body, count = merge_transcript(read_json(asr), rows, duration, evidence=evidence)
+            with state_lock(path), staged_links(work) as link:
+                latest = current()
+                latest.update(evidence, speaker_count=count, speaker_limit=3, diarized=True)
+                timings = latest.setdefault("timings", {})
+                timings["diarization_followup"] = round(time.perf_counter() - started, 3)
+                if saved:
+                    draft = work / "draft.speakers.txt"
+                    _write_atomic(stage / draft.name, body + "\n")
+                    link(stage / "speakers.json", work / "speakers.json")
+                    link(stage / draft.name, draft)
+                    latest["draft_quality"]["speakers_sha256"] = _sha256(work / "speakers.json")
+                    latest.update(speaker_draft=str(draft), speaker_draft_sha256=_sha256(draft), pending_finalize="diarization")
+                    extra = dict(pending_finalize=True, speaker_draft=str(draft), speaker_draft_sha256=latest["speaker_draft_sha256"],
+                                 note="声纹参考稿已生成，核对后请重新 finalize")
+                else:
+                    draft = Path(latest.get("draft") or work / "draft.txt")
+                    backup = work / "draft.single.txt"
+                    if draft.is_file() and not backup.exists():
+                        shutil.copy2(draft, backup)
+                    (stage / "speakers.json").replace(work / "speakers.json")
+                    quality = write_draft(draft, body, duration, speaker_work=work)
+                    latest.update(media_sig=sig, duration=duration, draft=str(draft), draft_quality=quality)
+                    extra = dict(draft=str(draft), draft_quality=quality, timings=timings)
+                (write_json if saved else commit_prepared)(path, latest)
+        return dict(status="diarized", manifest=str(path), speaker_count=count,
+                    review_hints=review_hints(latest), **extra, **evidence)
+
+
+def used_slots(budget):
+    side, checks = side_count(budget.get("visual")), budget.get("recheck_count", 0)
+    if any(type(n) is not int or n < 0 for n in (side, checks)) or budget.get("visual") and not side:
+        raise ValueError("获取计数异常")
+    return len(budget.get("attempts", [])) + side + checks
 
 
 def can_fetch_side(budget, refresh):
     side, attempts = budget.get("visual", {}), budget.get("attempts", [])
-    return (not budget.get("blocked") and len(attempts) + side_count(side) < 4
+    return (not budget.get("blocked") and used_slots(budget) < 4
             and not any(a["outcome"] == "pending" for a in attempts)
             and (not side or refresh and side_count(side) == 1 and side["outcome"] == "failed"))
 
@@ -1530,6 +1713,21 @@ def discard_side(folder, stem, f):
             f.unlink(missing_ok=True)
 
 
+def check_side_track(track, data, strict=None):
+    if strict is None:
+        strict = data.get("acquisition", {}).get("visual", {}).get("strict")
+    if strict is not None:
+        duration = float(data["duration"])
+        if not track or not abs(track["duration"] - duration) <= (0.6 if strict else max(3.0, duration * .05)):
+            raise ValueError("旁路视频轨或时长不符")
+
+
+def transfer_failure(exc, platform):
+    if not (isinstance(exc, (EnvironmentBlocked, OSError)) or is_environment_error(exc)):
+        denied = isinstance(exc, PlatformDenied) if platform == "douyin" else acquisition_denied(exc) or acquisition_denied(exc, True)
+        return "denied" if denied else "failed"
+
+
 def fetch_side_visual(path, folder, binding, probe, data, download, *, refresh=False):
     if folder.is_symlink() or (folder := folder.resolve()) != path.resolve().parent / "visual":
         raise ValueError("旁路视频须放入本篇画面目录")
@@ -1542,7 +1740,7 @@ def fetch_side_visual(path, folder, binding, probe, data, download, *, refresh=F
             raise ValueError("任务、画面身份或时长不符")
         budget = data.setdefault("acquisition", {})
         side = budget.get("visual", {})
-        if not can_fetch_side(budget, refresh):
+        if in_progress(data) or not can_fetch_side(budget, refresh):
             raise RuntimeError("已补取、受限、存在待核获取或预算已用尽")
         pending = dict(outcome="pending", count=side_count(side)+1)
         budget["visual"] = pending
@@ -1552,19 +1750,21 @@ def fetch_side_visual(path, folder, binding, probe, data, download, *, refresh=F
         f, strict = download(folder, stem)
         if f.parent != folder or f.resolve()!=f or f.stem!=stem or f.suffix not in (".mp4",".webm",".mkv") or f.stat().st_nlink != 1:
             raise ValueError("旁路文件与本篇不符")
-        t = probe(f)
-        if not t or not abs(t["duration"] - duration) <= (0.6 if strict else max(3.0, duration * 0.05)):
+        meta = probe_media(f, expected_duration=duration, strict_duration=strict)
+        if "video" not in meta["streams"] or not meta["duration"]:
             raise ValueError("旁路视频轨或时长不符")
-        rel = "visual/"+f.name
-        sig, digest = media_signature(f), _sha256(f)
+        rel, sig, digest = "visual/"+f.name, media_signature(f), _sha256(f)
+        # One verified transfer. Retry only local decoding, never another download.
+        outcome = "local_check"
+        t = probe(f)
+        outcome = "failed"
+        check_side_track(t, data, strict)
         outcome = "success"
     except Exception as exc:
+        if outcome == "local_check" and not isinstance(exc, PlatformDenied):
+            raise
         discard_side(folder, stem, f)
-        if isinstance(exc, (EnvironmentBlocked, OSError)) or is_environment_error(exc):
-            outcome = None
-        else:
-            denied = isinstance(exc, PlatformDenied) if binding["identity"][0]=="douyin" else acquisition_denied(exc) or acquisition_denied(exc,True)
-            outcome = "denied" if denied else "failed"
+        outcome = transfer_failure(exc, binding["identity"][0])
         raise
     finally:
         def finish(latest):
@@ -1579,7 +1779,8 @@ def fetch_side_visual(path, folder, binding, probe, data, download, *, refresh=F
                 budget.pop("visual")
             if outcome == "denied":
                 budget["blocked"] = True
-            if outcome == "success":
+            if outcome in ("success", "local_check"):
+                budget["visual"]["strict"] = strict
                 v = current_visual(latest, binding, folder.parent)
                 v.update(binding=binding, stream=rel, media_sig=sig, status="pending_review")
                 v.setdefault("files", {})[rel] = digest
@@ -1591,81 +1792,79 @@ def fetch_side_visual(path, folder, binding, probe, data, download, *, refresh=F
     return f, t
 
 
-def acquisition(path: Path | str, action: str, route: str | None = None, outcome: str | None = None, detail: str = "", media: Path | str | None = None, info: dict | None = None, *, fetched=None) -> dict:
+def acquisition(path: Path | str, action: str, route: str | None = None, outcome: str | None = None, detail: str = "", media: Path | str | None = None, info: dict | None = None, *, fetched=None, saved_audio=False) -> dict:
     path = Path(path)
     with state_lock(path):
-        return _acquire(path, action, route, outcome, detail, media, info, fetched)
-
-
-def _acquire(path, action, route, outcome, detail, media, info, fetched):
-    data = {} if not path.is_file() and action in ("begin", "skip") else read_json(path)
-    if data.get("status") == "saved" or retry_in_progress(data):
-        raise RuntimeError("已保存或仍在补转，不能改写媒体")
-    budget = data.setdefault("acquisition", {"attempts": []})
-    attempts = budget.setdefault("attempts", [])
-    if budget.get("blocked"):
-        raise RuntimeError("本条获取已明确受限；不切换路线重试")
-    pending = attempts and attempts[-1]["outcome"] == "pending"
-    side = budget.get("visual", {})
-    if action in ("begin", "skip") and (side.get("outcome") == "pending" or len(attempts) + side_count(side) >= 4):
-        raise RuntimeError("获取尚未结束或共享预算已用尽")
-    if action == "begin":
-        if pending:
-            raise RuntimeError("上次获取结果未知；先核实并结束该次，不重复获取")
-        if attempts and attempts[-1]["outcome"] == "success":
-            raise RuntimeError("本条已取得媒体；复用现有材料")
-        if route not in ("A", "B") or sum(a.get("route") == route for a in attempts) >= 2:
-            raise RuntimeError("四次完整获取预算已用尽或路线参数无效")
-        if attempts:
-            last = attempts[-1]
-            douyin = last.get("plain_403") or str(data.get("url", "")).startswith("https://www.douyin.com/")
-            if route == "B" and douyin and last.get("plain_403_verified") is not True:
-                raise RuntimeError("未核实普通 403 响应，暂停 B 路线")
-            expected = _next_acquisition_route(attempts)
-            if route != expected:
-                raise RuntimeError(f"下一次只能使用实际可用的 {expected} 路径；没有该能力则保留缺口")
-        attempts.append({"route": route, "outcome": "pending"})
-    elif action == "skip":
-        nxt = _next_acquisition_route(attempts, default_first="B")
-        if pending or (attempts and attempts[-1]["outcome"] == "success") or nxt != "B" or not detail:
-            raise RuntimeError("仅能说明实际缺失原因后跳过尚未开始的 B 槽位")
-        attempts.append({"route": "B", "outcome": "unavailable", "detail": detail})
-    elif action == "finish":
-        if not pending:
-            raise RuntimeError("没有等待核实的获取尝试")
-        if outcome not in ("success", "failed", "denied"):
-            raise ValueError("outcome 必须为 success/failed/denied")
-        if outcome == "success":
-            file = Path(media).expanduser().resolve() if media else None
-            if file is None or not file.is_file() or not file.stat().st_size:
-                raise ValueError("成功须提供实际非空媒体文件")
-            if data.get("media_sig") and data["media_sig"] != media_signature(file):
-                raise ValueError("媒体已变化，请通过 prepare 显式换媒体")
-            data["media"] = str(file)
-            if fetched or (fetched is None and (attempts[-1]["route"] == "A" or data.get("import_target") == str(file))):
-                attempts[-1]["download_sig"] = media_signature(file)
-            if info is not None:
-                data["source_info"] = info
-        attempts[-1].update(outcome=outcome, detail=detail)
-        if outcome == "denied":
-            budget["blocked"] = True
-    else:
-        raise ValueError("action 必须为 begin/finish/skip")
-    write_json(path, data)
-    return data
+        data = {} if not path.is_file() and action in ("begin", "skip") else read_json(path)
+        if saved_audio and (data.get("status") != "saved" or data.get("media") or data.get("media_sig")
+                            or not data.get("subtitle_source") or work_identity(data["url"])[0] != "bilibili"):
+            raise ValueError("仅允许为已保存的 B 站纯字幕补取音频")
+        if (data.get("status") == "saved" and not saved_audio) or retry_in_progress(data):
+            raise RuntimeError("已保存或仍在补转，不能改写媒体")
+        budget = data.setdefault("acquisition", {"attempts": []})
+        attempts = budget.setdefault("attempts", [])
+        if budget.get("blocked"):
+            raise RuntimeError("本条获取已明确受限；不切换路线重试")
+        pending = attempts and attempts[-1]["outcome"] == "pending"
+        side = budget.get("visual", {})
+        if action in ("begin", "skip") and (side.get("outcome") == "pending" or used_slots(budget) >= 4):
+            raise RuntimeError("获取尚未结束或共享预算已用尽")
+        if action == "begin":
+            if pending:
+                raise RuntimeError("上次获取结果未知；先核实并结束该次，不重复获取")
+            if attempts and attempts[-1]["outcome"] == "success":
+                raise RuntimeError("本条已取得媒体；复用现有材料")
+            if route not in ("A", "B") or sum(a.get("route") == route for a in attempts) >= 2:
+                raise RuntimeError("四次完整获取预算已用尽或路线参数无效")
+            if attempts:
+                last = attempts[-1]
+                douyin = last.get("plain_403") or str(data.get("url", "")).startswith("https://www.douyin.com/")
+                if route == "B" and douyin and last.get("plain_403_verified") is not True:
+                    raise RuntimeError("未核实普通 403 响应，暂停 B 路线")
+                expected = _next_acquisition_route(attempts)
+                if route != expected:
+                    raise RuntimeError(f"下一次只能使用实际可用的 {expected} 路径；没有该能力则保留缺口")
+            attempts.append({"route": route, "outcome": "pending"})
+        elif action == "skip":
+            nxt = _next_acquisition_route(attempts, default_first="B")
+            if pending or (attempts and attempts[-1]["outcome"] == "success") or nxt != "B" or not detail:
+                raise RuntimeError("仅能说明实际缺失原因后跳过尚未开始的 B 槽位")
+            attempts.append({"route": "B", "outcome": "unavailable", "detail": detail})
+        elif action == "finish":
+            if not pending:
+                raise RuntimeError("没有等待核实的获取尝试")
+            if outcome not in ("success", "failed", "denied"):
+                raise ValueError("outcome 必须为 success/failed/denied")
+            if outcome == "success":
+                file = Path(media).expanduser().resolve() if media else None
+                if file is None or not file.is_file() or not file.stat().st_size:
+                    raise ValueError("成功须提供实际非空媒体文件")
+                signature = media_signature(file)
+                if data.get("media_sig") and data["media_sig"] != signature:
+                    raise ValueError("媒体已变化，请通过 prepare 显式换媒体")
+                data["media"] = str(file)
+                if saved_audio:
+                    data["media_sig"] = signature
+                if fetched or (fetched is None and (attempts[-1]["route"] == "A" or data.get("import_target") == str(file))):
+                    attempts[-1]["download_sig"] = signature
+                if info is not None:
+                    data["source_info"] = info
+            attempts[-1].update(outcome=outcome, detail=detail)
+            if outcome == "denied":
+                budget["blocked"] = True
+        else:
+            raise ValueError("action 必须为 begin/finish/skip")
+        write_json(path, data)
+        return data
 
 
 def cancel_pending_acquisition(path: Path):
     with state_lock(path):
-        _cancel(path)
-
-
-def _cancel(path):
-    data = read_json(path)
-    attempts = (data.get("acquisition") or {}).get("attempts") or []
-    if attempts and attempts[-1].get("outcome") == "pending":
-        attempts.pop()
-        write_json(path, data)
+        data = read_json(path)
+        attempts = (data.get("acquisition") or {}).get("attempts") or []
+        if attempts and attempts[-1].get("outcome") == "pending":
+            attempts.pop()
+            write_json(path, data)
 
 
 def acquisition_denied(exc: Exception | str, unauthenticated_cli: bool = False) -> bool:
@@ -1877,6 +2076,14 @@ def explicit_media_changed(media: Path, previous: dict) -> bool:
     return old_media != media or bool(new_sig and previous.get("media_sig") and previous["media_sig"] != new_sig)
 
 
+def saved_directory(data):
+    if data.get("output"):
+        return Path(data["output"]).expanduser().resolve().parent
+    if data.get("output_dir"):
+        return Path(data["output_dir"]).expanduser().resolve()
+    raise ValueError("已保存稿缺少登记目录")
+
+
 def retarget_prepared(manifest: Path, data: dict, output: Path, *, process_root: bool = False) -> None:
     with state_lock(manifest):
         latest = check_edit(manifest, replacing=True)
@@ -1884,12 +2091,12 @@ def retarget_prepared(manifest: Path, data: dict, output: Path, *, process_root:
             raise ValueError("原媒体已变动，停止换目录")
         if latest.get("status") != data.get("status") or latest.get("media_sig") != data.get("media_sig"):
             raise ValueError("任务已变化，停止换目录")
+        if latest.get("status") == "saved":
+            if saved_directory(latest) != output.expanduser().resolve():
+                raise ValueError("已保存稿不能换目录，请核实原稿后用 finalize 受控替换")
+            process_root = process_root or "process_root" in latest
         if process_root:
             latest["process_root"] = str(output)
-        if Path(latest.get("output_dir") or ".").resolve() != output.resolve() and latest.get("status") == "saved" and Path(latest.get("draft", "")).is_file():
-            latest["status"] = "prepared"
-            latest.pop("output", None)
-            latest.pop("output_sha256", None)
         latest["output_dir"] = str(output)
         write_json(manifest, latest)
         data.clear()
@@ -1911,9 +2118,12 @@ def image_draft_body(text, images: list, *, heading: bool) -> str:
     return "\n\n".join(block.strip() for block in blocks)
 
 
-def write_draft(path: Path, body: str, duration: float | None = None, *, quality=None) -> dict:
+def write_draft(path: Path, body: str, duration: float | None = None, *, quality=None, speaker_work=None) -> dict:
     _write_atomic(path, body + "\n")
-    return {**(quality or inspect_draft_quality(body, duration)), "draft_sha256": _sha256(path)}
+    quality = dict(quality or inspect_draft_quality(body, duration), draft_sha256=_sha256(path))
+    if speaker_work:
+        quality["speakers_sha256"] = _sha256(speaker_work / "speakers.json")
+    return quality
 
 
 def checked_draft(data: dict) -> str | None:
@@ -1926,7 +2136,12 @@ def checked_draft(data: dict) -> str | None:
 
 
 def inherit_wav(work, data, quality):
-    sig = (data.get("draft_quality") or {}).get("speaker_wav_sig")
+    old = data.get("draft_quality") or {}
+    if "speakers_sha256" in old:
+        if not regular(work / "speakers.json") or _sha256(work / "speakers.json") != old["speakers_sha256"]:
+            raise ValueError("声纹记录已变化")
+        quality["speakers_sha256"] = old["speakers_sha256"]
+    sig = old.get("speaker_wav_sig")
     wav = work / "audio.wav"
     if (sig and wav.is_file() and not wav.is_symlink() and data.get("media_sig")
             and recorded_media_evidence(data)[0] == data["media_sig"] and media_signature(wav) == sig):
@@ -1936,21 +2151,49 @@ def inherit_wav(work, data, quality):
 def reassess_repetition(manifest, prior, output, **fields):
     with state_lock(manifest):
         prior = check_edit(manifest)
-        return _reassess(manifest, prior, output, fields)
+        if prior.get("status") != "invalid_draft":
+            return prior
+        previous = prior.get("draft_quality") or {}
+        issues, digest = previous.get("issues"), previous.get("draft_sha256")
+        if digest and issues and all(re.fullmatch(r"repetition_loop\(.+\)", issue) for issue in issues):
+            quality = recheck_quality(prior, checked_draft(prior), manifest.parent)
+            if quality["usable"]:
+                return record_manifest(manifest, prior, status="prepared", draft_quality=quality, output_dir=str(output), **fields)
+        return prior
 
 
-def _reassess(manifest, prior, output, fields):
-    previous = prior.get("draft_quality") or {}
-    issues, digest = previous.get("issues"), previous.get("draft_sha256")
-    if digest and issues and all(re.fullmatch(r"repetition_loop\(.+\)", issue) for issue in issues):
-        if prior.get("media_sig") and recorded_media_evidence(prior)[0] != prior["media_sig"]:
-            raise ValueError("缓存媒体已变动，不能复用原底稿")
-        quality = inspect_draft_quality(checked_draft(prior), prior.get("duration"))
-        if quality["usable"]:
-            inherit_wav(manifest.parent, prior, quality)
-            return record_manifest(manifest, prior, status="prepared", draft_quality=dict(quality, draft_sha256=digest),
-                                   output_dir=str(output), **fields)
-    return prior
+def recheck_quality(data, draft, work):
+    duration = None if data.get("content_type") in ("图文", "纯文字") else data.get("duration")
+    quality = inspect_draft_quality(draft, duration, data)
+    inherit_wav(work, data, quality)
+    if "draft_sha256" in (old := data.get("draft_quality") or {}):
+        quality["draft_sha256"] = old["draft_sha256"]
+    return quality
+
+
+def resume_task(path, old, output, platform, *, replace=False, rebuild=False, video=True):
+    """Verify before retargeting. Image rebuilds and replacement media never adopt a stale draft."""
+    douyin = platform == "douyin"
+    state, reuse = old.get("status"), not (replace or rebuild)
+    if reuse and state == "invalid_draft" and video and old.get("content_type", "视频") == "视频":
+        return reassess_repetition(path, old, output, **({"process_root":str(output)} if douyin else {}))
+    draft = checked_draft(old) if reuse and state in ("prepared", "saved") else None
+    moved = Path(old.get("output_dir") or ".").resolve() != output
+    if douyin:
+        moved = old.get("id") and (old.get("output_dir") != str(output) or old.get("process_root") != str(output))
+    if moved and (platform != "xiaohongshu" or reuse):
+        retarget_prepared(path, old, output, process_root=douyin)
+    if replace:
+        return None
+    if old.get("status") == "prepared" and draft is not None:
+        if douyin and (quality := recheck_quality(old, draft, path.parent)) != old.get("draft_quality"):
+            record_manifest(path, old, status="prepared" if quality["usable"] else "invalid_draft", draft_quality=quality)
+        return old
+    if old.get("status") == "no_speech" or douyin and (state == "invalid_draft" or old.get("recovery_used")):
+        return old
+    saved = Path(old.get("output") or "")
+    if old.get("status") == "saved" and saved.is_file() and (saved.parent.resolve() == output if douyin else not moved):
+        return old
 
 
 def check_edit(path, media=None, signature=None, *, replacing=False):
@@ -1985,7 +2228,8 @@ def commit_prepared(path, data, *, replacing=False, **fields):
         latest = check_edit(path, replacing=replacing)
         if data.get("media_sig") and recorded_media_evidence(data)[0] != data["media_sig"]:
             raise ValueError("媒体已变化，停止登记")
-        for key in ("excerpt_retries", "visual", "cleanup_artifacts", "recovery_used", "video_track"):
+        for key in ("excerpt_retries", "visual", "cleanup_artifacts", "recovery_used", "video_track",
+                    "media_cleaned", "retired", "recheck", "interrupted_rechecks"):
             if key in latest:
                 data[key] = latest[key]
         if latest.get("acquisition") and "acquisition" not in data:
@@ -1996,6 +2240,13 @@ def commit_prepared(path, data, *, replacing=False, **fields):
             if v := data.pop("visual", None):
                 data.setdefault("cleanup_artifacts", {}).update(v.get("files", {}))
         data.update(fields)
+        if data.get("status") in ("prepared", "no_speech") and data.get("content_type", "视频") == "视频":
+            from visual_sheet import scenes
+            visual = data.get("visual") or {}
+            sig = visual["media_sig"] if visual.get("stream") else data.get("media_sig")
+            cache = latest.get("scene_hint") or {}
+            data["scene_hint"] = cache if sig and cache.get("signature") == sig else dict(
+                scenes(data, visual, path.parent, False, cached=False), signature=sig)
         write_json(path, data)
         return data
 
@@ -2003,8 +2254,12 @@ def commit_prepared(path, data, *, replacing=False, **fields):
 _HAN = r"\u3400-\u9fff\U00020000-\U000323af"
 
 
+def _compact(text):
+    return re.sub(r"[\s，,。．.！？!?、；;：:…—\-~～()（）\[\]【】「」『』“”\"'‘’]+", "", text)
+
+
 def _repetition_loops(text: str):
-    compact = re.sub(r"[\s，,。．.！？!?、；;：:…—\-~～()（）\[\]【】「」『』“”\"'‘’]+", "", text)
+    compact = _compact(text)
     # 倍增排名支持两侧等长块精确比较。两种字典序的最近较小后缀给出最短周期（Lyndon 根）。
     n, ranks, levels, runs = len(compact), list(map(ord, compact)), [], set()
     while len(set(ranks)) < n:
@@ -2038,7 +2293,7 @@ def _repetition_loops(text: str):
         if size == 1:
             minimum = 40 if unit == "哈" else 16
         elif size <= 6 and (re.fullmatch(f"[{_HAN}]+", unit) or re.fullmatch("[A-Za-z]{2,6}", unit)):
-            minimum = 8 if size == 2 else 6
+            minimum = 8 if size == 2 or size == 3 and not unit.isascii() else 6
         else:
             minimum = 4 if size <= 30 else 2
         if count >= minimum and (size <= 30 or count * _effective_chars(unit) >= 150):
@@ -2046,8 +2301,80 @@ def _repetition_loops(text: str):
             consumed = start + size * count
 
 
-def _has_repetition_loop(text: str) -> str | None:
-    return next((unit * 12 if len(unit) == 1 else unit for unit, _ in _repetition_loops(text)), None)
+def timed_tokens(asr, coarse=False):
+    for seg in asr.get("segments", []):
+        for w in [seg] if coarse else seg.get("words") or [seg]:
+            yield float(w["start"]), float(w["end"]), w.get("word") or w.get("text", ""), w is seg
+
+
+def retry_files(data):
+    sig = data.get("media_sig")
+    if sig and data.get("draft") and recorded_media_evidence(data)[0] == sig:
+        work = Path(data["draft"]).resolve().parent
+        if data.get("work_dir") and Path(data["work_dir"]).resolve() != work:
+            return
+        for r in data.get("excerpt_retries") or []:
+            if r.get("status") != "completed" or r.get("media_sig") != sig:
+                continue
+            with suppress(ValueError, OSError, TypeError, KeyError):
+                if files := retry_evidence(retry_folder(work, r), r):
+                    yield r["start"], r["end"], *files
+
+
+def phrase_span(asr, phrase, unit=None):
+    spans, chars = [], []
+    for a,b,text,_ in timed_tokens(asr):
+        fragment = _compact(text)
+        chars.append(fragment)
+        spans.extend([(a,b)] * len(fragment))
+    stream = "".join(chars)
+    i = stream.find(phrase)
+    if i < 0 or unit and stream != _compact(asr["text"]):
+        return
+    end = i + len(phrase)
+    # Treat overlapping matches in one uninterrupted retry run as one occurrence.
+    while unit and stream.startswith(unit, end):
+        end += len(unit)
+        if end-i > 72 or len(unit) > 1 and end-i >= 16*len(unit):
+            return
+    if stream.find(phrase, end-len(phrase)+1) < 0:
+        return spans[i][0], spans[end-1][1]
+
+
+def repeated_in_clip(data, unit, count, body):
+    # Only a unique, bounded repetition independently decoded at the same time.
+    phrase = unit * count
+    if (not data or not data.get("asr") or not data.get("excerpt_retries") or not data.get("draft")
+            or len(phrase) > 72 or len(unit) > 30
+            or len(unit) > 1 and count >= 16 or _compact(body).count(phrase) != 1):
+        return False
+    original = Path(data["asr"])
+    if (original.is_symlink() or original.resolve().parent != Path(data["draft"]).resolve().parent
+            or phrase not in _compact(checked_draft(data) or "")):
+        return False
+    span = phrase_span(read_json(original), phrase)
+    for a,b,draft,asr in retry_files(data):
+        if not span or not a <= span[0] < span[1] <= b:
+            continue
+        proof = read_json(asr)
+        match = phrase_span(proof, phrase, unit)
+        if (match and a <= match[0] < span[1] and span[0] < match[1] <= b and proof.get("chunks")
+                and draft.read_text(encoding="utf8").strip() == format_segments(proof["segments"])
+                and proof["text"] == "".join(s["text"] for s in proof["segments"]) and phrase in _compact(proof["text"])
+                and all(c["tokens"] < (512 if proof["backend"] == "sherpa-onnx" else
+                        256 if c["sample_end"]-c["sample_start"] <= 16*SR else 8192) for c in proof["chunks"])):
+            return True
+    return False
+
+
+def _has_repetition_loop(text, data=None):
+    for unit, count in _repetition_loops(text):
+        if not repeated_in_clip(data, unit, count, text):
+            return unit * 12 if len(unit) == 1 else unit
+
+
+def unverified_loop(audio, draft, data):
+    return _has_repetition_loop(audio, data) or _has_repetition_loop(draft or "", data)
 
 
 def _low_text_ratio(effective: int, duration: float | None) -> str | None:
@@ -2057,7 +2384,7 @@ def _low_text_ratio(effective: int, duration: float | None) -> str | None:
     return None
 
 
-def inspect_draft_quality(text: str, duration: float | None = None) -> dict:
+def inspect_draft_quality(text: str, duration: float | None = None, evidence=None) -> dict:
     body = str(text or "").strip()
     issues: list[str] = []
     effective = _effective_chars(body)
@@ -2071,7 +2398,7 @@ def inspect_draft_quality(text: str, duration: float | None = None) -> dict:
     fullwidth_b = body.count("\uff22")
     if "\uff22\uff22\uff22" in body or fullwidth_b >= 5:
         issues.append(f"fullwidth_B_noise({fullwidth_b})")
-    loop = _has_repetition_loop(body)
+    loop = _has_repetition_loop(body, evidence)
     if loop:
         issues.append(f"repetition_loop({loop[:12]})")
     gaps = re.findall(r"【未覆盖[^】]*】", body)
@@ -2094,13 +2421,11 @@ def visual_cues(data):
     path = Path(data.get("asr") or "")
     spans, chars, hits = [], [], []
     asr = read_json(path) if path.is_file() else {}
-    for seg in asr.get("segments", []):
-        for w in [seg] if asr.get("source") == "bilibili_subtitle" or data.get("subtitle_source") else seg.get("words") or [seg]:
-            a, b = float(w["start"]), float(w["end"])
-            if spans and a - spans[-1][1] > 1.5:
-                chars.append("|"); spans.append((a, a, False))
-            text = re.sub(r"\s+", "", w.get("word") or w.get("text", ""))
-            chars.extend(text); spans.extend([(a, b, w is seg)] * len(text))
+    for a,b,text,coarse in timed_tokens(asr, asr.get("source") == "bilibili_subtitle" or data.get("subtitle_source")):
+        if spans and a - spans[-1][1] > 1.5:
+            chars.append("|"); spans.append((a, b, False))
+        text = re.sub(r"\s+", "", text)
+        chars.extend(text); spans.extend([(a, b, coarse)] * len(text))
     for m in re.finditer(r"(截图|看屏幕|打在上面|插件名字|提示词|文案模板|思维导图|"
                          r"画(?:了)?[一这那]?[个张幅]?图|画出来|坐标轴|[XY横纵]轴|柱状图|折线图|饼图|示意图|流程图|架构图|漏斗图|象限图|曲线图|"
                          r"如图所示|看[这那]?[个张幅]?图|图中(?:可以)?看到|(?:屏幕上|下面|上面|这份|这张|完整|看)(?:的)?(?:清单|表格|表))|清单|表格|插件|目录|参数|步骤|PPT", "".join(chars), re.I):
@@ -2135,25 +2460,29 @@ def track_proof(track, sig):
                 last_frame_ms=track["last_frame_ms"])
 
 
+def visual_media(data, v, work):
+    stream = v.get("stream")
+    path = work / stream if stream else Path(data.get("media") or "")
+    sig = (v if stream else data).get("media_sig")
+    if path.is_symlink() or stream and (not sig or not re.fullmatch(VISUAL_FILE, stream)
+            or path.resolve() != path or not sig.startswith(str(path) + ":") or not v.get("files", {}).get(stream)):
+        raise ValueError("旁路路径、签名异常或媒体为软链")
+    if path.is_file() and (sig and media_signature(path) != sig or stream and _sha256(path) != v["files"][stream]):
+        raise ValueError("视频轨凭证已变化")
+    return path, sig
+
+
 def video_track(data):
     # Only a decoded V:0 stream counts. Keep the signature-bound proof after cleanup.
     from visual_sheet import probe
-    v = data.get("visual") or {}
+    v, proof = data.get("visual") or {}, data.get("video_track")
     stream = v.get("stream")
-    sig = v.get("media_sig") if stream else data.get("media_sig")
-    path = Path(data.get("media") or "")
-    if stream:
-        if not sig or not v.get("files", {}).get(stream):
-            raise ValueError("缺少旁路凭证")
-        work = Path(data.get("work_dir") or Path(data.get("draft") or data.get("asr") or "").parent).resolve()
-        path = work / stream
-        if not re.fullmatch(VISUAL_FILE, stream) or path.resolve() != path or not sig.startswith(str(path) + ":"):
-            raise ValueError("旁路路径不符")
-    proof = data.get("video_track")
+    work = Path(data.get("work_dir") or Path(data.get("draft") or data.get("asr") or "").parent).resolve()
+    path, sig = visual_media(data, v, work)
     if path.is_file():
-        if sig and media_signature(path) != sig or stream and _sha256(path) != v["files"][stream]:
-            raise ValueError("视频轨凭证已变化")
         track = probe(path)
+        if stream:
+            check_side_track(track, data)
         if track:
             if not sig:
                 raise ValueError("缺少视频轨签名")
@@ -2210,22 +2539,44 @@ def needs_overview(data, text):
             or _low_text_ratio(_effective_chars(text or ""), duration))
 
 
+def overview_read(v, *, legacy=False):
+    pages = v.get("overview_pages")
+    if pages:
+        return all(p in v["pages"] and p not in v.get("crops", {}) and p not in v.get("tail_pages", [])
+                   and v.get("read", {}).get(p) == v["files"][p] for p in pages)
+    full = read_frames(v, exclude_tail=True)
+    end = (v.get("track") or {}).get("duration", 0) * 1000
+    if legacy:
+        return any(0 <= t < max(end-2000, end/2) for t in full)
+    return end > 0 and len(full) >= 8 and max(b-a for a,b in zip([0]+full, full+[end])) <= end/8
+
+
+def missing_cues(v, hits):
+    frames = read_frames(v, exclude_tail=True)
+    return [h for h in hits if h["strong"] and not any(h["start"]*1000 <= t <= h["end"]*1000 for t in frames)]
+
+
 def visual_plan_hint(data, hits=None):
-    if needs_overview(data, checked_draft(data)):
+    v = data.get("visual") or {}
+    if v and v.get("binding") != visual_binding(data):
+        v = {}
+    if needs_overview(data, checked_draft(data)) and not overview_read(v):
         return "overview"
-    if any(h["strong"] for h in (visual_cues(data) if hits is None else hits)):
+    if missing_cues(v, visual_cues(data) if hits is None else hits):
         return "cues"
     track = video_track(data)
-    v = data.get("visual") or {}
-    if track and (v.get("binding") != visual_binding(data) or not tail_covered(v, track)):
-        return "tail"
-    return "audio"
+    return "tail" if track and not tail_covered(v, track) else "audio"
 
 
 def prepare_result(data, **fields):
     result = fields or data
-    if data.get("content_type", "视频") == "视频" and data.get("status") in ("prepared", "no_speech"):
-        return dict(result, visual_hint=visual_plan_hint(data))
+    if data.get("content_type", "视频") == "视频":
+        result = dict(result, review_hints=review_hints(data))
+        if data.get("status") in ("prepared", "no_speech"):
+            from visual_sheet import scenes
+            result["visual_hint"] = visual_plan_hint(data)
+            work = Path(data.get("work_dir") or Path(data.get("draft") or "").parent)
+            result.update(scenes(data, data.get("visual") or {}, work, False))
     return result
 
 
@@ -2233,12 +2584,17 @@ def visual_binding(data):
     return _visual_binding(data, checked_draft(data))
 
 
-def _visual_binding(data, verified_text):
+def manifest_identity(data, *, require_id=False):
     key = work_identity(data["url"])
+    field, expected = ("key", f"{key[1]}-p{key[2]}") if key[0] == "bilibili" else ("id", key[1])
+    if key[0] not in PLATFORM_ORIGINS or (require_id or field in data) and str(data.get(field)) != expected:
+        raise ValueError("凭证与作品身份不符")
+    return key
+
+
+def _visual_binding(data, verified_text):
+    key = manifest_identity(data, require_id=True)
     bili = key[0] == "bilibili"
-    correct = data.get("key") == f"{key[1]}-p{key[2]}" if bili else key[0] in ("douyin","xiaohongshu") and str(data.get("id")) == key[1]
-    if not correct:
-        raise ValueError("画面与作品身份不符")
     sig = data.get("media_sig")
     if sig and (recorded_media_evidence(data)[0] != sig or (data.get("media") and not sig.startswith(str(Path(data["media"]).resolve()) + ":"))):
         raise ValueError("原媒体已更换")
@@ -2263,6 +2619,10 @@ def video_parts(body, data, draft, *, verified_text=..., check_punctuation=False
                 raise ValueError("画面分区标题重复或格式错误")
             parts[name] = []
             continue
+        elif r"\n" in line and re.search(
+                r"\\n\s*#+\s*(?:画面文字|作品文案|背景音频|画面补充)|^\s*#+\s*(?:画面文字|作品文案|背景音频|画面补充)\s*(?:\\r)?\\n",
+                re.sub(r"\x60+[^\x60]+\x60+", "", line)):
+            raise ValueError("画面分区标题请用真实换行，不能用字面量 \\n")
         elif check_punctuation and name in ("", "背景音频") and re.search(r"[，；、]。|。，", line):
             raise ValueError("口播出现冲突标点，请核对原句后再保存")
         parts[name].append(line)
@@ -2284,19 +2644,17 @@ def video_parts(body, data, draft, *, verified_text=..., check_punctuation=False
                 or not all(v["pages"].values()) or not all(v["read"].values())):
             raise ValueError("须完成同篇画面核查")
     if data.get("status") in ("prepared", "saved", "no_speech"):
-        frames = read_frames(v, exclude_tail=True)
-        for hit in visual_cues(data):
-            if hit["strong"] and not any(hit["start"] * 1000 <= t <= hit["end"] * 1000 for t in frames):
-                raise ValueError("强画面线索须逐窗核查全画幅并登记 review")
+        if missing_cues(v, visual_cues(data)):
+            raise ValueError("强画面线索须逐窗核查全画幅并登记 review")
         track = video_track(data)
         if track:
-            end = track["duration"] * 1000
-            if needs_overview(data, draft) and not any(0 <= t < max(end-2000, end/2) for t in frames):
+            legacy = data["status"] == "saved" and "overview_pages" not in v and not data.get("visual_version")
+            if needs_overview(data, draft) and not overview_read(v, legacy=legacy):
                 raise ValueError("须先完成非片尾全画幅 overview 核查")
             if not tail_covered(v, track):
                 raise ValueError("最后两秒全画幅覆盖不足，请核查 tail 并登记 review")
             if "last_frame_ms" in track:
-                v["track"]["last_frame_ms"] = track["last_frame_ms"]
+                data["visual"] = dict(v, track=dict(v["track"], last_frame_ms=track["last_frame_ms"]))
             data["video_track"] = track
     if not mixed and not silent:
         return body, False
@@ -2308,6 +2666,22 @@ def video_parts(body, data, draft, *, verified_text=..., check_punctuation=False
     for value in p.values():
         validate_reviewed_body(value, is_transcript=False)
     return audio, True
+
+
+def song_note(body, audio):
+    return body.lstrip().startswith("## 画面文字") and re.fullmatch(
+        r"(?:仅有|仅为|纯)?(?:背景歌曲?|背景音乐|配乐)[，、。；：\s]*无(?:作者)?口播[。！]?", audio)
+
+
+def short_audio(body, audio, mixed, base, data, confirmed=True):
+    if not (mixed and song_note(body, audio)):
+        return (mixed or base >= 150) and 100 * _effective_chars(audio) < base * 78
+    v = data.get("visual") or {}
+    track = data.get("video_track")
+    return not (confirmed and 0 < base < 150 and 0 < float(data.get("duration") or 0) <= 60
+                and track and 0 < track["duration"] <= 60 and data.get("media_sig")
+                and data.get("verified_silence_sig") == data["media_sig"] and recorded_media_evidence(data)[1]
+                and overview_read(v) and tail_covered(v, track))
 
 
 def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcript: bool = True, *, verified_gaps: list[tuple[float, float]] | None = None, verified_silence: bool = False, duration: float | None = None, video_manifest=None) -> dict:
@@ -2331,7 +2705,7 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
     fullwidth_b = text.count("\uff22")
     if "\uff22\uff22" in text or fullwidth_b >= 3:
         raise ValueError(f"正文残留全角Ｂ乱码（{fullwidth_b} 处），请先清理或恢复后再保存")
-    loop = _has_repetition_loop(text)
+    loop = unverified_loop(text, draft_text, video_manifest) if is_transcript and video_manifest else _has_repetition_loop(text)
     if loop:
         raise ValueError(f"正文检测到异常连续重复循环片段（{loop[:15]}），请先核清原音后保存")
 
@@ -2370,10 +2744,12 @@ def validate_reviewed_body(body: str, draft_text: str | None = None, is_transcri
 
     draft_eff = _effective_chars(draft_text) if draft_text else None
     draft_base_eff = _effective_chars(draft_text, dedupe_loops=True) if draft_text else None
-    if draft_text and draft_base_eff and (mixed or draft_base_eff >= 150) and 100 * body_eff < draft_base_eff * 78:
+    if draft_base_eff and short_audio(body, text, mixed, draft_base_eff, video_manifest or {}, verified_silence):
         raise ValueError(f"成稿有效字数（{body_eff}）低于草稿去重基准（{draft_base_eff}）的 78%（{body_eff / draft_base_eff:.1%}），疑似实质删段或摘要化；请保留完整原话后再保存")
 
     draft_gaps = [(float(a), float(b)) for a, b in re.findall(r"【未覆盖\s*(\d+(?:\.\d+)?)[–-](\d+(?:\.\d+)?)s】", str(draft_text or ""))]
+    if video_manifest and video_manifest.get("verified_silence"):
+        verified_silence = verified_silence or recorded_media_evidence(video_manifest)[1]
     if is_transcript and draft_gaps and not verified_silence:
         checked = list(verified_gaps or [])
         unverified: list[tuple[float, float]] = []
@@ -2499,7 +2875,7 @@ def yaml_line(key: str, value) -> str:
     return f"{key}:" if value is None or value == "" else f"{key}: {json.dumps(value, ensure_ascii=False)}"
 
 
-def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False, filename_suffix: str = "", duration: float | None = None, replace_sha=None, video_manifest=None, anchor_epoch: float | None = None) -> dict:
+def save_standard_note(*, url: str, platform: str, title: str, author: str, published: str | int | float | None, like_count, content_type: str, tags: list[str], body: str, output_dir: Path, work_id: str = "", draft_text: str | None = None, is_transcript: bool = True, replace_path: Path | None = None, clean_title_flag: bool = True, backup_dir: Path | None = None, verified_silence: bool = False, filename_suffix: str = "", duration: float | None = None, replace_sha=None, video_manifest=None, anchor_epoch: float | None = None, dry_run=False) -> dict:
     if platform not in VALID_PLATFORMS:
         raise ValueError(f"平台必须为 {sorted(VALID_PLATFORMS)} 之一")
     if content_type not in ("视频", "图文"):
@@ -2509,31 +2885,16 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
     if not all(raw_tags) or not 1 <= len(clean_tags) <= 2:
         raise ValueError("按正文提供 1–2 个非空主题 tags")
 
-    checked_gaps: list[tuple[float, float]] = []
-    if backup_dir is not None and Path(backup_dir).is_dir():
-        bdir = Path(backup_dir)
-        retry_states = {}
-        with suppress(Exception):
-            mdata = _read_state(bdir / "manifest.json")
-            cur_sig, stored_silence = recorded_media_evidence(mdata)
-            for item in mdata.get("excerpt_retries") or []:
-                if "start" in item and "end" in item and str(item.get("media_sig") or "") == cur_sig:
-                    retry_states[(float(item["start"]), float(item["end"]))] = str(item.get("status") or "")
-            verified_silence = verified_silence or stored_silence
-        for sub_d in bdir.glob("local-retry-*"):
-            m_retry = re.fullmatch(r"local-retry-(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)", sub_d.name)
-            if not (m_retry and sub_d.is_dir()):
-                continue
-            span = (float(m_retry[1]), float(m_retry[2]))
-            if retry_states.get(span) == "completed" and (sub_d / "asr.json").is_file() and (sub_d / "draft.txt").is_file():
-                checked_gaps.append(span)
-
+    checked_gaps = [(a,b) for a,b,_,_ in retry_files(video_manifest or {})] if "【未覆盖" in (draft_text or "") else []
     if content_type == "视频":
         is_transcript = True
         body = body.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     stats = validate_reviewed_body(body, video_manifest=video_manifest, draft_text=draft_text, is_transcript=is_transcript, verified_gaps=checked_gaps, verified_silence=verified_silence, duration=duration)
     output_dir = Path(output_dir).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    elif any(p.exists() and not p.is_dir() for p in (output_dir, *output_dir.parents)):
+        raise NotADirectoryError(output_dir)
     final_title = clean_topic_title(title) if clean_title_flag else re.sub(r"\s+", " ", str(title or "")).strip()
     pub_value, fname_date, used_entry_date = normalize_published_date(published, allow_edited=(platform == "小红书"), anchor_epoch=anchor_epoch)
     if platform == "抖音":
@@ -2544,6 +2905,10 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
                    CANONICAL_FIELDS[-1] + ":", *(f"  - {json.dumps(t, ensure_ascii=False)}" for t in clean_tags), "---", ""]
     content = "\n".join(frontmatter) + str(body).strip() + "\n"
 
+    def preview(path):
+        return dict(status="dry_run_ok", predicted_output=str(path), tags=clean_tags, review_stats=stats,
+                    body_sha256=hashlib.sha256(body.strip().encode()).hexdigest())
+
     def saved(path, raw):
         return {"status": "saved", "output": str(path), "title": final_title, "published": pub_value,
                 "tags": clean_tags, "used_entry_date": used_entry_date, "review_stats": stats,
@@ -2553,16 +2918,43 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
     if existing and not replace_path:
         raw = existing.read_bytes()
         if raw.decode("utf-8").replace("\r\n", "\n") == content:
-            return saved(existing, raw)
+            return preview(existing) if dry_run else saved(existing, raw)
         return {"status": "existing_needs_format_review", "output": str(existing)}
 
     if replace_path:
         target = Path(replace_path)
-        if not replace_sha or not existing or target != existing or target.is_symlink() or target.stat().st_nlink != 1 or _sha256(target) != replace_sha:
-            raise ValueError("原稿缺失、变动或缺少原散列，停止替换")
-        if backup_dir is not None:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(target, backup_dir / "replaced.md")
+
+        def verify_target():
+            if (not replace_sha or target != existing or target.is_symlink() or not target.is_file()
+                    or target.stat().st_nlink != 1 or _sha256(target) != replace_sha
+                    or not os.path.samestat(initial, target.lstat())):
+                raise ValueError("原稿缺失、变动或缺少原散列，停止替换")
+
+        def before_replace(tmp):
+            shutil.copymode(target, tmp)
+            verify_target()
+
+        with file_lock(target):
+            initial = target.lstat()
+            verify_target()
+            if backup_dir is not None:
+                backup = backup_dir / "replaced.md"
+                original = backup_dir / "replaced.orig.md"
+                if backup.is_symlink() or original.is_symlink() or target in (backup.resolve(), original.resolve()):
+                    raise ValueError("备份路径异常")
+                previous = target.read_bytes()
+                if hashlib.sha256(previous).hexdigest() != replace_sha:
+                    raise ValueError("备份前原稿已变动")
+                if any(p.exists() and not p.is_file() for p in (backup, original)):
+                    raise ValueError("备份路径异常")
+                if dry_run:
+                    return preview(target)
+                if backup.exists() and not original.exists() and (first := backup.read_bytes()) != previous:
+                    _write_atomic(original, first, exclusive=True)
+                _write_atomic(backup, previous)
+            if dry_run:
+                return preview(target)
+            _write_atomic(target, content, before_replace=before_replace)
     else:
         safe_name = BAD_FILENAME_RE.sub("_", final_title).strip(" .") or work_id or "未命名"
         safe_suffix = BAD_FILENAME_RE.sub("_", filename_suffix).strip(" .")
@@ -2572,16 +2964,12 @@ def save_standard_note(*, url: str, platform: str, title: str, author: str, publ
         while target.exists():
             target = output_dir / f"{base}-{suffix}.md"
             suffix += 1
-    with target.open("r+b" if replace_path else "xb") as handle:
-        if replace_path:
-            if not os.path.samestat(os.fstat(handle.fileno()), target.lstat()) or hashlib.sha256(handle.read()).hexdigest() != replace_sha:
-                raise ValueError("原稿已变动，停止替换")
-            handle.seek(0)
-        handle.write(content.replace("\n", os.linesep).encode("utf-8"))
-        if replace_path:
-            handle.truncate()
-        handle.flush()
-        os.fsync(handle.fileno())
+        if dry_run:
+            return preview(target)
+        with target.open("xb") as handle:
+            handle.write(content.replace("\n", os.linesep).encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
 
     raw = target.read_bytes()
     if raw.decode("utf-8").replace("\r\n", "\n") != content:
@@ -2610,11 +2998,9 @@ def transcribe_and_merge(
         timings["asr"] = round(asr_sec, 3)
         duration, rows = expected_duration, None
         if speakers:
-            script_self = str(Path(__file__).resolve())
-            speech = json.loads(run([reach_runtime()["speaker_python"], script_self, "_diarize", str(media), str(asr_work)]).stdout)
+            speech, rows = _speaker_rows(reach_runtime(), media, asr_work)
             timings["diarization"] = round(speech["total"], 3)
             duration = speech.get("duration") or expected_duration
-            rows = read_json(asr_work / "speakers.json")
     except Exception as exc:
         if replacing:
             shutil.rmtree(asr_work, ignore_errors=True)
@@ -2625,7 +3011,8 @@ def transcribe_and_merge(
     merge_tick = time.perf_counter()
     asr = read_json(asr_path)
     duration = duration or asr.get("audio_duration")
-    body, speaker_count = merge_transcript(asr, rows, duration)
+    evidence = {} if speakers else None
+    body, speaker_count = merge_transcript(asr, rows, duration, evidence=evidence)
     timings["merge"] = round(time.perf_counter() - merge_tick, 3)
     quality = inspect_draft_quality(body, duration) if replacing else None
     with state_lock(manifest):
@@ -2648,11 +3035,9 @@ def transcribe_and_merge(
                 (work / "speakers.json").unlink(missing_ok=True)
             shutil.rmtree(asr_work, ignore_errors=True)
         draft = work / "draft.txt"
-        quality = write_draft(draft, body, duration, quality=quality)
-        if speakers and not replacing:
-            quality["speaker_wav_sig"] = media_signature(work / "audio.wav")
+        quality = write_draft(draft, body, duration, quality=quality, speaker_work=work if speakers else None)
     return {
-        "replaced_invalid": False, "asr": str(asr_path), "draft": str(draft), "body": body,
+        **(evidence or {}), "replaced_invalid": False, "asr": str(asr_path), "draft": str(draft), "body": body,
         "draft_quality": quality, "speaker_count": speaker_count, "duration": duration, "timings": timings,
     }
 
@@ -2708,148 +3093,258 @@ def prepare_images(manifest, data, text, images, expected, started):
                            status="prepared" if quality["usable"] else "invalid_draft")
 
 
-def shared_retry_excerpt(manifest_path: Path, start: float, end: float) -> dict:
+def shared_retry_excerpt(manifest_path, start, end=None):
     started = time.perf_counter()
-    manifest_path = manifest_path.resolve()
-    with state_lock(manifest_path, allow_render=True):
-        data = read_json(manifest_path)
-    media, pending = _ensure_subtitle_audio(manifest_path, data, "retry-excerpt")
+    path = manifest_path.resolve()
+    with state_lock(path, allow_render=True):
+        data = read_json(path)
+    media, pending = _ensure_subtitle_audio(path, data, "retry-excerpt")
     if pending:
         return pending
-    cur_sig = media_signature(media)
+    clips = [[start, end]] if end is not None else start
     dur = data.get("duration") or probe_media(media, require_audio=True).get("duration")
-    if not 0 <= start < end < float("inf") or dur is not None and end > float(dur) + 1.0:
+    if any(not 0 <= a < b < float("inf") or dur is not None and b > float(dur)+1 for a,b in clips):
         raise ValueError("补转范围须在原音频时长内且开始早于结束")
-    key = dict(start=start, end=end, media_sig=cur_sig)
+    result = run([reach_runtime()["asr_python"], "-B", Path(__file__).resolve(), "_asr", "batch",
+                  path, json.dumps(clips), media_signature(media), json.dumps(work_identity(data["url"]))])
+    row = json.loads(result.stdout)
+    if row.get("status") == "retry_evidence":
+        row["total_seconds"] = round(time.perf_counter() - started, 3)
+    return row
 
-    def register(latest, status="started"):
-        if (latest.get("media_sig") not in (None, "", cur_sig) or media_signature(latest["media"]) != cur_sig
-                or not same_work(latest.get("url", ""), data.get("url", ""))):
+
+def retry_batch(path, clips, sig, identity):
+    # The process owning the model also owns the lock and all reservations.
+    with asr_handle():
+        pass
+    runtime, pid = reach_runtime(), os.getpid()
+    jobs = {(a,b): dict(start=a, end=b, media_sig=sig, pid=pid, status="started") for a,b in clips}
+    results = {}
+    duplicate = "该窗口已用过或获取在途，终态不明也不重置次数"
+    def register(data):
+        if data.get("media_sig") not in (None, "", sig) or media_signature(data["media"]) != sig or json.dumps(work_identity(data["url"])) != identity:
             raise ValueError("媒体已更换，请重新核对补转范围")
-        latest["media_sig"] = cur_sig
-        retries = latest.setdefault("excerpt_retries", [])
-        matches = [r for r in retries if all(r.get(k) == v for k, v in key.items())]
-        if status == "started":
-            if matches or any(a.get("outcome") == "pending" for a in latest.get("acquisition", {}).get("attempts", [])):
-                raise RuntimeError("该窗口已用过或获取在途，终态不明也不重置次数")
-            retries.append(dict(key, status=status))
-        elif len(matches) == 1 and matches[0]["status"] == "started":
-            matches[0]["status"] = status
-        else:
-            raise RuntimeError("补转登记已变动，停止回写")
+        if any(a.get("outcome") == "pending" for a in data.get("acquisition", {}).get("attempts", [])):
+            raise RuntimeError("媒体正在获取，停止补转")
+        data["media_sig"] = sig
+        retries = data.setdefault("excerpt_retries", [])
+        for r in retries:
+            key = r.get("start"), r.get("end")
+            if r.get("media_sig") in (None, "", sig) and jobs.pop(key, None):
+                results[key] = dict(status="failed", error=duplicate, range=list(key))
+        if not jobs:
+            raise RuntimeError(duplicate)
+        retries.extend(jobs.values())
 
-    update_manifest(manifest_path, register)
-    work = manifest_path.parent / f"local-retry-{start}-{end}"
-    if work.exists():
-        work.rename(work.with_name("prior-" + work.name + "-" + os.urandom(6).hex()))
-    work.mkdir()
+    media = Path(update_manifest(path, register)["media"])
+    def finish(latest, job, status, **extra):
+        if latest.get("media_sig") != sig or json.dumps(work_identity(latest["url"])) != identity or media_signature(media) != sig:
+            raise ValueError("媒体已更换，停止回写")
+        records = latest["excerpt_retries"]
+        if records.count(job) != 1:
+            raise RuntimeError("补转登记已变动，停止回写")
+        if status == "environment_blocked":
+            records.remove(job)
+        else:
+            records[records.index(job)].update(status=status, **extra)
+
+    running = None
     try:
-        asr, draft, seconds = run_clip_asr(media, work, start, end, executable)
-    except NoSpeechDetected as exc:
-        update_manifest(manifest_path, lambda latest: register(latest, "no_speech"))
-        return {"status": "no_speech", "range": [start, end], "note": str(exc)}
-    update_manifest(manifest_path, lambda latest: register(latest, "completed"))
-    return {
-        "status": "retry_evidence", "asr": str(asr), "draft": str(draft), "range": [start, end],
-        "timestamp_offset": start, "end": end, "timestamps": "原音频绝对秒数",
-        "asr_seconds": round(seconds, 3), "total_seconds": round(time.perf_counter() - started, 3),
-    }
+        with asr_lock():
+            for (a,b), job in jobs.items():
+                started = time.perf_counter()
+                work = path.parent / f"local-retry-{a}-{b}"
+                running, runtime["inference"] = job, False
+                extra, previous, created = {}, None, False
+                try:
+                    if work.exists():
+                        previous = work.rename(work.with_name("prior-" + work.name + "-" + os.urandom(6).hex()))
+                    work.mkdir()
+                    created = True
+                    asr, draft, seconds = run_clip_asr(media, work, a, b, runtime=runtime)
+                    extra = dict(draft_sha256=_sha256(draft), asr_sha256=_sha256(asr), clip_sha256=_sha256(work / "clip.wav"))
+                    status = "completed"
+                    row = dict(status="retry_evidence", asr=str(asr), draft=str(draft), timestamp_offset=a, end=b,
+                               timestamps="原音频绝对秒数", asr_seconds=round(seconds, 3), total_seconds=round(time.perf_counter()-started, 3))
+                except NoSpeechDetected as exc:
+                    status, row = "no_speech", dict(status="no_speech", note=str(exc))
+                except Exception as exc:
+                    status = "environment_blocked" if not runtime["inference"] and is_environment_error(exc) else "failed"
+                    extra = dict(error=brief_error(exc))
+                    row = dict(status=status, **extra)
+                if status == "environment_blocked" and not runtime.get("engine"):
+                    with suppress(OSError):
+                        if created and not work.is_symlink():
+                            (work / "clip.wav").unlink(missing_ok=True)
+                            work.rmdir()
+                        if previous and not work.exists():
+                            previous.rename(work)
+                    def rollback(latest):
+                        for key, pending in jobs.items():
+                            if key not in results:
+                                finish(latest, pending, status)
+                                results[key] = dict(row, range=list(key))
+                    update_manifest(path, rollback)
+                    break
+                update_manifest(path, lambda latest: finish(latest, job, status, **extra))
+                results[a,b] = dict(row, range=[a,b])
+    except BaseException as exc:
+        status = "environment_blocked" if is_environment_error(exc) else "failed"
+        def close(latest):
+            for job in jobs.values():
+                if job in latest["excerpt_retries"]:
+                    terminal = "failed" if job == running and runtime.get("inference") else status
+                    finish(latest, job, terminal, error=brief_error(exc))
+        update_manifest(path, close)
+        raise
+    if len(clips) == 1:
+        return next(iter(results.values()))
+    results = [results[a,b] for a,b in dict.fromkeys(map(tuple, clips))]
+    statuses = {r["status"] for r in results}
+    return dict(status="environment_blocked" if statuses == {"environment_blocked"} else
+                "partial" if statuses & {"failed", "environment_blocked"} else "complete", results=results)
 
 
 def finalize_manifest_note(
     manifest_path: Path, reviewed_path: Path, *, platform: str, output_dir: Path | None = None,
     tags: list[str] | None = None, title_override: str | None = None,
     published_override: str | None = None, verified_silence: bool = False, replace_path: Path | None = None,
+    replace_existing: Path | None = None, replace_sha256: str | None = None, dry_run=False,
 ) -> dict:
     started = time.perf_counter()
     body = (sys.stdin.buffer.read().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
             if str(reviewed_path) == "-" else reviewed_path.read_text(encoding="utf-8"))
     with state_lock(manifest_path):
         data = read_json(manifest_path)
-        budget = data.get("acquisition") or {}
-        if any(a.get("outcome") == "pending" for a in [*budget.get("attempts", []), budget.get("visual", {})]):
-            raise ValueError("媒体仍在获取，停止保存")
+        if in_progress(data):
+            raise ValueError("媒体获取或补转未收敛，停止保存")
         if platform == "B站" and data.get("subtitle_source") and not data.get("media") and not (isinstance(data.get("duration"), (int, float)) and data["duration"] > 0):
             raise ValueError("字幕成稿须先提供同篇作品时长")
-        return _finalize(manifest_path, data, body, started, platform, output_dir, tags, title_override,
-                         published_override, verified_silence, replace_path)
+        status = data.get("status")
+        images_missing = "图文尚未核齐，按原图序补齐 image_texts 后重跑 prepare"
+        if status == "needs_image_ocr":
+            raise ValueError(images_missing)
+        if status in ("acquiring", "preparing", "needs_media", "blocked", "failed", "environment_blocked", "invalid_draft") or (data.get("draft_quality") or {}).get("usable") is False:
+            raise ValueError("当前任务未就绪或底稿质量不合格，请先核实并恢复原稿")
+        draft_text = checked_draft(data)
+        if status == "no_speech" and (not Path(data.get("media") or "").is_file() or
+                (not data.get("draft") and (manifest_path.parent / "draft.txt").is_file() and (manifest_path.parent / "draft.txt").read_bytes().strip())):
+            raise ValueError("请先核对同篇无口播原片及历史底稿")
+        if status == "prepared":
+            if draft_text is None or not data.get("draft_quality"):
+                raise ValueError("底稿文件或质量凭证缺失，请先重跑 prepare")
+            if data.get("content_type") == "图文" and (expected := image_count(data)):
+                count = data.get("provided_image_count") if platform == "抖音" else image_text_count(data.get("image_texts"))
+                if count != expected:
+                    raise ValueError(images_missing)
+        final_tags = tags if tags is not None else data.get("tags")
+        if (replace_existing is None) != (replace_sha256 is None):
+            raise ValueError("--replace-existing 与 --replace-sha256 必须成对提供")
+        registered = Path(data["output"]).expanduser() if data.get("output") else None
+        if replace_existing is not None:
+            if not re.fullmatch("[0-9a-fA-F]{64}", replace_sha256):
+                raise ValueError("--replace-sha256 须为 64 位十六进制")
+            replace_sha256 = replace_sha256.lower()
+            target = Path(replace_existing).expanduser()
+            replace_path = target.parent.resolve() / target.name
+            checked_output(replace_path, manifest_path, data, replace_sha256)
+            from account_data import PLATFORMS
+            if PLATFORMS[work_identity(data["url"])[0]] != platform:
+                raise ValueError("替换平台与本篇不符")
+            if find_existing_work(replace_path.parent, data["url"]) != replace_path:
+                raise ValueError("替换目标与查重结果不符")
+            if (registered and registered.resolve() == replace_path
+                    and data.get("output_sha256") and data["output_sha256"] != replace_sha256):
+                raise ValueError("与登记的原稿散列不符")
+            if registered and registered.resolve() in (manifest_path.resolve().parent / "replaced.md",
+                                                         manifest_path.resolve().parent / "replaced.orig.md"):
+                raise ValueError("旧成稿占用备份位置，停止替换")
+            raw_dir = replace_path.parent
+        elif status == "saved" and (registered or data.get("output_dir")):
+            if registered and registered.is_symlink():
+                raise ValueError("原稿不能为软链")
+            raw_dir = saved_directory(data)
+        else:
+            raw_dir = output_dir or data.get("output_dir") or data.get("process_root") or ""
+        if not str(raw_dir):
+            raise ValueError("请提供 --output-dir 或在 manifest 中指定输出目录")
+        target_dir = Path(raw_dir).expanduser().resolve()
+        if output_dir is not None and Path(output_dir).expanduser().resolve() != target_dir:
+            raise ValueError("--output-dir 与已登记成稿或替换目标目录不符")
+        if platform == "小红书" and data.get("replace") and not registered and replace_existing is None:
+            from xiaohongshu_collect import replacement
+            replace_path = replacement({**data, "output_dir": str(target_dir)}, find_existing_work(target_dir, data["url"]))
+        if published_override is not None:
+            raw_pub = published_override
+        elif data.get("date_kind") == "edited" and platform != "小红书":
+            raw_pub = ""
+        elif platform == "小红书" and data.get("date_kind") == "published" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(data.get("published") or "").strip()):
+            raw_pub = data["published"].strip()
+        else:
+            raw_pub = data.get("date") if data.get("date") is not None else (data.get("published") or data.get("published_display") or "")
+        like_val = data.get("like_count", data.get("likes", ""))
+        content_type = "图文" if data.get("content_type") in ("图文", "纯文字") else "视频"
+        cur_sig, confirmed = recorded_media_evidence(data)
+        effective_replace, url = replace_path, data["url"]
+        if replace_existing is None and registered and registered.parent.resolve() == target_dir:
+            effective_replace = target_dir / registered.name
+        if effective_replace:
+            if not effective_replace.is_file():
+                raise ValueError("原稿缺失、变动或缺少原散列，停止替换")
+            old = note_url(effective_replace)
+            if not same_work(old, url) or effective_replace.parent.resolve() != target_dir:
+                raise ValueError("替换目标与本篇不符")
+            if urlsplit(old).query and (replace_existing is not None or not urlsplit(url).query):
+                url = old
+        if verified_silence and cur_sig:
+            data.update(verified_silence=True, verified_silence_sig=cur_sig)
+        elif (confirmed and status == "saved" and cur_sig == data.get("media_sig") and content_type == "视频"
+              and effective_replace and str(effective_replace) == data.get("output")
+              and body.lstrip("\ufeff").lstrip().startswith("## 画面文字")):
+            raw = effective_replace.read_bytes()
+            if hashlib.sha256(raw).hexdigest() == data.get("output_sha256"):
+                previous = raw.decode("utf-8-sig").replace("\r\n", "\n").split("---\n", 2)[-1].strip()
+                audio, mixed = video_parts(previous, data, draft_text)
+                verified_silence = bool(mixed and song_note(previous, audio))
+        saved = save_standard_note(
+            url=url, replace_sha=replace_sha256 or data.get("output_sha256") or data.get("replace_sha256"), platform=platform, title=title_override if title_override is not None else data.get("title", ""),
+            author=data.get("author", ""), published=raw_pub, like_count=like_val, content_type=content_type,
+            tags=final_tags, body=body, output_dir=target_dir, work_id=str(data.get("id") or data.get("key") or ""),
+            draft_text=draft_text, is_transcript=(content_type == "视频"), replace_path=effective_replace,
+            clean_title_flag=(title_override is None), backup_dir=manifest_path.parent, verified_silence=verified_silence,
+            duration=data.get("duration"), video_manifest=data, anchor_epoch=data.get("started_at_epoch"), dry_run=dry_run,
+        )
+        if saved["status"] != "saved":
+            return saved
+        if content_type == "视频" and status != "saved":
+            data["visual_version"] = 2
+        if content_type == "视频" and data.get("status") == "no_speech":
+            data.update(audio_source_kind="no_speech", audio_source_sig=cur_sig)
+        data.update(status="saved", url=url, output_dir=str(target_dir), **{k: saved[k] for k in ("output", "title", "published", "tags", "output_sha256", "review_stats")})
+        if "process_root" in data:
+            data["process_root"] = str(target_dir)
+        data.pop("pending_finalize", None)
+        data.pop("replace_sha256", None)
+        timings = data.setdefault("timings", {})
+        timings["finalize"] = round(time.perf_counter() - started, 3)
+        if "started_at_epoch" in data:
+            elapsed = round(time.time() - float(data["started_at_epoch"]), 3)
+            timings["through_save_wall"] = timings["total_observed"] = elapsed
+            if "prepare_total" in timings:
+                timings["review_and_finalize"] = round(elapsed - float(timings["prepare_total"]), 3)
+        write_json(manifest_path, data)
+        if replace_existing is not None and registered and registered.resolve() != replace_path:
+            data["previous_output"] = str(registered)
+        return {**data, "used_entry_date": saved["used_entry_date"]}
 
 
-def _finalize(manifest_path, data, body, started, platform, output_dir, tags, title_override,
-              published_override, verified_silence, replace_path):
-    status = data.get("status")
-    images_missing = "图文尚未核齐，按原图序补齐 image_texts 后重跑 prepare"
-    if status == "needs_image_ocr":
-        raise ValueError(images_missing)
-    if status in ("acquiring", "preparing", "needs_media", "blocked", "failed", "environment_blocked", "invalid_draft") or (data.get("draft_quality") or {}).get("usable") is False:
-        raise ValueError("当前任务未就绪或底稿质量不合格，请先核实并恢复原稿")
-    draft_text = checked_draft(data)
-    if status == "no_speech" and (not Path(data.get("media") or "").is_file() or
-            (not data.get("draft") and (manifest_path.parent / "draft.txt").is_file() and (manifest_path.parent / "draft.txt").read_bytes().strip())):
-        raise ValueError("请先核对同篇无口播原片及历史底稿")
-    if status == "prepared":
-        if draft_text is None or not data.get("draft_quality"):
-            raise ValueError("底稿文件或质量凭证缺失，请先重跑 prepare")
-        if data.get("content_type") == "图文" and (expected := image_count(data)):
-            count = data.get("provided_image_count") if platform == "抖音" else image_text_count(data.get("image_texts"))
-            if count != expected:
-                raise ValueError(images_missing)
-    final_tags = tags if tags is not None else data.get("tags")
-    raw_dir = output_dir or data.get("process_root") or data.get("output_dir") or ""
-    if not str(raw_dir):
-        raise ValueError("请提供 --output-dir 或在 manifest 中指定输出目录")
-    target_dir = Path(raw_dir).expanduser().resolve()
-    if platform == "小红书" and data.get("replace"):
-        from xiaohongshu_collect import replacement
-        replace_path = replacement({**data, "output_dir": str(target_dir)}, find_existing_work(target_dir, data["url"]))
-    if published_override is not None:
-        raw_pub = published_override
-    elif data.get("date_kind") == "edited" and platform != "小红书":
-        raw_pub = ""
-    elif platform == "小红书" and data.get("date_kind") == "published" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(data.get("published") or "").strip()):
-        raw_pub = data["published"].strip()
-    else:
-        raw_pub = data.get("date") if data.get("date") is not None else (data.get("published") or data.get("published_display") or "")
-    like_val = data.get("like_count", data.get("likes", ""))
-    content_type = "图文" if data.get("content_type") in ("图文", "纯文字") else "视频"
-    cur_sig, stored_silence = recorded_media_evidence(data)
-    allow_silence = bool(verified_silence or stored_silence)
-    effective_replace, url = replace_path, data["url"]
-    if data.get("output") and Path(data["output"]).parent.resolve() == target_dir:
-        effective_replace = Path(data["output"])
-    if effective_replace:
-        if not effective_replace.is_file():
-            raise ValueError("原稿缺失、变动或缺少原散列，停止替换")
-        old = note_url(effective_replace)
-        if not same_work(old, url) or effective_replace.parent.resolve() != target_dir:
-            raise ValueError("替换目标与本篇不符")
-        if urlsplit(old).query and not urlsplit(url).query:
-            url = old
-    saved = save_standard_note(
-        url=url, replace_sha=data.get("output_sha256") or data.get("replace_sha256"), platform=platform, title=title_override if title_override is not None else data.get("title", ""),
-        author=data.get("author", ""), published=raw_pub, like_count=like_val, content_type=content_type,
-        tags=final_tags, body=body, output_dir=target_dir, work_id=str(data.get("id") or data.get("key") or ""),
-        draft_text=draft_text, is_transcript=(content_type == "视频"), replace_path=effective_replace,
-        clean_title_flag=(title_override is None), backup_dir=manifest_path.parent, verified_silence=allow_silence,
-        duration=data.get("duration"), video_manifest=data, anchor_epoch=data.get("started_at_epoch"),
-    )
-    if saved["status"] != "saved":
-        return saved
-    if content_type == "视频" and data.get("status") == "no_speech":
-        data.update(audio_source_kind="no_speech", audio_source_sig=cur_sig)
-    if allow_silence:
-        data.update(verified_silence=True, verified_silence_sig=cur_sig)
-    data.update(status="saved", url=url, output_dir=str(target_dir), **{k: saved[k] for k in ("output", "title", "published", "tags", "output_sha256", "review_stats")})
-    data.pop("replace_sha256", None)
-    timings = data.setdefault("timings", {})
-    timings["finalize"] = round(time.perf_counter() - started, 3)
-    if "started_at_epoch" in data:
-        elapsed = round(time.time() - float(data["started_at_epoch"]), 3)
-        timings["through_save_wall"] = timings["total_observed"] = elapsed
-        if "prepare_total" in timings:
-            timings["review_and_finalize"] = round(elapsed - float(timings["prepare_total"]), 3)
-    write_json(manifest_path, data)
-    return {**data, "used_entry_date": saved["used_entry_date"]}
+def platform_finalizer(platform):
+    def finalize(manifest, reviewed, tags=None, output_dir=None, title_override=None, verified_silence=False,
+                 replace_existing=None, replace_sha256=None, dry_run=False):
+        return finalize_manifest_note(manifest, reviewed, platform=platform, output_dir=output_dir, tags=tags,
+                                      title_override=title_override, verified_silence=verified_silence,
+                                      replace_existing=replace_existing, replace_sha256=replace_sha256, dry_run=dry_run)
+    return finalize
 
 
 def media_commands(description, finish, prepare, *, douyin=False, bili=False):
@@ -2877,20 +3372,24 @@ def media_commands(description, finish, prepare, *, douyin=False, bili=False):
     finalize = sub.add_parser("finalize")
     for command in (diarize, retry, finalize):
         command.add_argument("--manifest", type=Path, required=True)
-    diarize.set_defaults(run_action=lambda a: diarize_existing(a.manifest))
-    retry.add_argument("--clip", type=float, nargs=2, required=True, metavar=("START", "END"))
-    retry.set_defaults(run_action=lambda a: shared_retry_excerpt(a.manifest, *a.clip))
+    diarize.add_argument("--allow-saved", action="store_true")
+    diarize.set_defaults(run_action=lambda a: diarize_existing(a.manifest, allow_saved=a.allow_saved))
+    retry.add_argument("--clip", action="append", type=float, nargs=2, required=True, metavar=("START", "END"))
+    retry.set_defaults(run_action=lambda a: shared_retry_excerpt(a.manifest, a.clip))
     add = finalize.add_argument
     add("--reviewed", type=Path, required=True)
     add("--output-dir")
+    add("--dry-run", action="store_true")
+    add("--replace-existing", type=Path)
+    add("--replace-sha256")
     add("--tags", nargs="+")
     add("--title")
     add("--verified-silence", action="store_true")
     if douyin:
         add("--published")
-        finalize.set_defaults(run_action=lambda a: finish(a.manifest, a.reviewed, a.output_dir, a.title, a.published, a.tags, a.verified_silence))
+        finalize.set_defaults(run_action=lambda a: finish(a.manifest, a.reviewed, a.output_dir, a.title, a.published, a.tags, a.verified_silence, a.replace_existing, a.replace_sha256, dry_run=a.dry_run))
     else:
-        finalize.set_defaults(run_action=lambda a: finish(a.manifest, a.reviewed, a.tags, a.output_dir, a.title, a.verified_silence))
+        finalize.set_defaults(run_action=lambda a: finish(a.manifest, a.reviewed, a.tags, a.output_dir, a.title, a.verified_silence, a.replace_existing, a.replace_sha256, dry_run=a.dry_run))
     return parser, sub
 
 
@@ -2906,15 +3405,140 @@ def run_media_cli(parser, *, partial_error=False, compact_errors=False):
     status = result.get("status")
     if args.action == "finalize" and status == "saved":
         keys = ("status", "id", "key", "url", "title", "published", "tags", "output",
-                "output_sha256", "used_entry_date", "review_stats")
+                "output_sha256", "previous_output", "used_entry_date", "review_stats")
         result = {**{k: result[k] for k in keys if k in result}, "manifest": str(args.manifest)}
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.action == "finalize":
+        return int(status not in ("saved", "dry_run_ok"))
+    partial_error = partial_error or args.action == "retry-excerpt"
     if partial_error and status == "environment_blocked":
         return 2
     return int(status in ("blocked", "needs_media", "needs_image_ocr", "invalid_draft", "failed") or (partial_error and status == "partial"))
 
 
-def audit_batch(directory: Path, source_list=None, selection=None, *, audited=None) -> dict:
+def diarization_intact(data, draft):
+    try:
+        if "speaker_draft" in data:
+            path = Path(data["speaker_draft"])
+            if not path.is_file() or path.is_symlink():
+                return False
+            raw = path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != data.get("speaker_draft_sha256"):
+                return False
+            draft = raw.decode("utf-8")
+        if data.get("speaker_count", 1) > 1 and "说话人" not in (draft or ""):
+            return False
+        quality = data.get("draft_quality") or {}
+        if "speakers_sha256" in quality:
+            path = Path(data.get("work_dir") or Path(data["draft"]).parent) / "speakers.json"
+            return regular(path) and _sha256(path) == quality["speakers_sha256"]
+        return (not data.get("visual_version") or bool((data.get("draft_quality") or {}).get("speaker_wav_sig"))
+                or any(k in (data.get("timings") or {}) for k in ("diarization", "diarization_followup")))
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
+
+
+def regular(path):
+    return path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1
+
+
+def seven_fields(header):
+    return (re.findall(r"^([^\s:]+):", header, re.M) == CANONICAL_FIELDS
+            and bool(re.search(r"^  - \S", header, re.M)))
+
+
+def task_path(path):
+    path = path.expanduser()
+    if path.name != "manifest.json" or not regular(path) or path.parent.is_symlink():
+        raise ValueError("须指定本篇独立 manifest.json")
+    return path.resolve()
+
+
+def retry_folder(work, r):
+    a, b = r["start"], r["end"]
+    if not all(type(t) in (float, int) for t in (a, b)) or not 0 <= a < b < float("inf"):
+        raise ValueError("补转范围无效")
+    return work / f"local-retry-{a}-{b}"
+
+
+def retirement_proof(path, data, record, directory=None):
+    stage = Path(record["stage_root"]) if "stage_root" in record else None
+    roots = {r.resolve() for r in (stage, directory) if r}
+    if any(not _inside(path, root) for root in roots):
+        return False
+    out = Path(data["output"]).expanduser() if data.get("output") else None
+    if stage and out and any(not _inside(out, root) for root in roots):
+        return False
+    if data.get("status") == "saved":
+        if not out or record["reason"] not in ("removed-ad", "superseded"):
+            return False
+        if os.path.lexists(out) and (record["reason"] == "removed-ad" or not non_formal_output(out, path, stage)
+                                     or any(not _inside(out, root) for root in roots)):
+            return False
+    if record.get("reason") != "superseded":
+        return record["reason"] in ("skipped", "removed-ad") and bool(record.get("note", "").strip())
+    note = Path(record["formal_note"])
+    if (data.get("status") == "saved" and note.resolve() == out.resolve()
+            or any(non_formal_output(note, path, root) for root in roots)):
+        return False
+    checked_output(note, path, data, record["sha256"])
+    _, header, body = note.read_text(encoding="utf-8-sig").split("---\n", 2)
+    if "（此处转写存疑）" in body or "【未覆盖" in body:
+        return False
+    from account_data import PLATFORMS
+    return (seven_fields(header) and yaml_value(re.search("^平台:(.*)$", header, re.M)[1]) == PLATFORMS[manifest_identity(data)[0]]
+            and yaml_value(re.search("^内容类型:(.*)$", header, re.M)[1]) == data.get("content_type", "视频"))
+
+
+def retire_stale(manifest, reason, formal_note=None, note="", directory=None):
+    path = task_path(manifest)
+    with state_lock(path):
+        raw = path.read_bytes()
+        data, before = json.loads(raw), hashlib.sha256(raw).hexdigest()
+        key = manifest_identity(data)
+        when = _utc_now()
+        if "pending_finalize" in data or Path(data.get("work_dir") or path.parent).resolve() != path.parent:
+            raise ValueError("任务未收敛或目录不符")
+        if reason == "stale-retry":
+            check = data.get("recheck") or {}
+            changed = check.get("status") == "pending" and not alive(check.get("pid"))
+            if changed:
+                check.update(status="interrupted", retired_at=when)
+            for r in data.get("excerpt_retries", []):
+                if r.get("status") != "started" or "pid" in r:
+                    continue
+                folder = retry_folder(path.parent, r)
+                if (folder.is_symlink() or r.get("media_sig") not in (None, "", data.get("media_sig"))
+                        or any(os.path.lexists(folder / name) for name in ("asr.json", "draft.txt"))):
+                    raise ValueError("补转仍有证据，须人工复核")
+                r.update(status="interrupted_legacy", retired_at=when)
+                changed = True
+            if not changed:
+                raise ValueError("无可核销的旧补转或中断复验")
+        else:
+            if data.get("status") not in ("saved", "prepared", "failed", "blocked", "invalid_draft", "needs_media",
+                                          "needs_image_ocr", "no_speech", "environment_blocked"):
+                raise ValueError("任务状态不允许核销")
+            if "retired" in data:
+                raise ValueError("已核销，保留原记录")
+            record = dict(reason=reason, retired_at=when, note=note.strip(), identity=list(key),
+                          media_sig=data.get("media_sig"), status=data["status"])
+            if directory is not None:
+                record["stage_root"] = str(directory.expanduser().resolve(strict=True))
+            if reason == "superseded":
+                if not formal_note or not regular(formal_note):
+                    raise ValueError("须提供同篇正式稿")
+                record.update(formal_note=str(formal_note.absolute()), sha256=_sha256(formal_note))
+            if not retirement_proof(path, data, record):
+                raise ValueError("请核对原稿去向、同篇正式稿七字段与存疑标记，跳过或广告须说明原因")
+            data["retired"] = record
+        if in_progress(data) or not regular(path) or _sha256(path) != before:
+            raise ValueError("存在在途任务或凭证变化，禁止核销")
+        write_json(path, data)
+        return dict(status="retired", reason=reason, retired_at=when)
+
+
+def audit_batch(directory: Path, source_list=None, selection=None, *, audited=None, output_dir=None, summary=False) -> dict:
     from source_list import load_table
     from account_data import PLATFORMS
     platforms = {**PLATFORMS, "weixin": "微信公众号", "weixin-short": "微信公众号",
@@ -2928,7 +3552,9 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
         raise ValueError("选集作品重复")
     paths = sorted(directory.rglob("manifest.json"))
     counts = dict(saved=0, failed=0, prepared=0, no_speech=0)
-    issues, seen = defaultdict(list), set()
+    issues, seen, details, hints = defaultdict(list), defaultdict(list), {}, {}
+    output_dirs = Counter()
+    expected_dir = Path(output_dir).expanduser().resolve() if output_dir is not None else None
     stages = dict(download=0.0, asr=0.0, prepare_total=0.0)
     starts, ends, metrics = [], [], []
     for path in paths:
@@ -2948,28 +3574,42 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
                 if value is not None:
                     stages[name] += float(value)
             key = work_identity(data["url"])
-            if key in seen:
-                issues["duplicates"].append(item)
-            seen.add(key)
+            seen[key].append(item)
+            if audited is not None:
+                audited[path] = data.copy()
+            if hint := review_hints(data):
+                hints[item] = hint
+            if in_progress(data):
+                issues["retry_interrupted" if in_progress(data, interrupted=True) else "in_progress"].append(item)
             if (state := data.get("status")) != "saved":
                 counts[state if state in counts else "failed"] += 1
                 issues["unfinished"].append(item)
                 continue
-            if in_progress(data):
-                issues["in_progress"].append(item)
+            if "pending_finalize" in data:
+                issues["pending_finalize"].append(item)
+            output = Path(data["output"]).expanduser()
+            parent = output.resolve().parent
+            output_dirs[str(parent)] += 1
+            if non_formal_output(output, path, directory):
+                issues["non_formal_output"].append(item)
+            if expected_dir is not None and parent != expected_dir:
+                issues["output_dir_mismatch"].append(item)
             quality = data.get("draft_quality") or {}
             if quality.get("usable") is False:
                 issues["draft_quality"].append(item)
             video = data.get("content_type") not in ("图文", "纯文字")
             try:
                 draft = checked_draft(data) if video or "draft_sha256" in quality else None
-            except (ValueError, OSError):
+            except (ValueError, OSError) as exc:
+                details[item] = brief_error(exc)
                 if "draft_sha256" in quality:
                     issues["draft_sha256"].append(item)
                 if video:
                     issues["visual"].append(item)
                     video = False
-            output = Path(data["output"])
+            if (data.get("diarized") and data.get("content_type") not in ("图文", "纯文字")
+                    and not diarization_intact(data, draft if video else None)):
+                issues["diarization_integrity"].append(item)
             raw = output.read_bytes()
             text = raw.decode("utf-8-sig").replace("\r\n", "\n")
             if work_identity(note_url(output, text)) != key:
@@ -2984,22 +3624,24 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
                     if audio and _low_text_ratio(spoken, data.get("duration")) and not recorded_media_evidence(data)[1]:
                         issues["low_text_ratio"].append(item)
                     base = _effective_chars(draft or "", dedupe_loops=True)
-                    metrics.append(dict(id=f"{key[1]}-p{key[2]}" if key[0] == "bilibili" else key[1],
-                                        spoken_chars=spoken, draft_chars=base, speaker_count=data.get("speaker_count"),
-                                        retention_pct=round(100 * spoken / base, 2) if base else None,
-                                        visual_count=len((data.get("visual") or {}).get("read") or [])))
-                    if audio and (mixed or base >= 150) and 100 * spoken < 78 * base:
+                    if not summary and audited is None:
+                        metrics.append(dict(id=f"{key[1]}-p{key[2]}" if key[0] == "bilibili" else key[1],
+                                            spoken_chars=spoken, draft_chars=base, speaker_count=data.get("speaker_count"),
+                                            retention_pct=round(100 * spoken / base, 2) if base else None,
+                                            visual_count=len((data.get("visual") or {}).get("read") or [])))
+                    if audio and data.get("visual_version") and unverified_loop(audio, draft, data):
+                        issues["draft_quality"].append(item)
+                    if audio and short_audio(body, audio, mixed, base, data):
                         issues["audio_retention"].append(item)
-                except (ValueError, OSError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+                except (ValueError, OSError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+                    details[item] = brief_error(exc)
                     issues["visual"].append(item)
         except (KeyError, TypeError, ValueError, AttributeError, OSError):
             counts["failed"] += 1
             issues["invalid"].append(item)
             continue
         counts["saved"] += 1
-        if audited is not None:
-            audited[path] = data
-        if re.findall(r"^([^\s:]+):", header, re.M) != CANONICAL_FIELDS or not re.search(r"^  - \S", header, re.M):
+        if not seven_fields(header):
             issues["fields"].append(item)
         if hashlib.sha256(raw).hexdigest() != data.get("output_sha256"):
             issues["sha256"].append(item)
@@ -3008,12 +3650,16 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
         for token, name in (("【未覆盖", "uncovered"), ("（此处转写存疑）", "doubtful")):
             if token in body:
                 issues[name].append({"manifest": item, "count": body.count(token)})
+    for group in seen.values():
+        if len(group) > 1:
+            issues["duplicates"].extend(group)
     if planned is not None:
-        for name, keys in (("missing", set(planned) - seen), ("unexpected", seen - set(planned))):
+        for name, keys in (("missing", set(planned) - seen.keys()), ("unexpected", seen.keys() - set(planned))):
             if keys:
                 issues[name] = sorted(keys)
     hold = defaultdict(list)
-    for reason in ("unfinished", "in_progress", "invalid", "sha256", "platform", "draft_sha256", "draft_quality", "doubtful", "uncovered", "low_text_ratio", "visual", "audio_retention"):
+    for reason in ("duplicates", "fields", "unmarked", "pending_finalize", "non_formal_output", "output_dir_mismatch", "diarization_integrity",
+                   "unfinished", "in_progress", "retry_interrupted", "invalid", "sha256", "platform", "draft_sha256", "draft_quality", "doubtful", "uncovered", "low_text_ratio", "visual", "audio_retention"):
         for entry in issues.get(reason, []):
             hold[entry if isinstance(entry, str) else entry["manifest"]].append(reason)
     passed = lambda name: counts["saved"] - len(issues.get(name, []))
@@ -3021,7 +3667,9 @@ def audit_batch(directory: Path, source_list=None, selection=None, *, audited=No
     span = ({"start": stamp(min(starts)), "end": stamp(max(ends)), "seconds": round(max(ends) - min(starts), 3)}
             if starts else {})
     return {"status": "ok" if paths and not issues else "review", "planned": len(planned) if planned is not None else None,
-            "metrics": sorted(metrics, key=lambda m: m["retention_pct"] if m["draft_chars"] else float("inf")),
+            "selection_bound": planned is not None, "review_hints": hints,
+            "output_dirs": dict(output_dirs), "visual_errors": details,
+            **({} if summary or audited is not None else {"metrics": sorted(metrics, key=lambda m: m["retention_pct"] if m["draft_chars"] else float("inf"))}),
             "media_hold": [{"manifest": item, "reasons": hold[item]} for item in sorted(hold)],
             "discovered": len(paths), **counts, "seven_fields": passed("fields"), "sha256_matched": passed("sha256"),
             "marked": passed("unmarked") if rows is not None else None, "wall": {**span, "timed": len(starts)},
@@ -3048,71 +3696,416 @@ def _trash(path):
 def artifact_hash(work, rel, pattern):
     f = work / rel
     with suppress(OSError, RuntimeError):
-        if (re.fullmatch(pattern, rel) and f.resolve() == f and not f.parent.is_symlink()
-                and not f.is_symlink() and f.is_file() and f.stat().st_nlink == 1):
+        if re.fullmatch(pattern, rel) and f.resolve() == f and regular(f):
             return _sha256(f)
 
 
-def _cleanup_files(work, data):
+RECHECK_FILE = rf"recheck/(?:{VISUAL_FILE}|(?:audio|video|media)\.(?:mp4|m4a|webm|mkv))"
+FRESH_SOURCE = r"(?:(?:recheck|visual)/)?fresh(?:[-_.][\w.-]+)?\.json"
+
+
+def cleanup_registry(data):
+    visual = data.get("visual") or {}
+    artifacts = (data.get("cleanup_artifacts") or {}) | (visual.get("files") or {})
+    clips = {f"local-retry-{r.get('start')}-{r.get('end')}/clip.wav": r for r in data.get("excerpt_retries") or []}
+    return artifacts, clips, (data.get("draft_quality") or {}).get("speaker_wav_sig")
+
+
+def _cleanup_files(work, data, registry, final, reasons, retired):
+    artifacts, clips, wav_sig = registry
     v, media = data.get("visual") or {}, Path(data.get("media") or "")
-    current = v.get("files") or {}
-    for rel, digest in ((data.get("cleanup_artifacts") or {}) | current).items():
-        f = work / rel
-        pattern = VISUAL_FILE if rel in current else f"{VISUAL_FILE}|{FRESH_FILE}|{B_PAYLOAD}"
-        if (not digest or artifact_hash(work, rel, pattern) != digest or f == media.resolve()
-                or rel in current and (rel not in v.get("pages", {}) if rel.endswith(".jpg") else rel != v.get("stream") or media_signature(f) != v.get("media_sig"))):
+    label = "核销产物" if retired else "登记产物"
+    for rel, digest in artifacts.items():
+        current = rel in (v.get("files") or {})
+        pattern = VISUAL_FILE if current else f"{VISUAL_FILE}|{FRESH_FILE}|{B_PAYLOAD}|{RECHECK_FILE}|{FRESH_SOURCE}"
+        if not digest or artifact_hash(work, rel, pattern) != digest or work / rel == media.resolve():
             continue
-        yield f
+        if re.fullmatch(RECHECK_FILE, rel) and (data.get("recheck") or {}).get("files", {}).get(rel) != digest:
+            continue
+        if current and (rel not in v.get("pages", {}) if rel.endswith(".jpg") else
+                        rel != v.get("stream") or media_signature(work / rel) != v.get("media_sig")):
+            continue
+        yield work / rel, label
     last = ((data.get("acquisition") or {}).get("attempts") or [{}])[-1]
     sig = last.get("download_sig") if last.get("outcome") == "success" else None
-    if data.get("media_sig") and data["media_sig"] != sig:
-        sig = None
     wav = work / "audio.wav"
-    for path, sig in ((media, sig), (wav, (data.get("draft_quality") or {}).get("speaker_wav_sig"))):
-        if not sig or path.parent != work or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1 or media_signature(path) != sig:
-            continue
-        if not re.fullmatch(r"media\.(?:mp4|m4a)|(?:source|audio)\.(?:mp4|m4a|webm|mkv|mov|mp3|aac|wav|flac|ogg|opus)", path.name, re.I):
-            continue
-        yield path
+    if (sig and media.parent == work and regular(media) and media != wav and media_signature(media) == sig
+            and (not data.get("media_sig") or data["media_sig"] == sig)
+            and re.fullmatch(r"media\.(?:mp4|m4a)|(?:source|audio)\.(?:mp4|m4a|webm|mkv|mov|mp3|aac|wav|flac|ogg|opus)", media.name, re.I)):
+        yield media, "主媒体"
+    if (wav_sig and media.resolve() != wav and regular(wav) and media_signature(wav) == wav_sig
+            and (not final or regular(work / "speakers.json"))):
+        redundant = (final and reasons and data.get("status") == "saved" and original_available(data)
+                     and not set(reasons).intersection(("duplicates", "fields", "unmarked", "invalid", "sha256",
+                                                        "pending_finalize", "diarization_integrity")))
+        yield wav, "冗余声纹" if redundant else "声纹音频"
+    if final and clips and (retired or data.get("status") == "saved") and data.get("media_sig") == recorded_media_evidence(data)[0]:
+        for r in clips.values():
+            if r.get("status") == "completed" and r.get("media_sig") and r["media_sig"] == data.get("media_sig"):
+                with suppress(ValueError, OSError, KeyError, TypeError):
+                    folder = retry_folder(work, r)
+                    if valid_clip(folder, r):
+                        yield folder / "clip.wav", "补转片段"
 
 
-def cleanup_batch(directory, apply, source_list=None, selection=None):
+def retry_evidence(folder, r):
+    files = folder / "draft.txt", folder / "asr.json"
+    if folder.resolve() == folder and all(regular(f) and
+            (key not in r and "pid" not in r or _sha256(f) == r.get(key))
+            for f, key in zip(files, ("draft_sha256", "asr_sha256"))):
+        return files
+
+
+def valid_clip(folder, r):
+    clip = folder / "clip.wav"
+    if not regular(clip) or not retry_evidence(folder, r):
+        return False
+    if "clip_sha256" in r:
+        return _sha256(clip) == r["clip_sha256"]
+    try:
+        asr = read_json(folder / "asr.json")
+        segments = asr["segments"]
+        if (not segments or not asr["text"].strip() or "".join(s["text"] for s in segments) != asr["text"]
+                or (folder / "draft.txt").read_text(encoding="utf-8").strip() != format_segments(segments).strip()):
+            return False
+        with wave.open(str(clip)) as wav:
+            n = wav.getnframes()
+            if (wav.getparams()[:3] != (1, 2, 16000) or wav.getcomptype() != "NONE"
+                    or not n or abs(n / 16000 - (r["end"] - r["start"])) > 1.5):
+                return False
+            wav.setpos(n - 1)
+            return len(wav.readframes(1)) == 2
+    except (wave.Error, EOFError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def inventory(directory, registry):
+    entries = list(directory.rglob("*"))
+    owners = {f.parent for f in entries if f.name == "manifest.json"}
+    found = {}
+    for f in entries:
+        if not (f.is_symlink() or f.is_file()):
+            continue
+        work = next((p for p in f.parents if p in owners), None)
+        category, reason = "untracked", "未登记"
+        if not regular(f) or work and work not in registry:
+            category, reason = "conflict", "链接或任务凭证异常"
+        elif work:
+            data, (artifacts, clips, wav_sig) = registry[work]
+            rel = f.relative_to(work).as_posix()
+            if rel in artifacts or rel in clips or rel == "audio.wav" and wav_sig:
+                category, reason = "conflict", "登记或文件校验不符"
+            elif f.name in ("manifest.json", "draft.txt", "asr.json", "speakers.json", "draft.speakers.txt", "replaced.md", "replaced.orig.md"):
+                category, reason = "protected", "任务与校对凭证"
+            elif str(f) == data.get("media"):
+                category, reason = "protected", "原件或未核实下载"
+        found[f] = [category, reason, work, f.lstat().st_size]
+    return found
+
+
+def summarize(found, directory):
+    result = {k: dict(files=0, bytes=0, works=set(), reasons={}, types={}, examples=[])
+              for k in ("reclaimable", "held", "protected", "untracked", "conflict")}
+    for path, (category, reason, work, size) in found.items():
+        group = result[category]
+        if work:
+            group["works"].add(work)
+        if len(group["examples"]) < 3 and category in ("conflict", "untracked"):
+            group["examples"].append(str(path.relative_to(directory)))
+        kind = path.name if path.name in ("audio.wav", "clip.wav") else path.suffix or "other"
+        for row in (group, group["reasons"].setdefault(reason, dict(files=0, bytes=0)),
+                    group["types"].setdefault(kind, dict(files=0, bytes=0))):
+            row["files"] += 1
+            row["bytes"] += size
+    for group in result.values():
+        group["works"] = len(group["works"])
+    return result
+
+
+def cleanup_batch(directory, apply, source_list=None, selection=None, *, output_dir=None, final=False):
     directory = Path(directory).resolve()
     audited = {}
-    audit = audit_batch(directory, source_list, selection, audited=audited)
-    held = {item["manifest"] for item in audit["media_hold"]}
+    options = {"output_dir": output_dir} if output_dir is not None else {}
+    audit = audit_batch(directory, source_list, selection, audited=audited, **options)
+    held = {item["manifest"]: item["reasons"] for item in audit["media_hold"]}
+    registry = {p.parent: (data, cleanup_registry(data)) for p, data in audited.items()}
+    found = inventory(directory, registry) if final else {}
+    selected = set()
     files = []
     for manifest, data in audited.items():
         work = manifest.parent
         item = str(manifest.relative_to(directory))
-        if item in held or manifest.is_symlink() or work.resolve() != work:
+        reasons = held.get(item, [])
+        if (not regular(manifest) or work.resolve() != work or Path(data.get("work_dir") or work).resolve() != work
+                or not isinstance(data.get("media_cleaned", []), list)
+                or work_identity(data["url"]) in audit["issues"].get("unexpected", [])):
             continue
-        if work_identity(data["url"]) in audit["issues"].get("unexpected", []):
+        retired = None
+        if final and (reasons == ["unfinished"] or data.get("status") == "saved"
+                      and not {"in_progress", "retry_interrupted", "pending_finalize", "duplicates"}.intersection(reasons)):
+            retired = data.get("retired")
+        if reasons and not final:
             continue
-        output = Path(data["output"])
-        with file_lock(manifest) as lock:
+        output = Path(data.get("output") or "")
+        media = Path(data.get("media") or "")
+        def unchanged(*, check_output=True):
             try:
-                changed = manifest.is_symlink() or read_json(manifest) != data
-            except (OSError, ValueError):
-                changed = True
-            if changed or any(active_flags(lock)) or in_progress(data):
+                if not regular(manifest) or work.resolve() != work or read_json(manifest) != data:
+                    return False
+                if not check_output:
+                    return True
+                if retired:
+                    return (retired["identity"] == list(manifest_identity(data)) and retired["status"] == data["status"]
+                            and retired["media_sig"] == data.get("media_sig") and "pending_finalize" not in data
+                            and retirement_proof(manifest, data, retired, directory))
+                return regular(output) and _sha256(output) == data.get("output_sha256")
+            except (OSError, KeyError, TypeError, ValueError, IndexError):
+                return False
+
+        with file_lock(manifest) as lock:
+            if any(active_flags(lock)) or in_progress(data) or not unchanged(check_output=bool(retired)):
                 audit["media_hold"].append({"manifest": item, "reasons": ["changed"]})
                 continue
-            for path in _cleanup_files(work, data):
-                if str(path) in files:
-                    continue
-                try:
-                    valid = (not manifest.is_symlink() and work.resolve() == work and read_json(manifest) == data
-                             and not output.is_symlink() and output.is_file() and _sha256(output) == data.get("output_sha256"))
-                except (OSError, ValueError):
-                    valid = False
-                if not valid:
-                    audit["media_hold"].append({"manifest": item, "reasons": ["changed"]})
-                    break
-                if apply:
-                    _trash(path)
-                files.append(str(path))
-    return {"status": "applied" if apply else "preview", "files": files, "media_hold": audit["media_hold"]}
+            if retired:
+                audit["media_hold"] = [row for row in audit["media_hold"] if row["manifest"] != item]
+            removed = []
+            try:
+                for path, reason in _cleanup_files(work, data, registry[work][1], final, reasons, retired):
+                    if path in selected or final and (path not in found or found[path][2] != work):
+                        continue
+                    if reasons and not retired and reason != "冗余声纹":
+                        found[path][:2] = ["held", ",".join(reasons)]
+                        continue
+                    stamp = path.lstat()
+                    if apply:
+                        sig, digest = media_signature(path), _sha256(path)
+                    if (not unchanged() or not regular(path) or path.resolve() != path
+                            or not os.path.samestat(stamp, path.lstat()) or stamp.st_mtime_ns != path.stat().st_mtime_ns
+                            or reason == "冗余声纹" and not original_available(data)
+                            or path != media and media.resolve() == path):
+                        audit["media_hold"].append({"manifest": item, "reasons": ["changed"]})
+                        break
+                    if final:
+                        found[path][:2] = ["reclaimable", "声纹音频" if reason == "冗余声纹" else reason]
+                    if apply:
+                        _trash(path)
+                        removed.append(dict(path=path.relative_to(work).as_posix(), media_sig=sig,
+                                            sha256=digest, cleaned_at=_utc_now()))
+                    selected.add(path)
+                    files.append(str(path))
+            finally:
+                if removed:
+                    if not regular(manifest) or read_json(manifest) != data:
+                        raise RuntimeError("回收后任务已变化，停止登记")
+                    data.setdefault("media_cleaned", []).extend(removed)
+                    write_json(manifest, data)
+    result = dict(status="applied" if apply else "preview", files=files, media_hold=audit["media_hold"],
+                  selection_bound=audit.get("selection_bound", False), source_list_checked=source_list is not None)
+    if final:
+        result["summary"] = summarize(found, directory)
+    return result
+
+
+def original_available(data):
+    path = Path(data.get("media") or "")
+    return regular(path) and media_signature(path) == data.get("media_sig")
+
+
+def cleaned_original(data, work):
+    media = Path(data.get("media") or "")
+    sig = data.get("media_sig")
+    if not sig or media.parent != work or not sig.startswith(str(media) + ":"):
+        return None
+    return next((r for r in reversed(data.get("media_cleaned", []))
+                 if r.get("path") == media.name and r.get("media_sig") == sig
+                 and re.fullmatch("[a-f0-9]{64}", r.get("sha256", ""))), None)
+
+
+def recheck_sources(key, src, duration, need):
+    platform, iid = key[:2]
+    if platform == "bilibili":
+        return {"media": None}
+    if (not src or src.get("content_type", "视频") != "视频" or work_identity(src.get("url")) != key
+            or str(src.get("id", iid)) != iid):
+        raise ValueError("复验凭证与作品或体裁不符")
+    if platform == "douyin" or src.get("duration") is not None:
+        if not abs(float(src.get("duration") or 0) - duration) <= .6:
+            raise ValueError("复验凭证缺少有效同篇时长")
+    if platform == "xiaohongshu":
+        urls = src.get("stream_urls")
+        if not isinstance(urls, list) or not urls or not all(isinstance(u, str) and urlsplit(u).scheme == "https" for u in urls):
+            raise ValueError("缺少同篇 stream_urls")
+        return {"media": urls}
+    from douyin_collect import _candidate_urls, _full_cdn, _select_video, video_candidates
+    player = _select_video(src, iid)
+    if player and player.get("duration") and not abs(float(player["duration"]) - duration) <= .6:
+        raise ValueError("主播放器与本篇时长不符")
+    audio = [u for u in _candidate_urls(src, player, iid=iid) if _full_cdn(u, iid)]
+    video = video_candidates(src, iid, player)
+    mux = [u for u in dict.fromkeys(audio + video) if not re.search("/media-(video|audio)", urlsplit(u).path)]
+    if need != "both":
+        separate = [u for u in (audio if need == "audio" else video) if "/media-" + need in urlsplit(u).path]
+        if separate:
+            return {need: separate}
+        if not mux:
+            raise ValueError("缺少所需分轨")
+    if mux:
+        return {"media": mux}
+    def tags(url):
+        query = parse_qs(urlsplit(url).query)
+        return {k: query[k] for k in ("__vid", "video_id", "l") if k in query}
+    pairs = []
+    for a in audio:
+        for v in video:
+            left, right = tags(a), tags(v)
+            shared = left.keys() & right.keys()
+            if (all(left[k] == right[k] for k in shared)
+                    and (shared or not left and not right and len(audio) == len(video) == 1)):
+                pairs.append((a, v))
+    if pairs and len({a for a, _ in pairs}) == 1:
+        return {"audio": [pairs[0][0]], "video": [v for _, v in pairs]}
+    raise ValueError("无法唯一配对同篇音画流")
+
+
+def media_facts(path, data, need="video", cleanup_receipt=None):
+    """Resolve local tracks and eligibility without reserving a slot or fetching a source."""
+    work = path.parent
+    budget = data.get("acquisition", {})
+    key = manifest_identity(data, require_id=True)
+    if (data.get("status") != "saved" or data.get("content_type") != "视频" or "pending_finalize" in data
+            or in_progress(data) or budget.get("blocked") or Path(data.get("work_dir") or work).resolve() != work):
+        raise ValueError("仅支持无在途、未受限、已保存的同篇视频")
+    output = Path(data["output"]).expanduser()
+    checked_output(output, path, data, data.get("output_sha256"))
+    raw_media = data.get("media") or ""
+    media, sig = Path(raw_media), data.get("media_sig") or ""
+    subtitle_only = key[0] == "bilibili" and data.get("subtitle_source") and not raw_media and not sig
+    available = {}
+    if raw_media and os.path.lexists(media):
+        if media.resolve() != media or not original_available(data):
+            raise ValueError("原媒体已变化")
+        streams = probe_media(media, expected_duration=data.get("duration"))["streams"]
+        available = dict.fromkeys({"audio", "video"}.intersection(streams), str(media))
+    proof = cleaned_original(data, work)
+    if not available and not proof and not subtitle_only:
+        receipt = read_json(cleanup_receipt) if cleanup_receipt and regular(cleanup_receipt) else {}
+        if (not sig or media.parent != work or not sig.startswith(str(media) + ":")
+                or receipt.get("status") != "applied" or not isinstance(receipt.get("files"), list)
+                or str(media) not in receipt["files"]):
+            raise ValueError("原件异常缺失或无回收凭证，停止复验")
+    v = data.get("visual") or {}
+    if v.get("stream"):
+        side, _ = visual_media(data, v, work)
+        if os.path.lexists(side):
+            if not regular(side) or v.get("binding") != visual_binding(data) or not video_track(data):
+                raise ValueError("旁路视频与原稿不符")
+            available.setdefault("video", str(side))
+    missing = ({"audio", "video"} if need == "both" else {need}) - available.keys()
+    need = "both" if len(missing) == 2 else next(iter(missing), None)
+    duration = float(data.get("duration") or 0)
+    if need and (not 0 < duration < float("inf") or used_slots(budget) >= 4):
+        raise ValueError("时长无效或四次共享预算已用尽")
+    folder = work / "recheck"
+    if need and (folder.resolve() != folder or folder.is_symlink() or folder.exists() and not folder.is_dir()):
+        raise ValueError("复验目录异常")
+    prior = data.get("recheck") or {}
+    if need and any(os.path.lexists(work / rel) for rel in prior.get("files", {}) if re.fullmatch(RECHECK_FILE, rel)):
+        raise ValueError("已有复验产物，请先复用或核验回收")
+    return key, available, need, duration, proof
+
+
+def recheck_media(manifest, source=None, cleanup_receipt=None, need="both"):
+    path = task_path(manifest)
+    work = path.parent
+    with state_lock(path):
+        raw = path.read_bytes()
+        data, before = json.loads(raw), hashlib.sha256(raw).hexdigest()
+        key, available, need, duration, proof = media_facts(path, data, need, cleanup_receipt)
+        sig = data.get("media_sig") or ""
+        if not need:
+            return dict(status="reused_original", media=data.get("media") or "", media_sig=sig, reused=available)
+        budget = data.setdefault("acquisition", {})
+        folder = work / "recheck"
+        src, consumed = None, {}
+        if source:
+            if key[0] == "bilibili" or not regular(source) or source.parent.is_symlink():
+                raise ValueError("复验来源不适用")
+            source_bytes = source.read_bytes()
+            src = json.loads(source_bytes)
+            if source.resolve().is_relative_to(work):
+                rel = source.resolve().relative_to(work).as_posix()
+                digest = hashlib.sha256(source_bytes).hexdigest()
+                if artifact_hash(work, rel, FRESH_SOURCE) == digest:
+                    consumed[rel] = digest
+        tracks = recheck_sources(key, src, duration, need)
+        if not regular(path) or _sha256(path) != before:
+            raise ValueError("复验准备期间任务已变化")
+        folder.mkdir(exist_ok=True)
+        budget["recheck_count"] = budget.get("recheck_count", 0) + 1
+        if (prior := data.get("recheck") or {}).get("status") == "interrupted":
+            data.setdefault("interrupted_rechecks", []).append(prior)
+        data["recheck"] = dict(status="pending", pid=os.getpid(), original_sig=sig, identity=list(key), files={})
+        write_json(path, data)
+        result = dict(data["recheck"], files={})
+        def finish(failure=None):
+            if not regular(path) or read_json(path) != data:
+                raise ValueError("复验登记已变动")
+            if failure is not None:
+                outcome = transfer_failure(failure, key[0])
+                if outcome is None:
+                    _write_atomic(path, raw)
+                    return
+                denied = outcome == "denied"
+                result.update(status="failed", blocked=denied, files={})
+                if denied:
+                    budget["blocked"] = True
+            artifacts = data.get("cleanup_artifacts", {}) | consumed | result["files"]
+            write_json(path, dict(data, recheck=result, cleanup_artifacts=artifacts))
+
+        try:
+            with staged_links(folder) as link:
+                with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                    staged = {}
+                    for role, urls in tracks.items():
+                        if urls is None:
+                            from bilibili_collect import fetch_part, canonical
+                            file = fetch_part(Path(tmp), "media", canonical(data["url"])[1], need)
+                        else:
+                            file = Path(tmp) / (role + (".m4a" if role == "audio" else ".mp4"))
+                            fetch_verified_media(urls, key[0], file, expected_duration=duration,
+                                                 require_audio=role == "audio" or role == "media" and need != "video",
+                                                 attributed_urls=set())
+                        rel = "recheck/" + file.name
+                        if (not re.fullmatch(RECHECK_FILE, rel) or file.parent != Path(tmp) or not regular(file)
+                                or os.path.lexists(work / rel)):
+                            raise ValueError("复验文件路径或归属异常")
+                        meta = probe_media(file, expected_duration=duration, strict_duration=True)
+                        required = need if role == "media" else role
+                        if not set(("audio", "video") if required == "both" else [required]) <= set(meta["streams"]):
+                            raise ValueError("复验轨不完整")
+                        if "video" in meta["streams"]:
+                            from visual_sheet import probe
+                            check_side_track(probe(file), data, True)
+                        staged[role] = (file, rel, meta)
+                    if read_json(path) != data or media_facts(path, json.loads(raw), need, cleanup_receipt) != (
+                            key, available, need, duration, proof):
+                        raise ValueError("复验期间任务已变动")
+                    original = (proof or {}).get("sha256") or data.get("media_sha256")
+                    if not re.fullmatch("[a-f0-9]{64}", str(original)):
+                        original = None
+                    for role, (file, rel, meta) in staged.items():
+                        dest = work / rel
+                        digest = _sha256(file)
+                        link(file, dest)
+                        result["files"][rel] = digest
+                        result[role] = dict(path=rel, sha256=digest, media_sig=media_signature(dest), **meta,
+                                            same_bytes_as_original=digest == original if original else None)
+                    result.update(status="verified", fetched_at=_utc_now(), reused=available)
+                finish()
+        except BaseException as exc:
+            finish(exc)
+            raise
+        return dict(status="rechecked", recheck=result, recheck_count=budget["recheck_count"])
 
 
 def _cli_main() -> int:
@@ -3143,15 +4136,28 @@ def _cli_main() -> int:
         add("--expected-duration", type=float)
         args = parser.parse_args()
         result = fetch_verified_media(args.url, args.platform, args.output, args.state, args.route, args.timeout, require_audio=args.require_audio, expected_duration=args.expected_duration, info_json=args.info_json)
-    elif command in ("audit-batch", "cleanup-batch"):
-        if command == "cleanup-batch":
-            add("--apply", action="store_true")
-        add("--dir", type=Path, required=True)
-        add("--source-list", type=Path)
-        add("--selection", type=Path)
-        args = parser.parse_args()
-        result = (cleanup_batch(args.dir, args.apply, args.source_list, args.selection)
-                  if command == "cleanup-batch" else audit_batch(args.dir, args.source_list, args.selection))
+    elif command in ("audit-batch", "cleanup-batch", "retire-stale", "recheck-media"):
+        if command.endswith("-batch"):
+            add("--dir", dest="directory", type=Path, required=True)
+            for name in ("--source-list", "--output-dir", "--selection"):
+                add(name, type=Path)
+            for flag in (("--final", "--apply") if command == "cleanup-batch" else ("--summary",)):
+                add(flag, action="store_true")
+        else:
+            add("--manifest", type=Path, required=True)
+            if command == "retire-stale":
+                add("--reason", required=True, choices=("superseded", "stale-retry", "skipped", "removed-ad"))
+                add("--formal-note", type=Path)
+                add("--dir", dest="directory", type=Path)
+                add("--note", default="")
+            else:
+                add("--source", type=Path)
+                add("--cleanup-receipt", type=Path)
+                add("--need", choices=("both", "audio", "video"), default="both")
+        commands = {"audit-batch": audit_batch, "cleanup-batch": cleanup_batch,
+                    "retire-stale": retire_stale, "recheck-media": recheck_media}
+        options = vars(parser.parse_args())
+        result = commands[options.pop("command")](**options)
     elif command == "save-note":
         add("--meta", type=Path, required=True)
         add("--body", type=Path, required=True)
@@ -3197,7 +4203,13 @@ def _cli_main() -> int:
                 raise ValueError("mark-ready 需要 --browser-proof、--agent、--chrome、--node")
             result = env_mark_ready(args.browser_proof, args.asr_proof, args.reuse_machine_asr, args.agent, args.chrome, args.node, args.reuse_machine_browser)
     elif command == "_asr":
-        result = _asr(*sys.argv[2:])
+        if sys.argv[2] == "batch":
+            try:
+                result = retry_batch(Path(sys.argv[3]), json.loads(sys.argv[4]), *sys.argv[5:])
+            except Exception as exc:
+                result = dict(status="environment_blocked" if is_environment_error(exc) else "failed", error=brief_error(exc))
+        else:
+            result = _asr(*sys.argv[2:])
     elif command == "_diarize" and len(sys.argv) >= 3:
         result = diarize(Path(sys.argv[2]), Path(sys.argv[3]))
     else:

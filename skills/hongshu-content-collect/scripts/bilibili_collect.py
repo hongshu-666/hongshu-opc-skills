@@ -18,9 +18,9 @@ from media_common import (
     acquisition_failure, download_source, media_commands, prepare_result, run_media_cli, run, fetch_side_visual, work_identity,
     USER_AGENT, EnvironmentBlocked, _next_acquisition_route, acquisition,
     clean_topic_title, default_work_root, discard_side,
-    executable, finalize_manifest_note, find_existing_work, has_multi_speaker_hint,
+    executable, platform_finalizer, find_existing_work, has_multi_speaker_hint,
     inspect_draft_quality, is_environment_error, media_signature, merge_transcript, probe_media,
-    read_json, record_manifest, retarget_prepared, safe_error, prepare_transcript, write_draft, write_json,
+    read_json, record_manifest, resume_task, safe_error, prepare_transcript, write_draft, write_json,
 )
 
 CUE_TIME_RE = re.compile(r"^(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})")
@@ -32,16 +32,22 @@ def fetch_visual(path, folder, binding, probe, source=None):
     if key != data["key"] or list(work_identity(url)) != binding["identity"] or not float(data.get("duration") or 0) > 0:
         raise ValueError("须先核对分 P 身份与时长")
     def download(folder, stem):
-        row = run([executable("yt-dlp"),"--ignore-config","--no-playlist","--retries","0","--fragment-retries","0","--extractor-retries","0",
-                   "-f","bestvideo[height<=720]/bestvideo[width<=720]","-S","res:720,+size","--print","after_move:%(webpage_url)s\t%(filepath)s",
-                   "-o",folder/(stem+".%(ext)s"),url]).stdout.strip()
-        origin, f = row.split("\t")
-        f = Path(f)
-        if work_identity(origin) != work_identity(url):
-            discard_side(folder, stem, f)
-            raise ValueError("旁路流与本篇不符")
-        return f, False
+        return fetch_part(folder, stem, url, "side"), False
     return fetch_side_visual(path, folder, binding, probe, data, download)
+
+
+def fetch_part(folder, stem, url, need):
+    formats = {"side": "bestvideo[height<=720]/bestvideo[width<=720]", "video": "bestvideo",
+               "audio": "bestaudio", "both": "bestvideo+bestaudio/best"}
+    row = run([executable("yt-dlp"),"--ignore-config","--no-playlist","--retries","0","--fragment-retries","0","--extractor-retries","0",
+               "-f",formats[need],"-S","res:720,+size","--print","after_move:%(webpage_url)s\t%(filepath)s",
+               "-o",folder/(stem+".%(ext)s"),url]).stdout.strip()
+    origin, f = row.split("\t")
+    f = Path(f)
+    if work_identity(origin) != work_identity(url) or f.parent != folder or f.stem != stem:
+        discard_side(folder, stem, f)
+        raise ValueError("旁路流与本篇不符")
+    return f
 
 
 def resolve_short_url(url: str) -> str:
@@ -227,15 +233,14 @@ def prepare_one(
                 raise ValueError("媒体已变化，请先核实同篇原件")
             supplying_sub_dur = bool(extra_info and extra_info.get("duration") and old.get("subtitle_source") and not old.get("duration"))
             replacing_sub = subtitle_override is not None or supplying_sub_dur
-            if Path(old.get("output_dir", "")).resolve() != output_root:
-                retarget_prepared(manifest, old, output_root)
-            if not replacing_media and not replacing_sub:
-                if old.get("status") == "saved" and Path(old.get("output", "")).is_file():
-                    return {"status": "saved", "url": url, "output": old["output"], "reused": True}
-                if old.get("status") == "prepared" and Path(old.get("draft", "")).is_file() and (not speakers or old.get("diarized")):
-                    return prepare_result(old, status="prepared", url=url, manifest=str(manifest), draft=old["draft"], reused=True)
-                if old.get("status") == "no_speech":
-                    return prepare_result(old)
+            resumed = resume_task(manifest, old, output_root, "bilibili", replace=replacing_media or replacing_sub)
+            if resumed:
+                if resumed["status"] == "saved":
+                    return {"status": "saved", "url": url, "output": resumed["output"], "reused": True}
+                if resumed["status"] != "prepared":
+                    return prepare_result(resumed)
+                if not speakers or resumed.get("diarized"):
+                    return prepare_result(resumed, status="prepared", url=url, manifest=str(manifest), draft=resumed["draft"], reused=True)
 
             sub_info, audio_info = work / "sub_probe/sub.info.json", work / "audio.info.json"
             def cached_info(*paths):
@@ -355,8 +360,7 @@ def prepare(
     return {"status": status, "items": items, "input_count": len(urls), "existing_count": existing_count, "failed_count": failed, "wall_seconds": round(time.time() - started, 3)}
 
 
-def finalize(manifest: Path, reviewed: Path, tags: list[str] | None = None, output_dir: Path | None = None, title_override: str | None = None, verified_silence: bool = False) -> dict:
-    return finalize_manifest_note(manifest, reviewed, platform="B站", output_dir=output_dir, tags=tags, title_override=title_override, verified_silence=verified_silence)
+finalize = platform_finalizer("B站")
 
 
 def main() -> int:
